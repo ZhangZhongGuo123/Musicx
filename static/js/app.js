@@ -616,7 +616,7 @@ function renderInspector() {
       setStatus("正在重新混合这一段…");
       try {
         const result = await api.updateRemix(clip.remix.id, gains);
-        await syncProject({ preserveView: true });
+        await refreshAfterEdit();
         setStatus(`再平衡完成，用时 ${result.elapsed}s`, "ok");
       } catch (error) {
         setStatus(`再平衡失败：${error.message}`, "error");
@@ -778,7 +778,7 @@ async function applyProcess() {
   try {
     const result = await api.processClip(clip.id, currentOperation, processParams.get(currentOperation) || {});
     selectClip(clip.id);
-    await syncProject({ preserveView: true });
+    await refreshAfterEdit();
     setStatus(`处理完成：${result.asset.name}（${result.elapsed}s）`, "ok");
     renderProcessor();
   } catch (error) {
@@ -1062,7 +1062,7 @@ function pollSeparation() {
         const count = task.result && task.result.assets ? task.result.assets.length : 0;
         const placed = task.result ? task.result.placed : 0;
         const mode = task.result ? task.result.mode : "tracks";
-        await syncProject({ preserveView: true });
+        await refreshAfterEdit();
         renderSeparatePanel();
         if (mode === "remix") {
           const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
@@ -1371,6 +1371,45 @@ async function seek(seconds) {
   }
 }
 
+// 编辑后刷新时间线：播放中会短暂停下，然后用新音频从原位置继续
+function pauseForChange() {
+  if (!player.playing) return null;
+  const position = player.currentTime();
+  player.stop();
+  state.playhead = Math.min(position, Math.max(0, projectEnd()));
+  updatePlayButton();
+  updateTimecode();
+  draw();
+  return state.playhead;
+}
+
+async function resumePlayback(position) {
+  if (position === null) return;
+  const end = projectEnd();
+  if (end <= 0.01) {
+    state.playhead = 0;
+    updateTimecode();
+    draw();
+    return;
+  }
+  state.playhead = Math.min(position, Math.max(0, end - 0.01));
+  try {
+    await player.play(state.playhead, state);
+    updatePlayButton();
+    startTick();
+    updateTimecode();
+    draw();
+  } catch (error) {
+    setStatus(`继续播放失败：${error.message}`, "error");
+  }
+}
+
+async function refreshAfterEdit(options = { preserveView: true }) {
+  const position = pauseForChange();
+  await syncProject(options);
+  await resumePlayback(position);
+}
+
 // ---------------------------------------------------------------------------
 // 编辑操作
 // ---------------------------------------------------------------------------
@@ -1379,7 +1418,7 @@ async function addClip(assetId, trackId, start) {
   try {
     const clip = await api.createClip(trackId, assetId, start);
     selectClip(clip.id);
-    await syncProject({ preserveView: true });
+    await refreshAfterEdit();
     setStatus("已添加片段");
   } catch (error) {
     setStatus(`添加失败：${error.message}`, "error");
@@ -1395,7 +1434,7 @@ async function deleteSelected() {
   try {
     await Promise.all(clips.map((clip) => api.deleteClip(clip.id)));
     clearSelection();
-    await syncProject({ preserveView: true });
+    await refreshAfterEdit();
     setStatus(`已删除 ${clips.length} 个片段`);
   } catch (error) {
     setStatus(`删除失败：${error.message}`, "error");
@@ -1421,7 +1460,7 @@ async function splitSelected() {
   try {
     const result = await api.splitClip(clip.id, at);
     selectClip(result.right.id);
-    await syncProject({ preserveView: true });
+    await refreshAfterEdit();
     setStatus("已在播放头处切割");
   } catch (error) {
     setStatus(`切割失败：${error.message}`, "error");
@@ -1469,7 +1508,7 @@ async function uploadFiles(files) {
     }
   }
 
-  await syncProject({ preserveView: true });
+  await refreshAfterEdit();
   setStatus(`已导入 ${audioFiles.length} 个文件并放入轨道`);
 }
 
@@ -1741,7 +1780,7 @@ async function finishDrag(event) {
       src_out: Math.round(clip.src_out * 1000) / 1000,
       track_id: clip.track_id,
     });
-    await syncProject({ preserveView: true });
+    await refreshAfterEdit();
     setStatus("时间线已更新");
   } catch (error) {
     setStatus(`更新失败：${error.message}`, "error");
