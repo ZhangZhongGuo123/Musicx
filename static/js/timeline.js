@@ -13,6 +13,12 @@ function spectrumWidth(asset) {
   return Math.max(256, Math.round(desired / 256) * 256);
 }
 
+// 频谱图采用对数频率轴：顶部为奈奎斯特频率，底部为 20Hz
+function frequencyToY(freq, top, height, nyquist) {
+  const ratio = Math.log(Math.max(20, freq) / 20) / Math.log(Math.max(21, nyquist) / 20);
+  return top + height * (1 - clampX(ratio, 0, 1));
+}
+
 function roundRect(ctx, x, y, width, height, radius) {
   const r = Math.max(0, Math.min(radius, Math.abs(width) / 2, Math.abs(height) / 2));
   ctx.beginPath();
@@ -511,6 +517,22 @@ export class Timeline {
         ctx.stroke();
       }
       ctx.restore();
+    }
+
+    // 频谱修复选区
+    const spectralSelection = state.spectralSelection;
+    if (state.spectralView && spectralSelection && spectralSelection.clipId === clip.id) {
+      const nyquist = (asset && asset.sample_rate ? asset.sample_rate : 48000) / 2;
+      const selStart = Math.min(spectralSelection.start, spectralSelection.end);
+      const selEnd = Math.max(spectralSelection.start, spectralSelection.end);
+      const sx0 = this.timeToX(clip.start + selStart);
+      const sx1 = this.timeToX(clip.start + selEnd);
+      const yTop = frequencyToY(Math.max(spectralSelection.low, spectralSelection.high), top, height, nyquist);
+      const yBottom = frequencyToY(Math.min(spectralSelection.low, spectralSelection.high), top, height, nyquist);
+      ctx.fillStyle = "rgba(251, 191, 36, 0.16)";
+      ctx.fillRect(sx0, yTop, sx1 - sx0, yBottom - yTop);
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.85)";
+      ctx.strokeRect(sx0 + 0.5, yTop + 0.5, sx1 - sx0, yBottom - yTop);
     }
 
     // 片段标题

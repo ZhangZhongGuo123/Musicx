@@ -173,6 +173,18 @@
 
   <input type="file" id="fileInput" accept="audio/*,.wma,.aiff,.aif,.aifc,.ape,.dsf,.dff,.mka,.tak,.wv,.amr,.ac3,.dts,.caf,.mp4,.m4a,.opus" multiple hidden>
   <div id="contextMenu" class="context-menu hidden"></div>
+  <div id="spectralPanel" class="spectral-panel hidden">
+    <span id="spectralInfo" class="spectral-info"></span>
+    <label class="spectral-gain">衰减
+      <select id="spectralGain">
+        <option value="-18">-18 dB</option>
+        <option value="-36" selected>-36 dB</option>
+        <option value="-60">-60 dB</option>
+      </select>
+    </label>
+    <button id="btnSpectralRepair" class="primary">修复</button>
+    <button id="btnSpectralCancel" class="mini">取消</button>
+  </div>
   <div id="dropOverlay" class="drop-overlay hidden"><div>松开以导入音频</div></div>
 
   <div id="projectDialog" class="modal hidden">

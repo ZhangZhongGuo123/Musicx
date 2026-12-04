@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -2877,6 +2878,51 @@ def api_process_clip(clip_id: str):
 
     try:
         return jsonify(process_clip_chain(clip, chain, label))
+    except LookupError as exc:
+        return json_error(str(exc), 404)
+    except RuntimeError as exc:
+        return json_error(str(exc), 500)
+
+
+@app.post("/api/clips/<clip_id>/spectral-repair")
+def api_spectral_repair(clip_id: str):
+    """在频谱视图中对选定时间 × 频率区域做窄带衰减修复。"""
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    if not has_filter("equalizer"):
+        return json_error("当前 FFmpeg 不支持频谱修复", 501)
+
+    data = request.get_json(silent=True) or {}
+    try:
+        start = float(data.get("start"))
+        end = float(data.get("end"))
+        low = float(data.get("low_hz"))
+        high = float(data.get("high_hz"))
+        gain = float(data.get("gain_db", -36))
+    except (TypeError, ValueError):
+        return json_error("参数不合法")
+
+    length = float(clip["src_out"]) - float(clip["src_in"])
+    start = max(0.0, min(length, start))
+    end = max(start, min(length, end))
+    if end - start < 0.01:
+        return json_error("选择的时间范围太小")
+
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    nyquist = (float(asset["sample_rate"]) if asset and asset["sample_rate"] else 48000.0) / 2
+    low = max(20.0, min(nyquist * 0.98, low))
+    high = max(low * 1.05, min(nyquist * 0.98, high))
+    gain = max(-80.0, min(0.0, gain))
+
+    center = math.sqrt(low * high)
+    width = high - low
+    chain = [
+        f"equalizer=f={center:.1f}:width_type=h:width={width:.1f}:"
+        f"g={gain:.1f}:enable='between(t,{start:.4f},{end:.4f})'"
+    ]
+    try:
+        return jsonify(process_clip_chain(clip, chain, "频谱修复"))
     except LookupError as exc:
         return json_error(str(exc), 404)
     except RuntimeError as exc:

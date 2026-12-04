@@ -27,6 +27,7 @@ const state = {
   timeSig: "4/4",
   snapGrid: false,
   spectralView: false,
+  spectralSelection: null,
   selectedAssetId: null,
   assetFilter: "",
   expandedAssets: new Set(),
@@ -46,6 +47,7 @@ const timeline = new Timeline(canvas, scrollEl, $("timelineInner"), state);
 let drag = null;
 let pan = null;
 let marqueeDrag = null;
+let spectralDrag = null;
 let scrub = null;
 let tickGeneration = 0;
 let contextTarget = null;
@@ -1151,6 +1153,96 @@ async function applyProcess() {
     renderProcessor();
   }
 }
+
+function spectralSelectionFrom(dragInfo, point) {
+  const clip = dragInfo.clip;
+  const length = clip.src_out - clip.src_in;
+  const asset = state.assetMap.get(clip.asset_id);
+  const nyquist = (asset && asset.sample_rate ? asset.sample_rate : 48000) / 2;
+
+  const t1 = clamp(timeline.xToTime(dragInfo.startX) - clip.start, 0, length);
+  const t2 = clamp(timeline.xToTime(point.x) - clip.start, 0, length);
+  const ratio1 = 1 - clamp((dragInfo.startY - dragInfo.top) / dragInfo.height, 0, 1);
+  const ratio2 = 1 - clamp((point.y - dragInfo.top) / dragInfo.height, 0, 1);
+  const f1 = 20 * Math.pow(nyquist / 20, ratio1);
+  const f2 = 20 * Math.pow(nyquist / 20, ratio2);
+
+  return {
+    clipId: clip.id,
+    start: Math.min(t1, t2),
+    end: Math.max(t1, t2),
+    low: Math.min(f1, f2),
+    high: Math.max(f1, f2),
+  };
+}
+
+function hideSpectralPanel() {
+  const panel = $("spectralPanel");
+  if (panel) panel.classList.add("hidden");
+}
+
+function showSpectralPanel(selection) {
+  const panel = $("spectralPanel");
+  const clip = findClip(selection.clipId);
+  if (!panel || !clip) return;
+  const trackIndex = state.tracks.findIndex(
+    (track) => track.clips.some((item) => item.id === clip.id),
+  );
+  const rect = canvas.getBoundingClientRect();
+  const left = rect.left + timeline.timeToX(clip.start + selection.start);
+  const top = rect.top + RULER_H + Math.max(0, trackIndex) * TRACK_H;
+  panel.style.left = `${clamp(left, rect.left + 8, window.innerWidth - 300)}px`;
+  panel.style.top = `${Math.max(48, top - 34)}px`;
+  $("spectralInfo").textContent = (
+    `${(selection.end - selection.start).toFixed(2)}s · `
+    + `${Math.round(selection.low)}–${Math.round(selection.high)} Hz`
+  );
+  panel.classList.remove("hidden");
+}
+
+async function applySpectralRepair() {
+  const selection = state.spectralSelection;
+  if (!selection) return;
+  const clip = findClip(selection.clipId);
+  if (!clip) return;
+
+  const button = $("btnSpectralRepair");
+  const gain = Number($("spectralGain").value) || -36;
+  if (button) {
+    button.disabled = true;
+    button.textContent = "修复中…";
+  }
+  setStatus("正在执行频谱修复…");
+
+  try {
+    const result = await api.spectralRepair(clip.id, {
+      start: selection.start,
+      end: selection.end,
+      low_hz: selection.low,
+      high_hz: selection.high,
+      gain_db: gain,
+    });
+    state.spectralSelection = null;
+    hideSpectralPanel();
+    selectClip(clip.id);
+    await refreshAfterEdit();
+    setStatus(`频谱修复完成：${result.asset.name}（${result.elapsed}s）`, "ok");
+  } catch (error) {
+    setStatus(`频谱修复失败：${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "修复";
+    }
+  }
+}
+
+$("btnSpectralRepair").addEventListener("click", applySpectralRepair);
+$("btnSpectralCancel").addEventListener("click", () => {
+  state.spectralSelection = null;
+  hideSpectralPanel();
+  draw();
+});
 
 document.querySelectorAll(".panel-head.tabs .tab").forEach((tab) => {
   tab.addEventListener("click", () => {
@@ -2363,6 +2455,26 @@ canvas.addEventListener("pointerdown", (event) => {
     return;
   }
 
+  if (hit.type === "clip" && state.spectralView && state.tool === "select") {
+    selectClip(hit.clip.id);
+    state.activeTrackIndex = hit.trackIndex;
+    state.spectralSelection = null;
+    hideSpectralPanel();
+    spectralDrag = {
+      clip: hit.clip,
+      trackIndex: hit.trackIndex,
+      top: RULER_H + hit.trackIndex * TRACK_H + 8,
+      height: TRACK_H - 16,
+      startX: point.x,
+      startY: point.y,
+    };
+    canvas.setPointerCapture(event.pointerId);
+    event.preventDefault();
+    renderInspector();
+    draw();
+    return;
+  }
+
   if (hit.type === "clip") {
     selectClip(hit.clip.id, event.ctrlKey || event.metaKey);
     state.activeTrackIndex = hit.trackIndex;
@@ -2433,6 +2545,12 @@ canvas.addEventListener("pointermove", (event) => {
       x1: point.x,
       y1: point.y,
     };
+    draw();
+    return;
+  }
+  if (spectralDrag) {
+    const point = pointOf(event);
+    state.spectralSelection = spectralSelectionFrom(spectralDrag, point);
     draw();
     return;
   }
@@ -2510,6 +2628,28 @@ canvas.addEventListener("pointermove", (event) => {
 });
 
 async function finishDrag(event) {
+  if (spectralDrag) {
+    spectralDrag = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    const selection = state.spectralSelection;
+    if (!selection || selection.end - selection.start < 0.01) {
+      state.spectralSelection = null;
+      hideSpectralPanel();
+      draw();
+      return;
+    }
+    showSpectralPanel(selection);
+    setStatus(
+      `频谱选区 ${(selection.end - selection.start).toFixed(2)}s · `
+      + `${Math.round(selection.low)}–${Math.round(selection.high)} Hz，点击「修复」应用`,
+    );
+    draw();
+    return;
+  }
   if (scrub) {
     const wasPlaying = scrub.wasPlaying;
     scrub = null;
@@ -3045,8 +3185,13 @@ $("btnSnap").addEventListener("click", () => {
 $("btnSpectrum").addEventListener("click", () => {
   state.spectralView = !state.spectralView;
   $("btnSpectrum").classList.toggle("active", state.spectralView);
+  if (!state.spectralView) {
+    state.spectralSelection = null;
+    spectralDrag = null;
+    hideSpectralPanel();
+  }
   draw();
-  setStatus(state.spectralView ? "已切换到频谱视图" : "已切换到波形视图");
+  setStatus(state.spectralView ? "已切换到频谱视图，可在片段上框选时间与频率" : "已切换到波形视图");
 });
 
 $("btnSplit").addEventListener("click", splitSelected);

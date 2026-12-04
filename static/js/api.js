@@ -117,6 +117,12 @@ export const api = {
     body: JSON.stringify({ clip_ids: clipIds, steps }),
   }),
 
+  spectralRepair: (id, region) => request(`/api/clips/${id}/spectral-repair`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(region),
+  }),
+
   getFavorites: () => request("/api/favorites"),
 
   createFavorite: (name, steps) => request("/api/favorites", {
