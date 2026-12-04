@@ -33,6 +33,7 @@ const timeline = new Timeline(canvas, scrollEl, $("timelineInner"), state);
 let drag = null;
 let pan = null;
 let marqueeDrag = null;
+let scrub = null;
 let tickGeneration = 0;
 let contextTarget = null;
 let operations = null;
@@ -1489,7 +1490,14 @@ canvas.addEventListener("pointerdown", (event) => {
   if (!hit) return;
 
   if (hit.type === "ruler") {
+    scrub = { wasPlaying: player.playing };
+    if (player.playing) {
+      player.stop();
+      updatePlayButton();
+    }
+    canvas.setPointerCapture(event.pointerId);
     seek(hit.time);
+    canvas.style.cursor = "ew-resize";
     return;
   }
 
@@ -1536,6 +1544,22 @@ canvas.addEventListener("pointerdown", (event) => {
 });
 
 canvas.addEventListener("pointermove", (event) => {
+  if (scrub) {
+    const point = pointOf(event);
+    state.playhead = clamp(
+      timeline.xToTime(point.x),
+      0,
+      Math.max(projectEnd(), state.viewDuration),
+    );
+    updateTimecode();
+    draw();
+    if (point.x > timeline.width - 24) {
+      scrollEl.scrollLeft += 12;
+    } else if (point.x < 24) {
+      scrollEl.scrollLeft = Math.max(0, scrollEl.scrollLeft - 12);
+    }
+    return;
+  }
   if (marqueeDrag) {
     const point = pointOf(event);
     state.marquee = {
@@ -1551,7 +1575,7 @@ canvas.addEventListener("pointermove", (event) => {
     const point = pointOf(event);
     const hit = timeline.hitTest(point.x, point.y);
     let cursor = "default";
-    if (hit && hit.type === "ruler") cursor = "pointer";
+    if (hit && hit.type === "ruler") cursor = "ew-resize";
     if (hit && hit.type === "clip") cursor = hit.edge ? "ew-resize" : "grab";
     canvas.style.cursor = cursor;
     return;
@@ -1596,6 +1620,18 @@ canvas.addEventListener("pointermove", (event) => {
 });
 
 async function finishDrag(event) {
+  if (scrub) {
+    const wasPlaying = scrub.wasPlaying;
+    scrub = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    canvas.style.cursor = "default";
+    if (wasPlaying) togglePlay();
+    return;
+  }
   if (marqueeDrag) {
     const stateMarquee = state.marquee;
     const additive = marqueeDrag.additive;
