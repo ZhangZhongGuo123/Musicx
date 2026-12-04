@@ -841,7 +841,13 @@ def demucs_paths() -> tuple[Path, Path | None, Path]:
     """定位本项目复用的 Demucs 运行时与模型缓存。"""
     root = BASE_DIR.parent / "Demucs"
     python_env = os.environ.get("MUSICX_DEMUCS_PYTHON")
-    python = Path(python_env) if python_env else root / "python311-embed" / "python.exe"
+    if python_env:
+        python = Path(python_env)
+    else:
+        python = root / "python311-embed" / "python.exe"
+        # 没有随项目提供的运行时，退回当前解释器（适用于 pip install demucs）
+        if not python.exists():
+            python = Path(sys.executable)
 
     gui_env = os.environ.get("MUSICX_DEMUCS_GUI")
     gui: Path | None = Path(gui_env) if gui_env else None
@@ -907,11 +913,6 @@ def check_demucs(force: bool = False) -> dict:
             "Demucs 为可选组件，未找到运行环境；"
             "设置 MUSICX_DEMUCS_PYTHON 指向已安装 demucs 的 Python 即可启用"
         )
-    elif gui is None:
-        status["error"] = (
-            "未找到 Demucs 的 torch 运行时；"
-            "设置 MUSICX_DEMUCS_GUI 指向包含 torch 目录的运行时"
-        )
     else:
         code = (
             "import json, torch, torchaudio, demucs;"
@@ -932,7 +933,14 @@ def check_demucs(force: bool = False) -> dict:
             lines = [line for line in result.stdout.strip().splitlines() if line.startswith("{")]
             if result.returncode != 0 or not lines:
                 tail = result.stderr.strip().splitlines()
-                status["error"] = (tail[-1] if tail else "Demucs 环境检测失败")[:300]
+                message = tail[-1] if tail else "Demucs 环境检测失败"
+                if "No module named" in result.stderr:
+                    message = (
+                        "当前 Python 未安装 demucs / torch；"
+                        "可在项目虚拟环境执行 pip install demucs，"
+                        "或用 MUSICX_DEMUCS_PYTHON 指定已安装 Demucs 的 Python"
+                    )
+                status["error"] = message[:300]
             else:
                 status.update(json.loads(lines[-1]))
                 status["available"] = True
