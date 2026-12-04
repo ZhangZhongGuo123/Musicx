@@ -125,6 +125,12 @@ export const api = {
 
   diagnoseClip: (id) => request(`/api/clips/${id}/diagnose`),
 
+  matchLoudness: (clipIds, targetLufs) => request("/api/clips/loudness-match", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clip_ids: clipIds, target_lufs: targetLufs }),
+  }),
+
   stretchClips: (clipIds, factor) => request("/api/clips/stretch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

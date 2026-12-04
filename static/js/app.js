@@ -1156,6 +1156,8 @@ async function applyProcess() {
 }
 
 let diagnosis = null;
+let loudnessReport = null;
+let loudnessTargetValue = -16;
 
 function renderDiagnoser() {
   const box = $("diagnoser");
@@ -1184,6 +1186,11 @@ function renderDiagnoser() {
     </div>
   ` : '<div class="empty">扫描削波、静音、直流偏移等常见问题。</div>';
 
+  const selectionKey = selectedClips().map((item) => item.id).sort().join(",");
+  const loudnessText = loudnessReport && loudnessReport.key === selectionKey
+    ? loudnessReport.text
+    : "";
+
   box.innerHTML = `
     <div class="fx-rack-head">
       <span>片段诊断</span>
@@ -1191,8 +1198,67 @@ function renderDiagnoser() {
     </div>
     ${details}
     <button id="btnDiagnose" class="primary block">${result ? "重新诊断" : "开始诊断"}</button>
+    <div class="diag-divider"></div>
+    <div class="fx-rack-head">
+      <span>响度匹配</span>
+      <span class="diag-name">${selectedClips().length} 个选中</span>
+    </div>
+    <label class="diag-target">目标响度 (LUFS)
+      <input id="loudnessTarget" type="number" min="-30" max="-5" step="0.5" value="${loudnessTargetValue}">
+    </label>
+    <button id="btnLoudnessMatch" class="primary block">匹配选中片段响度</button>
+    ${loudnessText ? `<pre class="command mini-command">${escapeHtml(loudnessText)}</pre>` : ""}
   `;
   $("btnDiagnose").addEventListener("click", () => runDiagnosis(clip.id));
+  $("btnLoudnessMatch").addEventListener("click", runLoudnessMatch);
+}
+
+async function runLoudnessMatch() {
+  const clips = selectedClips();
+  if (!clips.length) {
+    setStatus("先选中片段", "warn");
+    return;
+  }
+  const target = Number($("loudnessTarget").value);
+  if (!Number.isFinite(target) || target < -30 || target > -5) {
+    setStatus("目标响度需在 -30 到 -5 LUFS 之间", "warn");
+    return;
+  }
+
+  const button = $("btnLoudnessMatch");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "匹配中…";
+  }
+  setStatus(`正在匹配 ${clips.length} 个片段的响度…`);
+  loudnessTargetValue = target;
+  const key = clips.map((clip) => clip.id).sort().join(",");
+
+  try {
+    const result = await api.matchLoudness(clips.map((clip) => clip.id), target);
+    const lines = result.results.map((item) => {
+      const sign = item.gain_db >= 0 ? "+" : "";
+      return `${item.clip.name}：${item.measured_lufs.toFixed(1)} LUFS → ${sign}${item.gain_db.toFixed(1)} dB`;
+    });
+    result.failures.forEach((item) => lines.push(`失败：${item.error}`));
+    loudnessReport = { key, text: lines.join("\n") };
+    await refreshAfterEdit();
+    const failed = result.failures.length;
+    setStatus(
+      failed
+        ? `响度匹配完成：成功 ${result.results.length} 个，失败 ${failed} 个`
+        : `响度匹配完成：${result.results.length} 个片段 → ${target} LUFS`,
+      failed ? "warn" : "ok",
+    );
+  } catch (error) {
+    setStatus(`响度匹配失败：${error.message}`, "error");
+    renderDiagnoser();
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "匹配选中片段响度";
+    }
+  }
 }
 
 async function runDiagnosis(clipId) {

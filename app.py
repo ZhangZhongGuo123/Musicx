@@ -2884,6 +2884,89 @@ def api_process_clip(clip_id: str):
         return json_error(str(exc), 500)
 
 
+def measure_lufs(clip: sqlite3.Row, asset: sqlite3.Row) -> float | None:
+    """用 EBU R128 测量片段范围的综合响度（LUFS）。"""
+    length = float(clip["src_out"]) - float(clip["src_in"])
+    args = [
+        FFMPEG, "-hide_banner", "-nostats",
+        "-ss", f"{float(clip['src_in']):.6f}",
+        "-t", f"{length:.6f}",
+        "-i", asset["path"],
+        "-map", "0:a",
+        "-af", "ebur128=framelog=quiet",
+        "-f", "null", "-",
+    ]
+    result = subprocess.run(args, capture_output=True, text=True)
+    matches = re.findall(r"I:\s*(-?[\d.]+|-inf)\s*LUFS", result.stderr or "")
+    for value in reversed(matches):
+        if value not in {"-inf", "inf"}:
+            try:
+                return float(value)
+            except ValueError:
+                continue
+    return None
+
+
+@app.post("/api/clips/loudness-match")
+def api_loudness_match():
+    """把选中片段批量匹配到目标 LUFS。"""
+    if not has_filter("ebur128"):
+        return json_error("当前 FFmpeg 不支持响度测量", 501)
+    data = request.get_json(silent=True) or {}
+    clip_ids = data.get("clip_ids")
+    if not isinstance(clip_ids, list) or not clip_ids:
+        return json_error("请选择要匹配的片段")
+    try:
+        target = float(data.get("target_lufs"))
+    except (TypeError, ValueError):
+        return json_error("目标响度不合法")
+    if not -30.0 <= target <= -5.0:
+        return json_error("目标响度需在 -30 到 -5 LUFS 之间")
+
+    results: list[dict] = []
+    failures: list[dict] = []
+    for raw_id in clip_ids:
+        clip_id = str(raw_id)
+        clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+        if clip is None:
+            failures.append({"clip_id": clip_id, "error": "片段不存在"})
+            continue
+        asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+        if asset is None:
+            failures.append({"clip_id": clip_id, "error": "片段引用的素材不存在"})
+            continue
+        measured = measure_lufs(clip, asset)
+        if measured is None:
+            failures.append({"clip_id": clip_id, "error": "无法测量响度（可能是静音）"})
+            continue
+        gain = max(-24.0, min(24.0, round(target - measured, 2)))
+        try:
+            if abs(gain) < 0.05:
+                item = {
+                    "clip": serialize_clip(clip),
+                    "asset": serialize_asset(asset),
+                    "command": "",
+                    "elapsed": 0,
+                }
+            else:
+                item = process_clip_chain(clip, [f"volume={gain:.2f}dB"], "响度匹配")
+            item["clip_id"] = clip_id
+            item["measured_lufs"] = round(measured, 2)
+            item["gain_db"] = gain
+            results.append(item)
+        except (LookupError, RuntimeError) as exc:
+            failures.append({"clip_id": clip_id, "error": str(exc)})
+
+    if not results:
+        message = failures[0]["error"] if failures else "没有可匹配的片段"
+        return json_error(message, 500)
+    return jsonify({
+        "target_lufs": target,
+        "results": results,
+        "failures": failures,
+    })
+
+
 @app.get("/api/clips/<clip_id>/diagnose")
 def api_diagnose_clip(clip_id: str):
     """扫描片段范围的削波、静音、直流偏移等常见问题。"""
