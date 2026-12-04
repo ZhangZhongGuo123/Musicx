@@ -1,0 +1,1066 @@
+/* Musicx · Dark Studio 主题 */
+:root {
+  --bg: #0e1113;
+  --panel: #14181b;
+  --panel-2: #1a1f23;
+  --panel-3: #20272b;
+  --border: #262d32;
+  --border-soft: #1f262b;
+  --text: #e6edf3;
+  --muted: #8b98a5;
+  --muted-2: #5f6b75;
+  --accent: #22d3ee;
+  --accent-soft: rgba(34, 211, 238, 0.12);
+  --accent-line: rgba(34, 211, 238, 0.45);
+  --danger: #f87171;
+  --warn: #fbbf24;
+  --ok: #34d399;
+  --topbar-h: 40px;
+  --status-h: 26px;
+  --left-w: 220px;
+  --right-w: 300px;
+  --ruler-h: 28px;
+  --track-h: 72px;
+  --radius: 5px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Inter", "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+  font-size: 12px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+input {
+  font-family: inherit;
+}
+
+#app {
+  height: 100vh;
+  display: grid;
+  grid-template-rows: var(--topbar-h) minmax(0, 1fr) var(--status-h);
+}
+
+/* ---------------- 顶栏 ---------------- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 0 12px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-weight: 700;
+  font-size: 12px;
+  letter-spacing: 2.4px;
+  color: var(--text);
+  flex: none;
+}
+
+.brand-mark {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 8px rgba(34, 211, 238, 0.7);
+}
+
+.project-name {
+  color: var(--muted);
+  font-size: 11px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+  flex: none;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+  flex: none;
+}
+
+.project-select {
+  height: 24px;
+  max-width: 170px;
+  padding: 0 20px 0 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 11px;
+  outline: none;
+}
+
+.project-select:focus {
+  border-color: var(--accent-line);
+}
+
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 3px;
+}
+
+.icon-btn,
+.chip,
+.primary,
+.mini {
+  height: 24px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 1;
+  padding: 0 9px;
+  transition: border-color 0.12s ease, background 0.12s ease, color 0.12s ease;
+}
+
+.icon-btn {
+  width: 26px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+}
+
+.chip:hover,
+.icon-btn:hover,
+.mini:hover {
+  border-color: #3a464d;
+  background: var(--panel-3);
+}
+
+.chip.active,
+.chip.on {
+  border-color: var(--accent-line);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.primary {
+  border-color: transparent;
+  background: var(--accent);
+  color: #06252a;
+  font-weight: 600;
+  padding: 0 14px;
+}
+
+.primary:hover {
+  background: #4ee0f4;
+}
+
+.primary:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.mini {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.timecode {
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 11px;
+  color: var(--muted);
+  letter-spacing: 0.3px;
+  min-width: 132px;
+  text-align: right;
+  padding-right: 2px;
+}
+
+/* ---------------- 主区域 ---------------- */
+
+main {
+  display: grid;
+  grid-template-columns: var(--left-w) minmax(0, 1fr) var(--right-w);
+  min-height: 0;
+  min-width: 0;
+}
+
+#app.hide-left main {
+  grid-template-columns: 0 minmax(0, 1fr) var(--right-w);
+}
+
+#app.hide-left .sidebar.left {
+  display: none;
+}
+
+.sidebar.left {
+  grid-column: 1;
+}
+
+.workspace {
+  grid-column: 2;
+}
+
+.sidebar.right {
+  grid-column: 3;
+}
+
+.sidebar {
+  background: var(--panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.sidebar.left {
+  border-right: 1px solid var(--border);
+}
+
+.sidebar.right {
+  border-left: 1px solid var(--border);
+}
+
+.panel {
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 30px;
+  padding: 0 10px;
+  font-size: 10px;
+  letter-spacing: 0.8px;
+  color: var(--muted);
+  text-transform: uppercase;
+  user-select: none;
+}
+
+/* ---------------- 素材库 ---------------- */
+
+.asset-list {
+  padding: 0 6px 8px;
+}
+
+.asset-item {
+  position: relative;
+  padding: 7px 24px 7px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: grab;
+  user-select: none;
+}
+
+.asset-delete {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted-2);
+  font-size: 13px;
+  line-height: 1;
+  opacity: 0;
+}
+
+.asset-item:hover .asset-delete {
+  opacity: 1;
+}
+
+.asset-delete:hover {
+  background: rgba(248, 113, 113, 0.15);
+  color: var(--danger);
+}
+
+.asset-item:hover {
+  background: var(--panel-2);
+  border-color: var(--border);
+}
+
+.asset-item:active {
+  cursor: grabbing;
+}
+
+.asset-name {
+  font-size: 11.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.asset-meta {
+  margin-top: 3px;
+  font-size: 10px;
+  color: var(--muted-2);
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+}
+
+.empty {
+  color: var(--muted-2);
+  font-size: 11px;
+  line-height: 1.6;
+  padding: 10px;
+}
+
+/* ---------------- 引擎 ---------------- */
+
+.engine-list {
+  padding: 2px 8px 10px;
+}
+
+.engine-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 6px;
+  border-radius: var(--radius);
+}
+
+.engine-item:hover {
+  background: var(--panel-2);
+}
+
+.dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--muted-2);
+  flex: none;
+}
+
+.dot.ok {
+  background: var(--ok);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.6);
+}
+
+.engine-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.engine-name {
+  font-size: 11.5px;
+}
+
+.engine-desc {
+  font-size: 10px;
+  color: var(--muted-2);
+  margin-top: 2px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.engine-state {
+  font-size: 9.5px;
+  color: var(--muted-2);
+  flex: none;
+}
+
+.engine-state.ok {
+  color: var(--ok);
+}
+
+/* ---------------- 工作区 ---------------- */
+
+.workspace {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.track-headers {
+  width: 190px;
+  flex: none;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.headers-spacer {
+  height: var(--ruler-h);
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.track-header {
+  height: var(--track-h);
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+}
+
+.track-header::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: var(--track-color, var(--border));
+  opacity: 0.6;
+}
+
+.track-header.muted,
+.track-header.inactive {
+  opacity: 0.5;
+}
+
+.track-header.soloed {
+  background: rgba(34, 211, 238, 0.06);
+}
+
+.track-header.muted .th-name,
+.track-header.inactive .th-name {
+  color: var(--muted-2);
+}
+
+.th-head {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+}
+
+.th-index {
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 9px;
+  color: var(--muted-2);
+}
+
+.th-name {
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.th-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.th-btn {
+  width: 22px;
+  height: 19px;
+  padding: 0;
+  font-size: 10px;
+  font-weight: 600;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--panel-2);
+  color: var(--muted);
+}
+
+.th-btn.on {
+  border-color: var(--accent-line);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.th-vol {
+  flex: 1;
+  height: 3px;
+  min-width: 0;
+  margin: 0 2px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.th-meta {
+  font-size: 9.5px;
+  color: var(--muted-2);
+}
+
+.timeline-scroll {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  position: relative;
+}
+
+.timeline-inner {
+  position: relative;
+  min-width: 100%;
+}
+
+.timeline-scroll canvas {
+  position: sticky;
+  left: 0;
+  top: 0;
+  display: block;
+}
+
+/* ---------------- 检查器 ---------------- */
+
+.panel-head.tabs {
+  justify-content: flex-start;
+  gap: 3px;
+  padding: 0 7px;
+}
+
+.tab {
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.5px;
+}
+
+.tab:hover {
+  color: var(--text);
+  background: var(--panel-2);
+}
+
+.tab.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-line);
+}
+
+.hidden {
+  display: none !important;
+}
+
+.inspector,
+.processor {
+  padding: 6px 10px 12px;
+}
+
+.inspector .field,
+.processor .field {
+  margin-bottom: 8px;
+  min-width: 0;
+}
+
+.field select {
+  width: 100%;
+  height: 26px;
+  padding: 0 6px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: #0f1316;
+  color: var(--text);
+  font-size: 11px;
+  outline: none;
+}
+
+.field select:focus {
+  border-color: var(--accent-line);
+}
+
+.op-desc {
+  margin: -2px 0 8px;
+  font-size: 10px;
+  line-height: 1.5;
+  color: var(--muted-2);
+}
+
+.op-params {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0 8px;
+}
+
+.op-params .field:only-child {
+  grid-column: span 2;
+}
+
+.primary.block {
+  width: 100%;
+  height: 27px;
+  margin-top: 2px;
+}
+
+.mini-command {
+  flex: none;
+  min-height: 54px;
+  max-height: 150px;
+  margin: 8px 0 0;
+  font-size: 9.5px;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 0;
+  font-size: 10.5px;
+  color: var(--muted);
+  user-select: none;
+}
+
+.checkbox-row input {
+  accent-color: var(--accent);
+}
+
+.task-box {
+  margin-top: 10px;
+}
+
+.progress-bar {
+  height: 4px;
+  border-radius: 3px;
+  background: #0b0f11;
+  border: 1px solid var(--border-soft);
+  overflow: hidden;
+}
+
+.progress-fill {
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.task-message {
+  margin: 6px 0;
+  font-size: 10px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+
+.task-log {
+  flex: none;
+  min-height: 42px;
+  max-height: 120px;
+  margin: 0;
+  font-size: 9px;
+}
+
+.engine-state.error {
+  color: var(--danger);
+}
+
+/* ---------------- 混音 / 再平衡 ---------------- */
+
+.mixer-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.mixer-title {
+  font-size: 10px;
+  letter-spacing: 0.6px;
+  color: var(--muted);
+}
+
+.mixer-strip {
+  padding: 8px 9px;
+  margin-bottom: 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: #111619;
+  transition: border-color 0.12s ease, opacity 0.12s ease;
+}
+
+.mixer-strip.soloed {
+  border-color: var(--accent-line);
+}
+
+.mixer-strip.muted {
+  opacity: 0.55;
+}
+
+.mixer-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mixer-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.mixer-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mixer-count {
+  font-size: 9px;
+  color: var(--muted-2);
+  flex: none;
+}
+
+.mixer-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 7px;
+}
+
+.mixer-fader {
+  flex: 1;
+  height: 4px;
+  min-width: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.mixer-value {
+  width: 36px;
+  flex: none;
+  text-align: right;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.mixer-meter {
+  height: 3px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: #0b0f11;
+  overflow: hidden;
+}
+
+.mixer-meter-fill {
+  width: 0;
+  height: 100%;
+  background-image: linear-gradient(90deg, #34d399 0%, #fbbf24 65%, #f87171 100%);
+  background-size: 220px 100%;
+  background-repeat: no-repeat;
+  transition: width 0.08s linear;
+}
+
+.mixer-reset {
+  height: 20px;
+  padding: 0 7px;
+  font-size: 10px;
+}
+
+/* ---------------- 原地再平衡 ---------------- */
+
+.remix-section {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.remix-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 10px;
+  letter-spacing: 0.5px;
+  color: var(--muted);
+}
+
+.remix-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.remix-row label {
+  width: 32px;
+  flex: none;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.remix-row input[type="range"] {
+  flex: 1;
+  height: 4px;
+  min-width: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.remix-val {
+  width: 38px;
+  flex: none;
+  text-align: right;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.remix-hint {
+  margin-top: 4px;
+  font-size: 9.5px;
+  line-height: 1.5;
+  color: var(--muted-2);
+}
+
+/* ---------------- 右键菜单 ---------------- */
+
+.context-menu {
+  position: fixed;
+  z-index: 1000;
+  min-width: 156px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #14181b;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+.context-menu button {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11px;
+  text-align: left;
+}
+
+.context-menu button:hover {
+  background: var(--panel-3);
+}
+
+.context-menu button.danger {
+  color: var(--danger);
+}
+
+.context-menu .sep {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--border-soft);
+}
+
+.field-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.field label {
+  display: block;
+  font-size: 9.5px;
+  color: var(--muted-2);
+  margin-bottom: 3px;
+  letter-spacing: 0.4px;
+}
+
+.field input[type="text"],
+.field input[type="number"] {
+  width: 100%;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: #0f1316;
+  color: var(--text);
+  font-size: 11px;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  outline: none;
+}
+
+.field input:focus {
+  border-color: var(--accent-line);
+}
+
+.field .static {
+  height: 24px;
+  line-height: 24px;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inspector .hint {
+  margin-top: 4px;
+  font-size: 10px;
+  color: var(--muted-2);
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+}
+
+/* ---------------- 命令预览 ---------------- */
+
+.command-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 160px;
+  border-bottom: none;
+}
+
+.command-panel.collapsed {
+  flex: none;
+  min-height: 0;
+}
+
+.command-panel.collapsed .command {
+  display: none;
+}
+
+.panel-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.8px;
+}
+
+.panel-toggle:hover {
+  color: var(--text);
+}
+
+.panel-toggle .caret {
+  font-size: 8px;
+  width: 8px;
+}
+
+.command {
+  flex: 1;
+  margin: 0 8px 10px;
+  padding: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  background: #0b0f11;
+  color: #9fd6df;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 10px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow: auto;
+}
+
+/* ---------------- 底栏 ---------------- */
+
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 0 12px;
+  background: var(--panel);
+  border-top: 1px solid var(--border);
+  font-size: 10.5px;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.statusbar.error #statusText {
+  color: var(--danger);
+}
+
+.statusbar.warn #statusText {
+  color: var(--warn);
+}
+
+.statusbar.ok #statusText {
+  color: var(--ok);
+}
+
+.output-slot {
+  margin-left: auto;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.output-slot a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.output-slot a:hover {
+  text-decoration: underline;
+}
+
+/* ---------------- 滚动条 ---------------- */
+
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2a3338;
+  border-radius: 5px;
+  border: 2px solid var(--bg);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3a464d;
+}

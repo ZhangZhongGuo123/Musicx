@@ -1,0 +1,1754 @@
+"""Musicx 本地音频工作站：后端入口。
+
+职责：
+- 管理项目、素材、轨道、片段（SQLite）
+- 调用 ffprobe 读取元信息，调用 ffmpeg 计算波形峰值
+- 根据时间线生成 ffmpeg 命令并渲染导出
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from array import array
+from contextlib import closing
+from datetime import datetime
+from pathlib import Path
+
+from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+ASSET_DIR = DATA_DIR / "assets"
+PEAK_DIR = DATA_DIR / "peaks"
+EXPORT_DIR = DATA_DIR / "derived"
+DB_PATH = DATA_DIR / "musicx.db"
+
+# 允许通过环境变量指定自定义的 ffmpeg 路径
+FFMPEG = os.environ.get("MUSICX_FFMPEG", "ffmpeg")
+FFPROBE = os.environ.get("MUSICX_FFPROBE", "ffprobe")
+
+# 波形峰值分辨率：每秒采样多少个峰值点
+PEAKS_PER_SEC = 600
+
+for folder in (ASSET_DIR, PEAK_DIR, EXPORT_DIR):
+    folder.mkdir(parents=True, exist_ok=True)
+
+app = Flask(__name__, static_folder="static", static_url_path="/static")
+app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assets (
+    id TEXT PRIMARY KEY,
+    project_id INTEGER NOT NULL,
+    filename TEXT NOT NULL,
+    path TEXT NOT NULL,
+    duration REAL NOT NULL DEFAULT 0,
+    sample_rate INTEGER NOT NULL DEFAULT 0,
+    channels INTEGER NOT NULL DEFAULT 0,
+    bitrate INTEGER NOT NULL DEFAULT 0,
+    codec TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tracks (
+    id TEXT PRIMARY KEY,
+    project_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    position INTEGER NOT NULL DEFAULT 0,
+    volume REAL NOT NULL DEFAULT 1.0,
+    muted INTEGER NOT NULL DEFAULT 0,
+    solo INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS clips (
+    id TEXT PRIMARY KEY,
+    track_id TEXT NOT NULL,
+    asset_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    start REAL NOT NULL DEFAULT 0,
+    src_in REAL NOT NULL DEFAULT 0,
+    src_out REAL NOT NULL DEFAULT 0,
+    gain REAL NOT NULL DEFAULT 1.0,
+    fade_in REAL NOT NULL DEFAULT 0,
+    fade_out REAL NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_clips_track ON clips(track_id);
+
+CREATE TABLE IF NOT EXISTS remixes (
+    id TEXT PRIMARY KEY,
+    clip_id TEXT NOT NULL,
+    stems TEXT NOT NULL,
+    gains TEXT NOT NULL,
+    mix_asset_id TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_remixes_clip ON remixes(clip_id);
+
+CREATE TABLE IF NOT EXISTS app_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+
+# ---------------------------------------------------------------------------
+# 数据库
+# ---------------------------------------------------------------------------
+
+def now_iso() -> str:
+    return datetime.now().isoformat(timespec="seconds")
+
+
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def query_all(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
+    with closing(connect()) as conn:
+        return conn.execute(sql, args).fetchall()
+
+
+def query_one(sql: str, args: tuple = ()) -> sqlite3.Row | None:
+    with closing(connect()) as conn:
+        return conn.execute(sql, args).fetchone()
+
+
+def execute(sql: str, args: tuple = ()) -> None:
+    with closing(connect()) as conn, conn:
+        conn.execute(sql, args)
+
+
+def init_db() -> None:
+    with closing(connect()) as conn, conn:
+        conn.executescript(SCHEMA)
+        project = conn.execute("SELECT id FROM projects ORDER BY id LIMIT 1").fetchone()
+        if project is None:
+            cursor = conn.execute(
+                "INSERT INTO projects(name, created_at) VALUES(?, ?)",
+                ("未命名项目", now_iso()),
+            )
+            project_id = cursor.lastrowid
+            for index in range(4):
+                conn.execute(
+                    "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
+                    "VALUES(?, ?, ?, ?, ?, 0, 0)",
+                    (uuid.uuid4().hex, project_id, f"轨道 {index + 1}", index, 1.0),
+                )
+        else:
+            project_id = project["id"]
+
+        state = conn.execute(
+            "SELECT value FROM app_state WHERE key = 'current_project_id'"
+        ).fetchone()
+        current = None
+        if state is not None:
+            try:
+                current = conn.execute(
+                    "SELECT id FROM projects WHERE id = ?", (int(state["value"]),)
+                ).fetchone()
+            except (TypeError, ValueError):
+                current = None
+        if current is None:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_state(key, value) VALUES('current_project_id', ?)",
+                (str(project_id),),
+            )
+
+
+def set_active_project(project_id: int) -> None:
+    execute(
+        "INSERT OR REPLACE INTO app_state(key, value) VALUES('current_project_id', ?)",
+        (str(project_id),),
+    )
+
+
+def create_project(name: str) -> sqlite3.Row:
+    with closing(connect()) as conn, conn:
+        cursor = conn.execute(
+            "INSERT INTO projects(name, created_at) VALUES(?, ?)",
+            (name, now_iso()),
+        )
+        project_id = cursor.lastrowid
+        for index in range(4):
+            conn.execute(
+                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
+                "VALUES(?, ?, ?, ?, ?, 0, 0)",
+                (uuid.uuid4().hex, project_id, f"轨道 {index + 1}", index, 1.0),
+            )
+    return query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+
+
+def active_project() -> sqlite3.Row:
+    state = query_one("SELECT value FROM app_state WHERE key = 'current_project_id'")
+    project = None
+    if state is not None:
+        try:
+            project = query_one("SELECT * FROM projects WHERE id = ?", (int(state["value"]),))
+        except (TypeError, ValueError):
+            project = None
+    if project is None:
+        project = query_one("SELECT * FROM projects ORDER BY id LIMIT 1")
+        if project is None:
+            project = create_project("未命名项目")
+        set_active_project(project["id"])
+    return project
+
+
+# ---------------------------------------------------------------------------
+# 音频工具
+# ---------------------------------------------------------------------------
+
+def probe_audio(path: Path) -> dict:
+    """用 ffprobe 读取第一条音频流的元信息。"""
+    command = [
+        FFPROBE, "-v", "error", "-select_streams", "a:0",
+        "-show_entries",
+        "stream=codec_name,sample_rate,channels,bit_rate:format=duration,size",
+        "-of", "json", str(path),
+    ]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode != 0:
+        message = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "ffprobe 执行失败"
+        raise RuntimeError(message)
+
+    payload = json.loads(result.stdout or "{}")
+    streams = payload.get("streams") or []
+    if not streams:
+        raise RuntimeError("文件中没有音频流")
+
+    stream = streams[0]
+    container = payload.get("format") or {}
+    duration = float(container.get("duration") or 0)
+    if duration <= 0:
+        raise RuntimeError("无法读取音频时长")
+
+    return {
+        "duration": round(duration, 3),
+        "sample_rate": int(stream.get("sample_rate") or 0),
+        "channels": int(stream.get("channels") or 0),
+        "bitrate": int(stream.get("bit_rate") or container.get("bit_rate") or 0),
+        "codec": str(stream.get("codec_name") or ""),
+        "size": int(container.get("size") or path.stat().st_size),
+    }
+
+
+def compute_peaks(path: Path, duration: float) -> list[float]:
+    """解码为单声道 8kHz PCM，再按时间分桶取振幅峰值。"""
+    command = [
+        FFMPEG, "-v", "error", "-i", str(path),
+        "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+    ]
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode != 0:
+        raise RuntimeError("ffmpeg 解码失败")
+
+    samples = array("h")
+    samples.frombytes(result.stdout)
+    if sys.byteorder == "big":
+        samples.byteswap()
+
+    total = len(samples)
+    buckets = max(1, int(duration * PEAKS_PER_SEC))
+    step = max(1, total // buckets)
+    peaks: list[float] = []
+    for index in range(buckets):
+        chunk = samples[index * step:(index + 1) * step]
+        if not chunk:
+            peaks.append(0.0)
+            continue
+        amplitude = max(abs(min(chunk)), abs(max(chunk))) / 32768.0
+        peaks.append(round(amplitude, 3))
+
+    # 归一化到 0~1，保证不同响度的素材在时间线上都有清晰可见的波形
+    peak_max = max(peaks) if peaks else 0.0
+    if peak_max > 0.001:
+        peaks = [round(min(1.0, value / peak_max), 3) for value in peaks]
+    return peaks
+
+
+# ---------------------------------------------------------------------------
+# 序列化
+# ---------------------------------------------------------------------------
+
+def serialize_asset(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "name": row["filename"],
+        "duration": float(row["duration"]),
+        "sample_rate": int(row["sample_rate"]),
+        "channels": int(row["channels"]),
+        "bitrate": int(row["bitrate"]),
+        "codec": row["codec"],
+        "size": int(row["size"]),
+        "url": f"/api/assets/{row['id']}/file",
+        "peaks_url": f"/api/assets/{row['id']}/peaks",
+        "peaks_per_sec": PEAKS_PER_SEC,
+    }
+
+
+def serialize_clip(row: sqlite3.Row) -> dict:
+    length = max(0.0, float(row["src_out"]) - float(row["src_in"]))
+    return {
+        "id": row["id"],
+        "track_id": row["track_id"],
+        "asset_id": row["asset_id"],
+        "name": row["name"],
+        "start": float(row["start"]),
+        "src_in": float(row["src_in"]),
+        "src_out": float(row["src_out"]),
+        "gain": float(row["gain"]),
+        "fade_in": float(row["fade_in"]),
+        "fade_out": float(row["fade_out"]),
+        "length": length,
+        "end": float(row["start"]) + length,
+    }
+
+
+def serialize_remix(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "stems": json.loads(row["stems"]),
+        "gains": json.loads(row["gains"]),
+        "mix_asset_id": row["mix_asset_id"],
+    }
+
+
+def add_asset(path: Path, display_name: str, project_id: int, asset_id: str | None = None) -> dict:
+    """把已存在的音频文件登记为素材（用于处理产物、分离音轨、再平衡混音）。"""
+    asset_id = asset_id or uuid.uuid4().hex
+    meta = probe_audio(path)
+    try:
+        peaks = compute_peaks(path, meta["duration"])
+    except Exception:  # noqa: BLE001
+        peaks = []
+    (PEAK_DIR / f"{asset_id}.json").write_text(
+        json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
+    )
+    execute(
+        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
+        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            asset_id,
+            project_id,
+            display_name,
+            str(path),
+            meta["duration"],
+            meta["sample_rate"],
+            meta["channels"],
+            meta["bitrate"],
+            meta["codec"],
+            meta["size"],
+            now_iso(),
+        ),
+    )
+    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    return serialize_asset(row)
+
+
+def delete_asset_if_unused(asset_id: str | None) -> None:
+    """删除不再被片段或再平衡引用的中间混音素材。"""
+    if not asset_id:
+        return
+    if query_one("SELECT id FROM clips WHERE asset_id = ? LIMIT 1", (asset_id,)):
+        return
+    if query_one("SELECT id FROM remixes WHERE mix_asset_id = ? LIMIT 1", (asset_id,)):
+        return
+    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        return
+    Path(row["path"]).unlink(missing_ok=True)
+    (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
+    execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+
+
+# ---------------------------------------------------------------------------
+# 命令生成
+# ---------------------------------------------------------------------------
+
+def quote_arg(value: str) -> str:
+    if any(char in value for char in ' ;,[]') or "\\" in value or "/" in value:
+        return '"' + value.replace('"', '\\"') + '"'
+    return value
+
+
+def format_command(args: list[str]) -> str:
+    return " ".join(
+        args[0] if index == 0 else quote_arg(str(arg))
+        for index, arg in enumerate(args)
+    )
+
+
+def build_render(output_path: Path | None = None) -> dict:
+    """把时间线转换成 ffmpeg filter_complex。"""
+    project = active_project()
+    tracks = query_all(
+        "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
+        (project["id"],),
+    )
+    empty = {"command": "", "duration": 0.0, "clip_count": 0, "args": []}
+    if not tracks:
+        return empty
+
+    solo_mode = any(bool(track["solo"]) for track in tracks)
+    active_ids = {
+        track["id"]
+        for track in tracks
+        if (bool(track["solo"]) if solo_mode else not bool(track["muted"]))
+    }
+    if not active_ids:
+        return empty
+
+    track_volume = {
+        track["id"]: float(track["volume"] if track["volume"] is not None else 1.0)
+        for track in tracks
+    }
+
+    placeholders = ",".join("?" for _ in active_ids)
+    rows = query_all(
+        f"""SELECT c.*, a.path AS asset_path
+            FROM clips c
+            JOIN assets a ON a.id = c.asset_id
+            WHERE c.track_id IN ({placeholders})
+            ORDER BY c.start""",
+        tuple(active_ids),
+    )
+    rows = [row for row in rows if float(row["src_out"]) - float(row["src_in"]) > 0.001]
+    if not rows:
+        return empty
+
+    # 同一个素材可能被多个片段引用，输入只声明一次
+    input_index: dict[str, int] = {}
+    input_paths: list[str] = []
+    for row in rows:
+        if row["asset_id"] not in input_index:
+            input_index[row["asset_id"]] = len(input_paths)
+            input_paths.append(row["asset_path"])
+
+    usage: dict[str, int] = {}
+    for row in rows:
+        usage[row["asset_id"]] = usage.get(row["asset_id"], 0) + 1
+
+    filters: list[str] = []
+    labels: dict[str, list[str]] = {}
+    for asset_id, count in usage.items():
+        index = input_index[asset_id]
+        if count == 1:
+            labels[asset_id] = [f"[{index}:a]"]
+        else:
+            outputs = "".join(f"[s{index}_{n}]" for n in range(count))
+            filters.append(f"[{index}:a]asplit={count}{outputs}")
+            labels[asset_id] = [f"[s{index}_{n}]" for n in range(count)]
+
+    cursor = {asset_id: 0 for asset_id in usage}
+    duration = 0.0
+    for number, row in enumerate(rows):
+        src_in = float(row["src_in"])
+        src_out = float(row["src_out"])
+        start = float(row["start"])
+        length = src_out - src_in
+        gain = float(row["gain"] or 1.0) * track_volume.get(row["track_id"], 1.0)
+        fade_in = float(row["fade_in"] or 0)
+        fade_out = float(row["fade_out"] or 0)
+
+        chain = [
+            f"atrim=start={src_in:.6f}:end={src_out:.6f}",
+            "asetpts=PTS-STARTPTS",
+            "aresample=48000",
+            "aformat=sample_fmts=fltp:channel_layouts=stereo",
+        ]
+        if abs(gain - 1.0) > 1e-4:
+            chain.append(f"volume={gain:.4f}")
+        if fade_in > 0:
+            chain.append(f"afade=t=in:st=0:d={min(fade_in, length):.4f}")
+        if fade_out > 0:
+            begin = max(0.0, length - fade_out)
+            chain.append(f"afade=t=out:st={begin:.4f}:d={min(fade_out, length):.4f}")
+        if start > 0.0005:
+            delay = int(round(start * 1000))
+            chain.append(f"adelay={delay}|{delay}")
+
+        label = labels[row["asset_id"]][cursor[row["asset_id"]]]
+        cursor[row["asset_id"]] += 1
+        filters.append(f"{label}{','.join(chain)}[a{number}]")
+        duration = max(duration, start + length)
+
+    if len(rows) == 1:
+        filters.append("[a0]anull[out]")
+    else:
+        inputs = "".join(f"[a{number}]" for number in range(len(rows)))
+        filters.append(
+            f"{inputs}amix=inputs={len(rows)}:normalize=0:dropout_transition=0,"
+            "alimiter=limit=0.95[out]"
+        )
+
+    filter_complex = ";".join(filters)
+    target = output_path or (EXPORT_DIR / "preview.wav")
+    args = [FFMPEG, "-y"]
+    for path in input_paths:
+        args += ["-i", path]
+    args += [
+        "-filter_complex", filter_complex,
+        "-map", "[out]",
+        "-ar", "48000", "-ac", "2",
+        "-c:a", "pcm_s16le",
+        str(target),
+    ]
+    return {
+        "command": format_command(args),
+        "duration": round(duration, 3),
+        "clip_count": len(rows),
+        "args": args,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 片段处理
+# ---------------------------------------------------------------------------
+
+OPERATIONS: dict[str, dict] = {
+    "denoise": {
+        "label": "降噪",
+        "desc": "FFT 降噪，适合底噪明显的录音。",
+        "params": [
+            {"key": "nr", "label": "降噪强度", "min": 6, "max": 30, "step": 1, "default": 12},
+            {"key": "nf", "label": "噪声门限 (dB)", "min": -80, "max": -20, "step": 1, "default": -25},
+        ],
+    },
+    "highpass": {
+        "label": "高通滤波",
+        "desc": "切掉低频轰鸣、桌面震动等噪音。",
+        "params": [
+            {"key": "frequency", "label": "截止频率 (Hz)", "min": 20, "max": 2000, "step": 5, "default": 80},
+        ],
+    },
+    "lowpass": {
+        "label": "低通滤波",
+        "desc": "切掉高频嘶声，让声音更柔和。",
+        "params": [
+            {"key": "frequency", "label": "截止频率 (Hz)", "min": 1000, "max": 20000, "step": 100, "default": 12000},
+        ],
+    },
+    "eq": {
+        "label": "三段均衡",
+        "desc": "分别调整低频、中频、高频的增益。",
+        "params": [
+            {"key": "low", "label": "低频 (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
+            {"key": "mid", "label": "中频 (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
+            {"key": "high", "label": "高频 (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
+        ],
+    },
+    "compressor": {
+        "label": "动态压缩",
+        "desc": "压小动态范围，让整体响度更稳定。",
+        "params": [
+            {"key": "threshold_db", "label": "阈值 (dB)", "min": -50, "max": 0, "step": 1, "default": -18},
+            {"key": "ratio", "label": "压缩比", "min": 1, "max": 20, "step": 0.5, "default": 3},
+            {"key": "makeup", "label": "补偿增益", "min": 1, "max": 4, "step": 0.1, "default": 1},
+        ],
+    },
+    "reverb": {
+        "label": "混响 / 延迟",
+        "desc": "加入空间反射感，适合人声和氛围。",
+        "params": [
+            {"key": "decay", "label": "衰减", "min": 0, "max": 0.9, "step": 0.05, "default": 0.4},
+            {"key": "delay", "label": "延迟 (ms)", "min": 10, "max": 200, "step": 5, "default": 60},
+        ],
+    },
+    "stereo": {
+        "label": "立体声加宽",
+        "desc": "拉开左右声道，让声场更宽。",
+        "params": [
+            {"key": "amount", "label": "强度", "min": 0, "max": 1, "step": 0.05, "default": 0.5},
+        ],
+    },
+    "normalize": {
+        "label": "响度归一化",
+        "desc": "按 EBU R128 标准统一响度，适合发布。",
+        "params": [
+            {"key": "i", "label": "目标响度 (LUFS)", "min": -30, "max": -5, "step": 0.5, "default": -16},
+            {"key": "tp", "label": "峰值上限 (dBTP)", "min": -3, "max": 0, "step": 0.1, "default": -1.5},
+        ],
+    },
+    "speed": {
+        "label": "变速 / 变调",
+        "desc": "使用 rubberband 保持音质的变速变调，会改变片段时长。",
+        "params": [
+            {"key": "tempo", "label": "速度倍率", "min": 0.5, "max": 2, "step": 0.01, "default": 1},
+            {"key": "pitch", "label": "音高倍率", "min": 0.5, "max": 2, "step": 0.01, "default": 1},
+        ],
+    },
+    "reverse": {
+        "label": "倒放",
+        "desc": "把整个片段反向播放。",
+        "params": [],
+    },
+}
+
+
+def resolve_params(operation: str, params: dict) -> dict:
+    definition = OPERATIONS.get(operation)
+    if definition is None:
+        raise ValueError("未知的处理方式")
+    values = {}
+    for spec in definition["params"]:
+        try:
+            value = float(params.get(spec["key"], spec["default"]))
+        except (TypeError, ValueError):
+            value = float(spec["default"])
+        values[spec["key"]] = max(float(spec["min"]), min(float(spec["max"]), value))
+    return values
+
+
+def effect_chain(operation: str, values: dict) -> list[str]:
+    if operation == "denoise":
+        return [f"afftdn=nr={values['nr']:.0f}:nf={values['nf']:.0f}"]
+    if operation == "highpass":
+        return [f"highpass=f={values['frequency']:.0f}"]
+    if operation == "lowpass":
+        return [f"lowpass=f={values['frequency']:.0f}"]
+    if operation == "eq":
+        chain = []
+        if abs(values["low"]) > 0.01:
+            chain.append(f"bass=g={values['low']:.1f}")
+        if abs(values["mid"]) > 0.01:
+            chain.append(f"equalizer=f=1000:t=q:w=1:g={values['mid']:.1f}")
+        if abs(values["high"]) > 0.01:
+            chain.append(f"treble=g={values['high']:.1f}")
+        return chain
+    if operation == "compressor":
+        threshold = 10 ** (values["threshold_db"] / 20)
+        return [
+            f"acompressor=threshold={threshold:.4f}:ratio={values['ratio']:.2f}"
+            f":attack=5:release=120:makeup={values['makeup']:.2f}"
+        ]
+    if operation == "reverb":
+        delay = values["delay"]
+        decay = values["decay"]
+        return [
+            f"aecho=0.8:0.9:{delay:.0f}|{delay * 2:.0f}"
+            f":{decay:.2f}|{decay * 0.5:.2f}"
+        ]
+    if operation == "stereo":
+        amount = values["amount"]
+        return [
+            f"stereowiden=delay=20:feedback={0.3 * amount:.2f}"
+            f":crossfeed={0.3 * amount:.2f}:drymix={1 - 0.2 * amount:.2f}"
+        ]
+    if operation == "normalize":
+        return [f"loudnorm=I={values['i']:.1f}:TP={values['tp']:.1f}:LRA=11"]
+    if operation == "speed":
+        if abs(values["tempo"] - 1) < 0.001 and abs(values["pitch"] - 1) < 0.001:
+            return []
+        return [f"rubberband=tempo={values['tempo']:.3f}:pitch={values['pitch']:.3f}"]
+    if operation == "reverse":
+        return ["areverse"]
+    return []
+
+
+def safe_file_stem(filename: str) -> str:
+    """生成安全的文件名主干，避免历史素材名里的斜杠截断。"""
+    cleaned = str(filename).replace("/", "").replace("\\", "").strip()
+    stem = Path(cleaned).stem.strip()
+    return stem or "素材"
+
+
+def process_args(clip: sqlite3.Row, chain: list[str], output: Path) -> list[str]:
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if asset is None:
+        raise ValueError("片段引用的素材不存在")
+
+    filters = [
+        f"atrim=start={float(clip['src_in']):.6f}:end={float(clip['src_out']):.6f}",
+        "asetpts=PTS-STARTPTS",
+    ]
+    filters.extend(chain)
+    filters.append("aresample=48000")
+    return [
+        FFMPEG, "-y", "-i", asset["path"], "-vn",
+        "-af", ",".join(filters),
+        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+        str(output),
+    ]
+
+
+def project_state() -> dict:
+    project = active_project()
+
+    assets = query_all(
+        "SELECT * FROM assets WHERE project_id = ? ORDER BY created_at",
+        (project["id"],),
+    )
+    tracks = query_all(
+        "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
+        (project["id"],),
+    )
+    remix_by_clip = {
+        row["clip_id"]: row for row in query_all("SELECT * FROM remixes")
+    }
+
+    result_tracks = []
+    for track in tracks:
+        clips = query_all(
+            "SELECT * FROM clips WHERE track_id = ? ORDER BY start, id",
+            (track["id"],),
+        )
+        clip_items = []
+        for clip in clips:
+            item = serialize_clip(clip)
+            remix = remix_by_clip.get(clip["id"])
+            if remix is not None:
+                item["remix"] = serialize_remix(remix)
+            clip_items.append(item)
+        result_tracks.append({
+            "id": track["id"],
+            "name": track["name"],
+            "position": int(track["position"]),
+            "volume": float(track["volume"]),
+            "muted": bool(track["muted"]),
+            "solo": bool(track["solo"]),
+            "clips": clip_items,
+        })
+
+    render = build_render()
+    projects = query_all("SELECT id, name FROM projects ORDER BY id")
+    return {
+        "project": {"id": project["id"], "name": project["name"]},
+        "projects": [{"id": item["id"], "name": item["name"]} for item in projects],
+        "active_project_id": project["id"],
+        "assets": [serialize_asset(asset) for asset in assets],
+        "tracks": result_tracks,
+        "render": {
+            "command": render["command"],
+            "duration": render["duration"],
+            "clip_count": render["clip_count"],
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# 路由
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Demucs 分轨引擎
+# ---------------------------------------------------------------------------
+
+DEMUCS_MODELS = [
+    {"id": "htdemucs", "label": "htdemucs · 4 轨", "signatures": ["955717e8"]},
+    {
+        "id": "htdemucs_ft",
+        "label": "htdemucs_ft · 4 轨（更准）",
+        "signatures": ["f7e0c4bc", "d12395a8", "92cfc3b6", "04573f0d"],
+    },
+    {"id": "htdemucs_6s", "label": "htdemucs_6s · 6 轨", "signatures": ["5c90dfd2"]},
+]
+
+STEM_LABELS = {
+    "vocals": "人声",
+    "drums": "鼓",
+    "bass": "贝斯",
+    "other": "其他",
+    "guitar": "吉他",
+    "piano": "钢琴",
+}
+
+SEPARATE_LOCK = threading.Lock()
+TASK_LOCK = threading.Lock()
+TASKS: dict[str, dict] = {}
+DEMUCS_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
+
+
+def demucs_paths() -> tuple[Path, Path | None, Path]:
+    """定位本项目复用的 Demucs 运行时与模型缓存。"""
+    root = BASE_DIR.parent / "Demucs"
+    python_env = os.environ.get("MUSICX_DEMUCS_PYTHON")
+    python = Path(python_env) if python_env else root / "python311-embed" / "python.exe"
+
+    gui_env = os.environ.get("MUSICX_DEMUCS_GUI")
+    gui: Path | None = Path(gui_env) if gui_env else None
+    if gui is None:
+        for candidate in sorted(root.glob("Demucs-GUI*")):
+            options = [candidate] + [item for item in candidate.glob("*") if item.is_dir()]
+            for option in options:
+                if (option / "torch").is_dir() and (option / "torchaudio").is_dir():
+                    gui = option
+                    break
+            if gui is not None:
+                break
+
+    models_env = os.environ.get("MUSICX_DEMUCS_MODELS")
+    models = Path(models_env) if models_env else root / "models"
+    return python, gui, models
+
+
+def demucs_env(gui: Path | None, models: Path) -> dict:
+    """Demucs 子进程所需的环境变量与 DLL 搜索路径。"""
+    env = os.environ.copy()
+    env["TORCH_HOME"] = str(models)
+    env["CUDA_MODULE_LOADING"] = "LAZY"
+    if gui is not None:
+        env["PATH"] = str(gui) + os.pathsep + env.get("PATH", "")
+        env["CUDNN_PATH"] = str(gui / "torch" / "lib")
+    return env
+
+
+def demucs_model_info(models_dir: Path) -> list[dict]:
+    checkpoints = models_dir / "hub" / "checkpoints"
+    items = []
+    for spec in DEMUCS_MODELS:
+        cached = False
+        if checkpoints.is_dir():
+            cached = all(
+                any(checkpoints.glob(f"*{signature}*"))
+                for signature in spec["signatures"]
+            )
+        items.append({"id": spec["id"], "label": spec["label"], "cached": cached})
+    return items
+
+
+def check_demucs(force: bool = False) -> dict:
+    """检测 Demucs 运行环境，结果缓存两分钟。"""
+    now = time.time()
+    cached = DEMUCS_CACHE["status"]
+    if not force and cached is not None and now - float(DEMUCS_CACHE["checked_at"]) < 120:
+        return cached  # type: ignore[return-value]
+
+    python, gui, models = demucs_paths()
+    status = {
+        "available": False,
+        "python": str(python),
+        "torch": "",
+        "cuda": False,
+        "device": "",
+        "error": "",
+        "models": demucs_model_info(models),
+    }
+    if not python.exists():
+        status["error"] = "未找到 Demucs 运行环境（python311-embed）"
+    elif gui is None:
+        status["error"] = "未找到 Demucs-GUI 的 torch 运行时"
+    else:
+        code = (
+            "import json, torch, torchaudio, demucs;"
+            "print(json.dumps({"
+            "'torch': torch.__version__,"
+            "'cuda': torch.cuda.is_available(),"
+            "'device': torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu'"
+            "}))"
+        )
+        try:
+            result = subprocess.run(
+                [str(python), "-c", code],
+                env=demucs_env(gui, models),
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            lines = [line for line in result.stdout.strip().splitlines() if line.startswith("{")]
+            if result.returncode != 0 or not lines:
+                tail = result.stderr.strip().splitlines()
+                status["error"] = (tail[-1] if tail else "Demucs 环境检测失败")[:300]
+            else:
+                status.update(json.loads(lines[-1]))
+                status["available"] = True
+        except Exception as exc:  # noqa: BLE001
+            status["error"] = str(exc)[:300]
+
+    DEMUCS_CACHE["checked_at"] = now
+    DEMUCS_CACHE["status"] = status
+    return status
+
+
+def _set_task(task_id: str, **fields) -> None:
+    with TASK_LOCK:
+        task = TASKS.get(task_id)
+        if task is not None:
+            task.update(fields)
+
+
+def remix_args(stems: list[dict], gains: dict, output: Path) -> list[str]:
+    """用四条 stem 和各自增益重新混合成一条音频。"""
+    args = [FFMPEG, "-y"]
+    filters = []
+    for index, stem in enumerate(stems):
+        asset = query_one("SELECT path FROM assets WHERE id = ?", (stem["asset_id"],))
+        if asset is None:
+            raise ValueError("分离音轨素材缺失")
+        args += ["-i", asset["path"]]
+        gain = float(gains.get(stem["stem"], 1.0))
+        filters.append(
+            f"[{index}:a]volume={gain:.4f},aresample=48000,"
+            "aformat=sample_fmts=fltp:channel_layouts=stereo"
+            f"[s{index}]"
+        )
+    labels = "".join(f"[s{index}]" for index in range(len(stems)))
+    filters.append(f"{labels}amix=inputs={len(stems)}:normalize=0:dropout_transition=0[out]")
+    args += [
+        "-filter_complex", ";".join(filters),
+        "-map", "[out]",
+        "-ar", "48000", "-ac", "2",
+        "-c:a", "pcm_s16le",
+        str(output),
+    ]
+    return args
+
+
+def create_remix(clip: sqlite3.Row, asset: sqlite3.Row, found: list, new_assets: list[dict]) -> dict:
+    """保持单轨的再平衡：生成一条混合素材并替换片段引用。"""
+    stems = []
+    gains = {}
+    for index, (stem, label, _path) in enumerate(found):
+        item = new_assets[index]
+        stems.append({
+            "stem": stem,
+            "label": label,
+            "asset_id": item["id"],
+            "name": item["name"],
+        })
+        gains[stem] = 1.0
+
+    output_id = uuid.uuid4().hex
+    output = ASSET_DIR / f"{output_id}.wav"
+    args = remix_args(stems, gains, output)
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode != 0:
+        output.unlink(missing_ok=True)
+        tail = result.stderr.strip().splitlines()
+        raise RuntimeError("再平衡混音失败：" + (tail[-1] if tail else "未知错误"))
+
+    mix_asset = add_asset(
+        output,
+        f"{safe_file_stem(asset['filename'])}_再平衡.wav",
+        asset["project_id"],
+        asset_id=output_id,
+    )
+    remix_id = uuid.uuid4().hex
+    old_remix = query_one("SELECT * FROM remixes WHERE clip_id = ?", (clip["id"],))
+    execute("DELETE FROM remixes WHERE clip_id = ?", (clip["id"],))
+    execute(
+        "INSERT INTO remixes(id, clip_id, stems, gains, mix_asset_id, created_at) "
+        "VALUES(?, ?, ?, ?, ?, ?)",
+        (
+            remix_id,
+            clip["id"],
+            json.dumps(stems, ensure_ascii=False),
+            json.dumps(gains),
+            mix_asset["id"],
+            now_iso(),
+        ),
+    )
+    new_name = clip["name"]
+    if "再平衡" not in new_name:
+        new_name = f"{new_name} · 再平衡"
+    execute(
+        "UPDATE clips SET asset_id = ?, name = ? WHERE id = ?",
+        (mix_asset["id"], new_name, clip["id"]),
+    )
+    if old_remix is not None:
+        delete_asset_if_unused(old_remix["mix_asset_id"])
+    row = query_one("SELECT * FROM remixes WHERE id = ?", (remix_id,))
+    return {"remix": serialize_remix(row), "asset": mix_asset}
+
+
+def _separation_worker(
+    task_id: str,
+    clip: sqlite3.Row,
+    asset: sqlite3.Row,
+    model: str,
+    device: str,
+    place: bool,
+    mode: str,
+) -> None:
+    try:
+        python, gui, models = demucs_paths()
+        output_root = EXPORT_DIR / "separate" / task_id
+        output_root.mkdir(parents=True, exist_ok=True)
+
+        args = [
+            str(python), "-m", "demucs.separate",
+            "-n", model, "-d", device,
+            "-o", str(output_root),
+            str(asset["path"]),
+        ]
+        _set_task(task_id, status="running", message="正在加载 Demucs 模型…")
+
+        process = subprocess.Popen(
+            args,
+            env=demucs_env(gui, models),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        assert process.stdout is not None
+        for raw in process.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            if "TorchAudio's global backend is now deprecated" in line or line.startswith("demucs\\api.py"):
+                continue
+            match = re.search(r"(\d+)%", line)
+            if match:
+                progress = min(0.97, int(match.group(1)) / 100.0)
+                _set_task(task_id, progress=progress, message="正在分离音轨…")
+            elif "Separating track" in line:
+                _set_task(task_id, message="正在分离音轨…")
+            with TASK_LOCK:
+                task = TASKS.get(task_id)
+                if task is not None:
+                    task["log"] = (task["log"] + "\n" + line)[-4000:]
+
+        process.wait()
+        if process.returncode != 0:
+            with TASK_LOCK:
+                task = TASKS.get(task_id) or {}
+            tail = str(task.get("log", "")).strip().splitlines()
+            raise RuntimeError(tail[-1] if tail else "Demucs 执行失败")
+
+        _set_task(task_id, progress=0.98, message="正在保存音轨…")
+        found: list[tuple[str, str, Path]] = []
+        for stem, label in STEM_LABELS.items():
+            matches = sorted(output_root.rglob(f"{stem}.wav"))
+            if matches:
+                found.append((stem, label, matches[0]))
+        if not found:
+            raise RuntimeError("没有找到分离结果")
+
+        source_stem = safe_file_stem(asset["filename"])
+        new_assets = [
+            add_asset(path, f"{source_stem}_{label}.wav", asset["project_id"])
+            for _stem, label, path in found
+        ]
+
+        if mode == "remix":
+            created = create_remix(clip, asset, found, new_assets)
+            _set_task(
+                task_id,
+                status="done",
+                progress=1.0,
+                message="分离完成",
+                result={
+                    "assets": new_assets,
+                    "placed": 0,
+                    "mode": "remix",
+                    "remix": created["remix"],
+                    "mix_asset": created["asset"],
+                },
+            )
+            return
+
+        placed = 0
+        if place:
+            empty_tracks = query_all(
+                "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
+                "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
+                (asset["project_id"],),
+            )
+            missing = len(new_assets) - len(empty_tracks)
+            if missing > 0:
+                existing = query_all(
+                    "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
+                    (asset["project_id"],),
+                )
+                next_position = (max(int(item["position"]) for item in existing) + 1) if existing else 0
+                for offset in range(missing):
+                    execute(
+                        "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
+                        "VALUES(?, ?, ?, ?, ?, 0, 0)",
+                        (
+                            uuid.uuid4().hex,
+                            asset["project_id"],
+                            f"轨道 {next_position + 1}",
+                            next_position,
+                            1.0,
+                        ),
+                    )
+                    next_position += 1
+                empty_tracks = query_all(
+                    "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
+                    "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
+                    (asset["project_id"],),
+                )
+
+            for index, (row, track) in enumerate(zip(new_assets, empty_tracks)):
+                label = found[index][1]
+                execute("UPDATE tracks SET name = ? WHERE id = ?", (label, track["id"]))
+                execute(
+                    "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
+                    "gain, fade_in, fade_out) VALUES(?, ?, ?, ?, ?, 0, ?, 1, 0, 0)",
+                    (
+                        uuid.uuid4().hex,
+                        track["id"],
+                        row["id"],
+                        Path(row["name"]).stem,
+                        float(clip["start"]),
+                        row["duration"],
+                    ),
+                )
+                placed += 1
+
+        _set_task(
+            task_id,
+            status="done",
+            progress=1.0,
+            message="分离完成",
+            result={"assets": new_assets, "placed": placed, "mode": "tracks"},
+        )
+    except Exception as exc:  # noqa: BLE001
+        _set_task(task_id, status="error", message=str(exc)[:400])
+    finally:
+        SEPARATE_LOCK.release()
+
+
+def json_error(message: str, status: int = 400):
+    return jsonify({"error": message}), status
+
+
+@app.get("/")
+def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+
+@app.get("/api/project")
+def api_project():
+    return jsonify(project_state())
+
+
+@app.get("/api/projects")
+def api_projects():
+    projects = query_all("SELECT id, name FROM projects ORDER BY id")
+    return jsonify({
+        "projects": [{"id": item["id"], "name": item["name"]} for item in projects],
+        "active_project_id": active_project()["id"],
+    })
+
+
+@app.post("/api/projects")
+def api_create_project():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "新项目").strip()[:80] or "新项目"
+    project = create_project(name)
+    set_active_project(project["id"])
+    return jsonify({"project": {"id": project["id"], "name": project["name"]}}), 201
+
+
+@app.post("/api/projects/<int:project_id>/activate")
+def api_activate_project(project_id: int):
+    project = query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    if project is None:
+        return json_error("项目不存在", 404)
+    set_active_project(project_id)
+    return jsonify({"ok": True, "active_project_id": project_id})
+
+
+@app.post("/api/projects/<int:project_id>/cleanup-tracks")
+def api_cleanup_tracks(project_id: int):
+    project = query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    if project is None:
+        return json_error("项目不存在", 404)
+    tracks = query_all(
+        "SELECT * FROM tracks WHERE project_id = ? ORDER BY position", (project_id,)
+    )
+    empty = []
+    for track in tracks:
+        if query_one("SELECT 1 FROM clips WHERE track_id = ? LIMIT 1", (track["id"],)) is None:
+            empty.append(track)
+    # 至少保留一条空轨道，方便继续拖入素材
+    to_delete = empty[:-1] if empty else []
+    for track in to_delete:
+        execute("DELETE FROM tracks WHERE id = ?", (track["id"],))
+    return jsonify({
+        "deleted": len(to_delete),
+        "remaining": len(tracks) - len(to_delete),
+    })
+
+
+@app.patch("/api/projects/<int:project_id>")
+def api_rename_project(project_id: int):
+    project = query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    if project is None:
+        return json_error("项目不存在", 404)
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()[:80]
+    if not name:
+        return json_error("项目名不能为空")
+    execute("UPDATE projects SET name = ? WHERE id = ?", (name, project_id))
+    return jsonify({"ok": True, "project": {"id": project_id, "name": name}})
+
+
+@app.delete("/api/projects/<int:project_id>")
+def api_delete_project(project_id: int):
+    project = query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    if project is None:
+        return json_error("项目不存在", 404)
+    active = active_project()
+    assets = query_all("SELECT * FROM assets WHERE project_id = ?", (project_id,))
+    track_ids = [
+        row["id"] for row in query_all(
+            "SELECT id FROM tracks WHERE project_id = ?", (project_id,)
+        )
+    ]
+    if track_ids:
+        placeholders = ",".join("?" for _ in track_ids)
+        execute(f"DELETE FROM clips WHERE track_id IN ({placeholders})", tuple(track_ids))
+    execute("DELETE FROM remixes WHERE clip_id NOT IN (SELECT id FROM clips)")
+    execute("DELETE FROM tracks WHERE project_id = ?", (project_id,))
+    execute("DELETE FROM assets WHERE project_id = ?", (project_id,))
+    execute("DELETE FROM projects WHERE id = ?", (project_id,))
+    for asset in assets:
+        Path(asset["path"]).unlink(missing_ok=True)
+        (PEAK_DIR / f"{asset['id']}.json").unlink(missing_ok=True)
+    if active["id"] == project_id:
+        remaining = query_one("SELECT * FROM projects ORDER BY id LIMIT 1")
+        if remaining is None:
+            remaining = create_project("未命名项目")
+        set_active_project(remaining["id"])
+    return jsonify({"ok": True, "active_project_id": active_project()["id"]})
+
+
+@app.get("/api/project/render")
+def api_render():
+    render = build_render()
+    return jsonify({
+        "command": render["command"],
+        "duration": render["duration"],
+        "clip_count": render["clip_count"],
+    })
+
+
+@app.post("/api/assets")
+def api_upload_asset():
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return json_error("没有收到文件")
+
+    suffix = Path(upload.filename).suffix.lower() or ".bin"
+    asset_id = uuid.uuid4().hex
+    path = ASSET_DIR / f"{asset_id}{suffix}"
+    upload.save(path)
+
+    try:
+        meta = probe_audio(path)
+    except Exception as exc:  # noqa: BLE001
+        path.unlink(missing_ok=True)
+        return json_error(f"无法读取音频：{exc}")
+
+    try:
+        peaks = compute_peaks(path, meta["duration"])
+        (PEAK_DIR / f"{asset_id}.json").write_text(
+            json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
+        )
+    except Exception:  # noqa: BLE001
+        # 峰值失败不影响素材本身可用
+        (PEAK_DIR / f"{asset_id}.json").write_text("[]", encoding="utf-8")
+
+    project = active_project()
+    execute(
+        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
+        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            asset_id,
+            project["id"],
+            upload.filename,
+            str(path),
+            meta["duration"],
+            meta["sample_rate"],
+            meta["channels"],
+            meta["bitrate"],
+            meta["codec"],
+            meta["size"],
+            now_iso(),
+        ),
+    )
+    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    return jsonify(serialize_asset(row)), 201
+
+
+@app.get("/api/assets/<asset_id>/file")
+def api_asset_file(asset_id: str):
+    row = query_one("SELECT path FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    return send_file(row["path"], conditional=True)
+
+
+@app.get("/api/assets/<asset_id>/peaks")
+def api_asset_peaks(asset_id: str):
+    row = query_one("SELECT id FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    peak_path = PEAK_DIR / f"{asset_id}.json"
+    if not peak_path.exists():
+        return jsonify([])
+    return send_file(peak_path, mimetype="application/json")
+
+
+@app.delete("/api/assets/<asset_id>")
+def api_delete_asset(asset_id: str):
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if asset is None:
+        return json_error("素材不存在", 404)
+    if query_one("SELECT id FROM clips WHERE asset_id = ? LIMIT 1", (asset_id,)):
+        return json_error("素材正在被片段使用，请先删除相关片段", 400)
+    for remix in query_all("SELECT * FROM remixes"):
+        if any(stem["asset_id"] == asset_id for stem in json.loads(remix["stems"])):
+            return json_error("素材属于再平衡分轨，无法删除", 400)
+    Path(asset["path"]).unlink(missing_ok=True)
+    (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
+    execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/clips")
+def api_create_clip():
+    data = request.get_json(silent=True) or {}
+    track = query_one("SELECT * FROM tracks WHERE id = ?", (str(data.get("track_id") or ""),))
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (str(data.get("asset_id") or ""),))
+    if track is None or asset is None:
+        return json_error("轨道或素材不存在", 404)
+
+    clip_id = uuid.uuid4().hex
+    start = max(0.0, float(data.get("start") or 0))
+    execute(
+        "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, gain, fade_in, fade_out) "
+        "VALUES(?, ?, ?, ?, ?, 0, ?, 1, 0, 0)",
+        (clip_id, track["id"], asset["id"], Path(asset["filename"]).stem, start, asset["duration"]),
+    )
+    row = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    return jsonify(serialize_clip(row)), 201
+
+
+@app.patch("/api/clips/<clip_id>")
+def api_patch_clip(clip_id: str):
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    updates: dict[str, object] = {}
+    for field in ("start", "src_in", "src_out", "gain", "fade_in", "fade_out"):
+        if field in data:
+            try:
+                updates[field] = float(data[field])
+            except (TypeError, ValueError):
+                return json_error(f"字段 {field} 不是数字")
+    if "name" in data:
+        updates["name"] = str(data["name"])[:120]
+    if "track_id" in data:
+        track = query_one("SELECT id FROM tracks WHERE id = ?", (str(data["track_id"]),))
+        if track is None:
+            return json_error("目标轨道不存在", 404)
+        updates["track_id"] = track["id"]
+
+    merged = dict(clip)
+    merged.update(updates)
+    asset = query_one("SELECT duration FROM assets WHERE id = ?", (merged["asset_id"],))
+    if merged["start"] < 0:
+        return json_error("起点不能为负")
+    if merged["src_in"] < 0 or merged["src_out"] - merged["src_in"] < 0.05:
+        return json_error("入点/出点不合法")
+    if asset is not None and merged["src_out"] > float(asset["duration"]) + 0.05:
+        return json_error("出点超出素材时长")
+    if not 0 <= merged["gain"] <= 4:
+        return json_error("增益需在 0 到 4 之间")
+    if merged["fade_in"] < 0 or merged["fade_out"] < 0:
+        return json_error("淡入淡出不能为负")
+
+    if updates:
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        execute(
+            f"UPDATE clips SET {assignments} WHERE id = ?",
+            (*updates.values(), clip_id),
+        )
+    row = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    return jsonify(serialize_clip(row))
+
+
+@app.get("/api/engines")
+def api_engines():
+    return jsonify({
+        "ffmpeg": {"available": True},
+        "demucs": check_demucs(),
+        "uvr": {"available": False, "error": "UVR 模型适配将在后续接入"},
+    })
+
+
+@app.post("/api/separate")
+def api_separate():
+    data = request.get_json(silent=True) or {}
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (str(data.get("clip_id") or ""),))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if asset is None:
+        return json_error("片段引用的素材不存在", 404)
+
+    model = str(data.get("model") or "htdemucs")
+    if model not in {spec["id"] for spec in DEMUCS_MODELS}:
+        return json_error("不支持的分离模型")
+    device = "cuda" if str(data.get("device") or "").lower() == "cuda" else "cpu"
+    mode = "remix" if str(data.get("mode") or "").lower() == "remix" else "tracks"
+
+    if not SEPARATE_LOCK.acquire(blocking=False):
+        return json_error("已有分离任务在运行，请稍候", 409)
+
+    status = check_demucs()
+    if not status.get("available"):
+        SEPARATE_LOCK.release()
+        return json_error("Demucs 不可用：" + str(status.get("error") or "环境未就绪"), 400)
+    if device == "cuda" and not status.get("cuda"):
+        device = "cpu"
+
+    task_id = uuid.uuid4().hex
+    with TASK_LOCK:
+        TASKS[task_id] = {
+            "id": task_id,
+            "status": "queued",
+            "progress": 0.0,
+            "message": "排队中…",
+            "log": "",
+            "result": None,
+        }
+
+    try:
+        thread = threading.Thread(
+            target=_separation_worker,
+            args=(task_id, clip, asset, model, device, bool(data.get("place", True)), mode),
+            daemon=True,
+        )
+        thread.start()
+    except Exception as exc:  # noqa: BLE001
+        SEPARATE_LOCK.release()
+        return json_error(f"无法启动分离任务：{exc}", 500)
+
+    return jsonify({"task_id": task_id}), 202
+
+
+@app.get("/api/tasks/<task_id>")
+def api_task(task_id: str):
+    task = TASKS.get(task_id)
+    if task is None:
+        return json_error("任务不存在", 404)
+    return jsonify({
+        key: task.get(key)
+        for key in ("id", "status", "progress", "message", "log", "result")
+    })
+
+
+@app.patch("/api/remixes/<remix_id>")
+def api_update_remix(remix_id: str):
+    remix = query_one("SELECT * FROM remixes WHERE id = ?", (remix_id,))
+    if remix is None:
+        return json_error("再平衡记录不存在", 404)
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (remix["clip_id"],))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    current_asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if current_asset is None:
+        return json_error("混音素材不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    incoming = data.get("gains") or {}
+    stems = json.loads(remix["stems"])
+    gains = {}
+    for stem in stems:
+        try:
+            value = float(incoming.get(stem["stem"], 1.0))
+        except (TypeError, ValueError):
+            value = 1.0
+        gains[stem["stem"]] = max(0.0, min(2.0, value))
+
+    output_id = uuid.uuid4().hex
+    output = ASSET_DIR / f"{output_id}.wav"
+    try:
+        args = remix_args(stems, gains, output)
+    except ValueError as exc:
+        return json_error(str(exc))
+
+    started = time.perf_counter()
+    result = subprocess.run(args, capture_output=True, text=True)
+    elapsed = time.perf_counter() - started
+    if result.returncode != 0:
+        output.unlink(missing_ok=True)
+        tail = result.stderr.strip().splitlines()
+        return json_error("再平衡渲染失败：" + (tail[-1] if tail else "未知错误"), 500)
+
+    base = safe_file_stem(current_asset["filename"])
+    if base.endswith("_再平衡"):
+        base = base[:-len("_再平衡")]
+    mix_asset = add_asset(
+        output,
+        f"{base}_再平衡.wav",
+        current_asset["project_id"],
+        asset_id=output_id,
+    )
+    execute(
+        "UPDATE remixes SET gains = ?, mix_asset_id = ? WHERE id = ?",
+        (json.dumps(gains), mix_asset["id"], remix_id),
+    )
+    execute("UPDATE clips SET asset_id = ? WHERE id = ?", (mix_asset["id"], clip["id"]))
+    delete_asset_if_unused(current_asset["id"])
+    row = query_one("SELECT * FROM remixes WHERE id = ?", (remix_id,))
+    return jsonify({
+        "remix": serialize_remix(row),
+        "asset": mix_asset,
+        "command": format_command(args),
+        "elapsed": round(elapsed, 2),
+    })
+
+
+@app.get("/api/operations")
+def api_operations():
+    return jsonify([
+        {"id": key, **definition}
+        for key, definition in OPERATIONS.items()
+    ])
+
+
+@app.post("/api/clips/<clip_id>/process/preview")
+def api_process_preview(clip_id: str):
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    operation = str(data.get("operation") or "")
+    try:
+        values = resolve_params(operation, data.get("params") or {})
+        chain = effect_chain(operation, values)
+        args = process_args(clip, chain, EXPORT_DIR / "process_preview.wav")
+    except ValueError as exc:
+        return json_error(str(exc))
+    return jsonify({"command": format_command(args)})
+
+
+@app.post("/api/clips/<clip_id>/process")
+def api_process_clip(clip_id: str):
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if asset is None:
+        return json_error("片段引用的素材不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    operation = str(data.get("operation") or "")
+    definition = OPERATIONS.get(operation)
+    if definition is None:
+        return json_error("未知的处理方式")
+
+    values = resolve_params(operation, data.get("params") or {})
+    chain = effect_chain(operation, values)
+    new_asset_id = uuid.uuid4().hex
+    output = ASSET_DIR / f"{new_asset_id}.wav"
+    try:
+        args = process_args(clip, chain, output)
+    except ValueError as exc:
+        return json_error(str(exc))
+
+    started = time.perf_counter()
+    result = subprocess.run(args, capture_output=True, text=True)
+    elapsed = time.perf_counter() - started
+    if result.returncode != 0:
+        output.unlink(missing_ok=True)
+        tail = result.stderr.strip().splitlines()
+        return json_error("处理失败：" + (tail[-1] if tail else "未知错误"), 500)
+
+    try:
+        meta = probe_audio(output)
+    except Exception as exc:  # noqa: BLE001
+        output.unlink(missing_ok=True)
+        return json_error(f"处理结果无法读取：{exc}", 500)
+
+    try:
+        peaks = compute_peaks(output, meta["duration"])
+    except Exception:  # noqa: BLE001
+        peaks = []
+    (PEAK_DIR / f"{new_asset_id}.json").write_text(
+        json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
+    )
+
+    display_name = (
+        f"{safe_file_stem(asset['filename'])}_"
+        f"{definition['label'].replace('/', '').replace(chr(92), '').replace(' ', '')}.wav"
+    )
+    execute(
+        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
+        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            new_asset_id,
+            asset["project_id"],
+            display_name,
+            str(output),
+            meta["duration"],
+            meta["sample_rate"],
+            meta["channels"],
+            meta["bitrate"],
+            meta["codec"],
+            meta["size"],
+            now_iso(),
+        ),
+    )
+    execute(
+        "UPDATE clips SET asset_id = ?, src_in = 0, src_out = ? WHERE id = ?",
+        (new_asset_id, meta["duration"], clip_id),
+    )
+
+    new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    new_asset = query_one("SELECT * FROM assets WHERE id = ?", (new_asset_id,))
+    return jsonify({
+        "clip": serialize_clip(new_clip),
+        "asset": serialize_asset(new_asset),
+        "command": format_command(args),
+        "elapsed": round(elapsed, 2),
+    })
+
+
+@app.delete("/api/clips/<clip_id>")
+def api_delete_clip(clip_id: str):
+    if query_one("SELECT id FROM clips WHERE id = ?", (clip_id,)) is None:
+        return json_error("片段不存在", 404)
+    execute("DELETE FROM clips WHERE id = ?", (clip_id,))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/clips/<clip_id>/split")
+def api_split_clip(clip_id: str):
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    try:
+        at = round(float(data.get("at")), 3)
+    except (TypeError, ValueError):
+        return json_error("切割位置不合法")
+
+    length = float(clip["src_out"]) - float(clip["src_in"])
+    offset = at - float(clip["start"])
+    if offset <= 0.02 or offset >= length - 0.02:
+        return json_error("播放头不在片段内部")
+
+    new_src_in = float(clip["src_in"]) + offset
+    execute(
+        "UPDATE clips SET src_out = ?, fade_out = 0 WHERE id = ?",
+        (new_src_in, clip_id),
+    )
+
+    right_id = uuid.uuid4().hex
+    execute(
+        "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, gain, fade_in, fade_out) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        (
+            right_id,
+            clip["track_id"],
+            clip["asset_id"],
+            clip["name"],
+            at,
+            new_src_in,
+            clip["src_out"],
+            clip["gain"],
+            clip["fade_out"],
+        ),
+    )
+    left = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    right = query_one("SELECT * FROM clips WHERE id = ?", (right_id,))
+    return jsonify({"left": serialize_clip(left), "right": serialize_clip(right)})
+
+
+@app.patch("/api/tracks/<track_id>")
+def api_patch_track(track_id: str):
+    track = query_one("SELECT * FROM tracks WHERE id = ?", (track_id,))
+    if track is None:
+        return json_error("轨道不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    updates: dict[str, object] = {}
+    if "name" in data:
+        updates["name"] = str(data["name"])[:80]
+    if "volume" in data:
+        updates["volume"] = max(0.0, min(1.5, float(data["volume"])))
+    if "muted" in data:
+        updates["muted"] = 1 if data["muted"] else 0
+    if "solo" in data:
+        updates["solo"] = 1 if data["solo"] else 0
+
+    if updates:
+        assignments = ", ".join(f"{field} = ?" for field in updates)
+        execute(
+            f"UPDATE tracks SET {assignments} WHERE id = ?",
+            (*updates.values(), track_id),
+        )
+    row = query_one("SELECT * FROM tracks WHERE id = ?", (track_id,))
+    return jsonify({
+        "id": row["id"],
+        "name": row["name"],
+        "volume": float(row["volume"]),
+        "muted": bool(row["muted"]),
+        "solo": bool(row["solo"]),
+    })
+
+
+@app.post("/api/export")
+def api_export():
+    render = build_render()
+    if render["clip_count"] == 0:
+        return json_error("时间线为空，无法导出")
+
+    name = f"mix_{datetime.now():%Y%m%d_%H%M%S}.wav"
+    output = EXPORT_DIR / name
+    render = build_render(output)
+
+    started = time.perf_counter()
+    result = subprocess.run(render["args"], capture_output=True, text=True)
+    elapsed = time.perf_counter() - started
+    if result.returncode != 0:
+        tail = result.stderr.strip().splitlines()
+        return json_error("渲染失败：" + (tail[-1] if tail else "未知错误"), 500)
+
+    return jsonify({
+        "file": name,
+        "url": f"/api/exports/{name}",
+        "elapsed": round(elapsed, 2),
+        "duration": render["duration"],
+        "command": render["command"],
+    })
+
+
+@app.get("/api/exports/<path:filename>")
+def api_export_file(filename: str):
+    return send_from_directory(EXPORT_DIR, filename, conditional=True)
+
+
+@app.get("/api/health")
+def api_health():
+    return jsonify({"ok": True, "ffmpeg": FFMPEG, "ffprobe": FFPROBE})
+
+
+init_db()
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

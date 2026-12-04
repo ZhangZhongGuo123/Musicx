@@ -1,0 +1,105 @@
+// 与后端通信的薄封装
+async function request(url, options = {}) {
+  const response = await fetch(url, options);
+  let data = null;
+  const type = response.headers.get("content-type") || "";
+  if (type.includes("application/json")) {
+    data = await response.json();
+  }
+  if (!response.ok) {
+    throw new Error((data && data.error) || `请求失败 (${response.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  getProject: () => request("/api/project"),
+
+  getProjects: () => request("/api/projects"),
+
+  createProject: (name) => request("/api/projects", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  }),
+
+  activateProject: (id) => request(`/api/projects/${id}/activate`, { method: "POST" }),
+
+  renameProject: (id, name) => request(`/api/projects/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  }),
+
+  deleteProject: (id) => request(`/api/projects/${id}`, { method: "DELETE" }),
+
+  cleanupTracks: (id) => request(`/api/projects/${id}/cleanup-tracks`, { method: "POST" }),
+
+  deleteAsset: (id) => request(`/api/assets/${id}`, { method: "DELETE" }),
+
+  getRender: () => request("/api/project/render"),
+
+  uploadAsset: (file) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request("/api/assets", { method: "POST", body: form });
+  },
+
+  createClip: (trackId, assetId, start) => request("/api/clips", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ track_id: trackId, asset_id: assetId, start }),
+  }),
+
+  patchClip: (id, patch) => request(`/api/clips/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  }),
+
+  deleteClip: (id) => request(`/api/clips/${id}`, { method: "DELETE" }),
+
+  splitClip: (id, at) => request(`/api/clips/${id}/split`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ at }),
+  }),
+
+  patchTrack: (id, patch) => request(`/api/tracks/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  }),
+
+  getOperations: () => request("/api/operations"),
+
+  previewProcess: (id, operation, params) => request(`/api/clips/${id}/process/preview`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ operation, params }),
+  }),
+
+  processClip: (id, operation, params) => request(`/api/clips/${id}/process`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ operation, params }),
+  }),
+
+  getEngines: () => request("/api/engines"),
+
+  separate: (clipId, options) => request("/api/separate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clip_id: clipId, ...options }),
+  }),
+
+  getTask: (id) => request(`/api/tasks/${id}`),
+
+  updateRemix: (id, gains) => request(`/api/remixes/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ gains }),
+  }),
+
+  exportProject: () => request("/api/export", { method: "POST" }),
+};

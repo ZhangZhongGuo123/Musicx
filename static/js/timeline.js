@@ -1,0 +1,338 @@
+// 时间线画布：负责坐标换算、绘制与命中测试
+export const RULER_H = 28;
+export const TRACK_H = 72;
+
+const TICK_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
+
+function pickStep(pxPerSec, minPixels) {
+  for (const step of TICK_STEPS) {
+    if (step * pxPerSec >= minPixels) return step;
+  }
+  return TICK_STEPS[TICK_STEPS.length - 1];
+}
+
+function roundRect(ctx, x, y, width, height, radius) {
+  const r = Math.max(0, Math.min(radius, Math.abs(width) / 2, Math.abs(height) / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + width, y, x + width, y + height, r);
+  ctx.arcTo(x + width, y + height, x, y + height, r);
+  ctx.arcTo(x, y + height, x, y, r);
+  ctx.arcTo(x, y, x + width, y, r);
+  ctx.closePath();
+}
+
+function formatTick(seconds, showMillis) {
+  const safe = Math.max(0, seconds);
+  const minutes = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const label = `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  if (!showMillis) return label;
+  const millis = Math.floor((safe - Math.floor(safe)) * 1000);
+  return `${label}.${String(millis).padStart(3, "0")}`;
+}
+
+export class Timeline {
+  constructor(canvas, scrollEl, innerEl, state) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d");
+    this.scrollEl = scrollEl;
+    this.innerEl = innerEl;
+    this.state = state;
+    this.width = 0;
+    this.height = 0;
+
+    this._observer = new ResizeObserver(() => this.resize());
+    this._observer.observe(scrollEl);
+    this.scrollEl.addEventListener("scroll", () => this.draw());
+    this.layout();
+  }
+
+  layout() {
+    const width = Math.max(1, this.scrollEl.clientWidth);
+    const trackCount = Math.max(1, this.state.tracks.length);
+    const height = RULER_H + trackCount * TRACK_H;
+    const dpr = window.devicePixelRatio || 1;
+
+    this.width = width;
+    this.height = height;
+    this.canvas.style.width = `${width}px`;
+    this.canvas.style.height = `${height}px`;
+    this.canvas.width = Math.round(width * dpr);
+    this.canvas.height = Math.round(height * dpr);
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    const contentSeconds = Math.max(
+      this.state.viewDuration || 30,
+      width / this.state.pxPerSec
+    );
+    this.innerEl.style.width = `${Math.ceil(contentSeconds * this.state.pxPerSec)}px`;
+    this.innerEl.style.height = `${height}px`;
+  }
+
+  resize() {
+    this.layout();
+    this.draw();
+  }
+
+  timeToX(seconds) {
+    return seconds * this.state.pxPerSec - this.scrollEl.scrollLeft;
+  }
+
+  xToTime(x) {
+    return (x + this.scrollEl.scrollLeft) / this.state.pxPerSec;
+  }
+
+  trackIndexAt(y) {
+    if (y < RULER_H) return null;
+    const index = Math.floor((y - RULER_H) / TRACK_H);
+    return index >= 0 && index < this.state.tracks.length ? index : null;
+  }
+
+  draw() {
+    const ctx = this.ctx;
+    const state = this.state;
+    const width = this.width;
+    const height = this.height;
+    const pxPerSec = state.pxPerSec;
+
+    ctx.clearRect(0, 0, width, height);
+    ctx.fillStyle = "#0e1113";
+    ctx.fillRect(0, 0, width, height);
+
+    // 轨道背景
+    state.tracks.forEach((track, index) => {
+      const y = RULER_H + index * TRACK_H;
+      ctx.fillStyle = index % 2 === 0 ? "#101417" : "#12161a";
+      ctx.fillRect(0, y, width, TRACK_H);
+      ctx.strokeStyle = "#1c2328";
+      ctx.beginPath();
+      ctx.moveTo(0, y + TRACK_H - 0.5);
+      ctx.lineTo(width, y + TRACK_H - 0.5);
+      ctx.stroke();
+    });
+
+    // 网格与刻度
+    const major = pickStep(pxPerSec, 68);
+    const minor = pickStep(pxPerSec, 9);
+    const startTime = this.xToTime(0);
+    const endTime = this.xToTime(width);
+    const firstIndex = Math.floor(startTime / minor);
+    const lastIndex = Math.ceil(endTime / minor);
+
+    for (let i = firstIndex; i <= lastIndex; i += 1) {
+      const seconds = i * minor;
+      if (seconds < 0) continue;
+      const x = Math.round(this.timeToX(seconds)) + 0.5;
+      if (x < 0 || x > width) continue;
+      const isMajor = Math.abs(seconds / major - Math.round(seconds / major)) < 1e-6;
+      ctx.strokeStyle = isMajor ? "#232b30" : "#191f23";
+      ctx.beginPath();
+      ctx.moveTo(x, RULER_H);
+      ctx.lineTo(x, height);
+      ctx.stroke();
+    }
+
+    // 时间尺
+    ctx.fillStyle = "#111518";
+    ctx.fillRect(0, 0, width, RULER_H);
+    ctx.strokeStyle = "#262d32";
+    ctx.beginPath();
+    ctx.moveTo(0, RULER_H - 0.5);
+    ctx.lineTo(width, RULER_H - 0.5);
+    ctx.stroke();
+
+    ctx.font = "10px ui-monospace, Consolas, monospace";
+    ctx.textBaseline = "middle";
+    for (let i = firstIndex; i <= lastIndex; i += 1) {
+      const seconds = i * minor;
+      if (seconds < 0) continue;
+      const x = Math.round(this.timeToX(seconds)) + 0.5;
+      if (x < -50 || x > width + 50) continue;
+      const isMajor = Math.abs(seconds / major - Math.round(seconds / major)) < 1e-6;
+      ctx.strokeStyle = isMajor ? "#4a565e" : "#2c353b";
+      ctx.beginPath();
+      ctx.moveTo(x, isMajor ? 8 : 18);
+      ctx.lineTo(x, RULER_H - 1);
+      ctx.stroke();
+      if (isMajor) {
+        ctx.fillStyle = "#7d8a94";
+        ctx.fillText(formatTick(seconds, major < 1), x + 4, 8);
+      }
+    }
+
+    // 片段
+    const soloMode = state.tracks.some((track) => track.solo);
+    state.tracks.forEach((track, index) => {
+      const top = RULER_H + index * TRACK_H;
+      const dim = track.muted || (soloMode && !track.solo);
+      track.clips.forEach((clip) => {
+        this.drawClip(ctx, clip, top, index, dim);
+      });
+    });
+
+    // 空状态提示
+    const hasClips = state.tracks.some((track) => track.clips.length > 0);
+    if (!hasClips) {
+      ctx.fillStyle = "#4d5a63";
+      ctx.font = "12px 'Inter', 'Microsoft YaHei', sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        "从左侧素材库拖入音频，或点击「上传」添加文件",
+        width / 2,
+        RULER_H + (Math.max(1, state.tracks.length) * TRACK_H) / 2
+      );
+      ctx.textAlign = "left";
+    }
+
+    // 播放头
+    const playheadX = this.timeToX(state.playhead);
+    if (playheadX >= -1 && playheadX <= width + 1) {
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(playheadX + 0.5, 0);
+      ctx.lineTo(playheadX + 0.5, height);
+      ctx.stroke();
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.moveTo(playheadX - 5, 0);
+      ctx.lineTo(playheadX + 5, 0);
+      ctx.lineTo(playheadX, 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.lineWidth = 1;
+    }
+
+    // 框选
+    if (state.marquee) {
+      const { x0, y0, x1, y1 } = state.marquee;
+      const left = Math.min(x0, x1);
+      const top = Math.min(y0, y1);
+      const boxWidth = Math.abs(x1 - x0);
+      const boxHeight = Math.abs(y1 - y0);
+      ctx.fillStyle = "rgba(34, 211, 238, 0.08)";
+      ctx.fillRect(left, top, boxWidth, boxHeight);
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.75)";
+      ctx.strokeRect(left + 0.5, top + 0.5, boxWidth, boxHeight);
+    }
+  }
+
+  drawClip(ctx, clip, trackTop, trackIndex, dim) {
+    const state = this.state;
+    const pxPerSec = state.pxPerSec;
+    const length = clip.src_out - clip.src_in;
+    const x0 = this.timeToX(clip.start);
+    const x1 = this.timeToX(clip.start + length);
+    if (x1 < -20 || x0 > this.width + 20) return;
+
+    ctx.save();
+    if (dim) ctx.globalAlpha = 0.32;
+
+    const top = trackTop + 8;
+    const height = TRACK_H - 16;
+    const selected = state.selectedIds.has(clip.id);
+    const color = TRACK_COLORS[trackIndex % TRACK_COLORS.length];
+
+    roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
+    ctx.fillStyle = selected ? "#172b31" : "#1a2226";
+    ctx.fill();
+    ctx.strokeStyle = selected ? "#22d3ee" : "#2b353b";
+    ctx.stroke();
+
+    // 波形
+    const asset = state.assetMap.get(clip.asset_id);
+    if (asset && asset.peaks && asset.peaks.length) {
+      ctx.save();
+      roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
+      ctx.clip();
+
+      const peaks = asset.peaks;
+      const peaksPerSec = asset.peaks_per_sec || 300;
+      const centerY = top + height / 2;
+      const half = height / 2 - 5;
+      const startX = Math.max(0, Math.floor(x0));
+      const endX = Math.min(this.width, Math.ceil(x1));
+
+      ctx.fillStyle = selected ? "rgba(34, 211, 238, 0.72)" : "rgba(126, 160, 172, 0.5)";
+      for (let x = startX; x < endX; x += 1) {
+        const seconds = clip.src_in + (x - x0) / pxPerSec;
+        const index = Math.floor(seconds * peaksPerSec);
+        if (index < 0 || index >= peaks.length) continue;
+        const amplitude = peaks[index] * half;
+        if (amplitude <= 0.1) continue;
+        ctx.fillRect(x, centerY - amplitude, 1, amplitude * 2);
+      }
+
+      // 淡入淡出示意
+      const fadeIn = Math.min(clip.fade_in || 0, length);
+      const fadeOut = Math.min(clip.fade_out || 0, length);
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+      if (fadeIn > 0.01) {
+        ctx.beginPath();
+        ctx.moveTo(x0, top + height);
+        ctx.lineTo(x0 + fadeIn * pxPerSec, top);
+        ctx.stroke();
+      }
+      if (fadeOut > 0.01) {
+        ctx.beginPath();
+        ctx.moveTo(x1 - fadeOut * pxPerSec, top);
+        ctx.lineTo(x1, top + height);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // 片段标题
+    if (x1 - x0 > 46) {
+      ctx.save();
+      roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
+      ctx.clip();
+      ctx.fillStyle = selected ? "#d9f7fc" : "#b7c4cc";
+      ctx.font = "10.5px 'Inter', 'Microsoft YaHei', sans-serif";
+      ctx.textBaseline = "top";
+      ctx.fillText(clip.name, Math.max(6, x0 + 7), top + 5, Math.max(20, x1 - x0 - 14));
+      ctx.restore();
+    }
+
+    // 选中时显示裁剪把手
+    if (selected) {
+      ctx.fillStyle = "#22d3ee";
+      ctx.fillRect(x0, top + 4, 3, height - 8);
+      ctx.fillRect(x1 - 3, top + 4, 3, height - 8);
+    }
+
+    // 片段左上角的轨道色块
+    const baseAlpha = ctx.globalAlpha;
+    ctx.fillStyle = color;
+    ctx.globalAlpha = baseAlpha * 0.75;
+    ctx.fillRect(x0, top, Math.min(18, Math.max(2, x1 - x0)), 2);
+    ctx.globalAlpha = baseAlpha;
+    ctx.restore();
+  }
+
+  hitTest(x, y) {
+    if (y < RULER_H) {
+      return { type: "ruler", time: this.xToTime(x) };
+    }
+    const trackIndex = this.trackIndexAt(y);
+    if (trackIndex === null) return null;
+    const track = this.state.tracks[trackIndex];
+
+    for (let index = track.clips.length - 1; index >= 0; index -= 1) {
+      const clip = track.clips[index];
+      const length = clip.src_out - clip.src_in;
+      const x0 = this.timeToX(clip.start);
+      const x1 = this.timeToX(clip.start + length);
+      if (x >= x0 - 4 && x <= x1 + 4) {
+        let edge = null;
+        if (Math.abs(x - x0) <= 6) edge = "left";
+        else if (Math.abs(x - x1) <= 6) edge = "right";
+        return { type: "clip", clip, track, trackIndex, edge, time: this.xToTime(x) };
+      }
+    }
+    return { type: "track", track, trackIndex, time: this.xToTime(x) };
+  }
+}

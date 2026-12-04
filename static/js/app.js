@@ -1,0 +1,2013 @@
+import { api } from "./api.js";
+import { Player } from "./player.js";
+import { Timeline, RULER_H, TRACK_H } from "./timeline.js";
+
+const $ = (id) => document.getElementById(id);
+const MIN_CLIP = 0.05;
+const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
+
+const state = {
+  project: null,
+  projects: [],
+  activeProjectId: null,
+  assets: [],
+  assetMap: new Map(),
+  tracks: [],
+  selection: null,
+  selectedIds: new Set(),
+  activeTrackIndex: 0,
+  playhead: 0,
+  pxPerSec: 60,
+  viewDuration: 30,
+  loop: false,
+  marquee: null,
+};
+
+const player = new Player();
+
+const scrollEl = $("timelineScroll");
+const canvas = $("timelineCanvas");
+
+const timeline = new Timeline(canvas, scrollEl, $("timelineInner"), state);
+
+let drag = null;
+let pan = null;
+let marqueeDrag = null;
+let tickGeneration = 0;
+let contextTarget = null;
+let operations = null;
+let currentOperation = null;
+const processParams = new Map();
+let processPreviewTimer = null;
+let enginesStatus = null;
+let enginesPromise = null;
+let separationTask = null;
+let separationTimer = null;
+const separationOptions = { model: null, device: "cuda", place: true, mode: "remix" };
+let mixerMeterTimer = null;
+let mixerSaveTimer = null;
+let renderRefreshTimer = null;
+
+// ---------------------------------------------------------------------------
+// 工具函数
+// ---------------------------------------------------------------------------
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function formatDuration(seconds) {
+  const safe = Math.max(0, Number(seconds) || 0);
+  const minutes = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  return `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatTimecode(seconds) {
+  const safe = Math.max(0, Number(seconds) || 0);
+  const minutes = Math.floor(safe / 60);
+  const secs = Math.floor(safe % 60);
+  const millis = Math.floor((safe - Math.floor(safe)) * 1000);
+  return `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
+}
+
+function projectEnd() {
+  let end = 0;
+  for (const track of state.tracks) {
+    for (const clip of track.clips) {
+      end = Math.max(end, clip.start + clip.src_out - clip.src_in);
+    }
+  }
+  return end;
+}
+
+function findClip(clipId) {
+  if (!clipId) return null;
+  for (const track of state.tracks) {
+    const clip = track.clips.find((item) => item.id === clipId);
+    if (clip) return clip;
+  }
+  return null;
+}
+
+function findTrackOfClip(clipId) {
+  return state.tracks.find((track) => track.clips.some((clip) => clip.id === clipId)) || null;
+}
+
+function isSelected(clipId) {
+  return state.selectedIds.has(clipId);
+}
+
+function setSelection(ids, primary = null) {
+  const valid = ids.filter((id) => findClip(id));
+  state.selectedIds = new Set(valid);
+  state.selection = primary && state.selectedIds.has(primary)
+    ? primary
+    : (valid[0] || null);
+}
+
+function clearSelection() {
+  state.selectedIds = new Set();
+  state.selection = null;
+}
+
+function selectClip(clipId, additive = false) {
+  if (!clipId) {
+    clearSelection();
+    return;
+  }
+  if (additive) {
+    if (state.selectedIds.has(clipId)) {
+      state.selectedIds.delete(clipId);
+      state.selection = state.selectedIds.size ? [...state.selectedIds][0] : null;
+    } else {
+      state.selectedIds.add(clipId);
+      state.selection = clipId;
+    }
+  } else {
+    state.selectedIds = new Set([clipId]);
+    state.selection = clipId;
+  }
+}
+
+function selectAllClips() {
+  const ids = [];
+  state.tracks.forEach((track) => track.clips.forEach((clip) => ids.push(clip.id)));
+  setSelection(ids, ids[0] || null);
+  renderInspector();
+  draw();
+}
+
+function selectedClips() {
+  const clips = [];
+  state.tracks.forEach((track) => {
+    track.clips.forEach((clip) => {
+      if (state.selectedIds.has(clip.id)) clips.push(clip);
+    });
+  });
+  return clips;
+}
+
+// ---------------------------------------------------------------------------
+// 右键菜单 / 项目 / 素材
+// ---------------------------------------------------------------------------
+
+function hideContextMenu() {
+  const menu = $("contextMenu");
+  if (menu) menu.classList.add("hidden");
+}
+
+function showContextMenu(x, y, items) {
+  const menu = $("contextMenu");
+  if (!menu) return;
+  menu.innerHTML = items.map((item, index) => (
+    item.separator
+      ? '<div class="sep"></div>'
+      : `<button data-index="${index}" class="${item.danger ? "danger" : ""}">${escapeHtml(item.label)}</button>`
+  )).join("");
+  menu.classList.remove("hidden");
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = `${Math.min(x, window.innerWidth - rect.width - 8)}px`;
+  menu.style.top = `${Math.min(y, window.innerHeight - rect.height - 8)}px`;
+  menu.querySelectorAll("button").forEach((button) => {
+    button.addEventListener("click", () => {
+      const item = items[Number(button.dataset.index)];
+      hideContextMenu();
+      if (item && item.action) item.action();
+    });
+  });
+}
+
+function separationBusy() {
+  return separationTask
+    && (separationTask.status === "queued" || separationTask.status === "running");
+}
+
+async function switchProject(projectId) {
+  if (separationBusy()) {
+    setStatus("分离任务进行中，完成后才能切换项目", "warn");
+    await syncProject({ preserveView: true });
+    return;
+  }
+  try {
+    player.stop();
+    state.playhead = 0;
+    clearSelection();
+    await api.activateProject(projectId);
+    await syncProject();
+    setStatus("已切换项目");
+  } catch (error) {
+    setStatus(`切换项目失败：${error.message}`, "error");
+    await syncProject({ preserveView: true });
+  }
+}
+
+async function newProject() {
+  if (separationBusy()) {
+    setStatus("分离任务进行中，完成后才能新建项目", "warn");
+    return;
+  }
+  const input = window.prompt("新项目名称", "新项目");
+  if (input === null) return;
+  try {
+    player.stop();
+    state.playhead = 0;
+    clearSelection();
+    await api.createProject(input.trim() || "新项目");
+    await syncProject();
+    setStatus("已新建项目");
+  } catch (error) {
+    setStatus(`新建项目失败：${error.message}`, "error");
+  }
+}
+
+async function renameCurrentProject() {
+  const current = state.projects.find((item) => item.id === state.activeProjectId);
+  const input = window.prompt("重命名项目", current ? current.name : "");
+  if (input === null || !input.trim()) return;
+  try {
+    await api.renameProject(state.activeProjectId, input.trim());
+    await syncProject({ preserveView: true });
+    setStatus("项目已重命名");
+  } catch (error) {
+    setStatus(`重命名失败：${error.message}`, "error");
+  }
+}
+
+async function deleteCurrentProject() {
+  if (separationBusy()) {
+    setStatus("分离任务进行中，完成后才能删除项目", "warn");
+    return;
+  }
+  const current = state.projects.find((item) => item.id === state.activeProjectId);
+  if (!window.confirm(`删除项目「${current ? current.name : ""}」？其中的音频和素材会一起删除。`)) {
+    return;
+  }
+  try {
+    player.stop();
+    state.playhead = 0;
+    clearSelection();
+    await api.deleteProject(state.activeProjectId);
+    await syncProject();
+    setStatus("项目已删除");
+  } catch (error) {
+    setStatus(`删除项目失败：${error.message}`, "error");
+  }
+}
+
+async function cleanupTracks() {
+  if (separationBusy()) {
+    setStatus("分离任务进行中，完成后再清理轨道", "warn");
+    return;
+  }
+  try {
+    const result = await api.cleanupTracks(state.activeProjectId);
+    await syncProject({ preserveView: true });
+    setStatus(result.deleted ? `已清理 ${result.deleted} 条空轨道` : "没有需要清理的空轨道");
+  } catch (error) {
+    setStatus(`清理失败：${error.message}`, "error");
+  }
+}
+
+async function deleteAsset(assetId) {
+  try {
+    await api.deleteAsset(assetId);
+    await syncProject({ preserveView: true });
+    setStatus("素材已删除");
+  } catch (error) {
+    setStatus(`删除素材失败：${error.message}`, "error");
+  }
+}
+
+function addAssetToCurrentTrack(assetId) {
+  const track = state.tracks[state.activeTrackIndex] || state.tracks[0];
+  if (!track) return;
+  addClip(assetId, track.id, state.playhead);
+}
+
+function setStatus(message, kind = "") {
+  const bar = document.querySelector(".statusbar");
+  bar.classList.remove("error", "warn", "ok");
+  if (kind) bar.classList.add(kind);
+  $("statusText").textContent = message;
+}
+
+function pointOf(event) {
+  const rect = canvas.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function snapStep() {
+  const steps = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5];
+  return steps.find((step) => step * state.pxPerSec >= 7) || 5;
+}
+
+function snapTime(value) {
+  const step = snapStep();
+  let result = Math.round(value / step) * step;
+  if (Math.abs((value - state.playhead) * state.pxPerSec) < 6) {
+    result = state.playhead;
+  }
+  return Math.max(0, Math.round(result * 1000) / 1000);
+}
+
+function updateViewDuration() {
+  state.viewDuration = Math.max(30, projectEnd() + 5);
+}
+
+function updateTimecode() {
+  $("timecode").textContent = `${formatTimecode(state.playhead)} / ${formatTimecode(projectEnd())}`;
+}
+
+function updatePlayButton() {
+  $("btnPlay").textContent = player.playing ? "Ⅱ" : "▶";
+}
+
+function draw() {
+  timeline.draw();
+}
+
+// ---------------------------------------------------------------------------
+// 项目状态
+// ---------------------------------------------------------------------------
+
+async function syncProject(options = {}) {
+  const data = await api.getProject();
+  applyProject(data, options);
+  await loadPeaks();
+}
+
+function applyProject(data, options = {}) {
+  const firstLoad = !state.project;
+  const previousAssets = state.assetMap;
+  const scrollLeft = scrollEl.scrollLeft;
+  const zoom = state.pxPerSec;
+
+  // 复用已下载的波形峰值，避免重复请求
+  for (const asset of data.assets) {
+    const old = previousAssets.get(asset.id);
+    if (old && old.peaks) {
+      asset.peaks = old.peaks;
+      asset.peaks_per_sec = old.peaks_per_sec
+        || (asset.duration > 0 ? asset.peaks.length / asset.duration : 300);
+    }
+  }
+
+  state.project = data.project;
+  state.projects = data.projects || [];
+  state.activeProjectId = data.active_project_id || data.project.id;
+  state.assets = data.assets;
+  state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
+  state.tracks = data.tracks;
+
+  state.selectedIds = new Set(
+    [...state.selectedIds].filter((id) => findClip(id))
+  );
+  if (state.selection && !findClip(state.selection)) {
+    state.selection = state.selectedIds.size ? [...state.selectedIds][0] : null;
+  }
+  if (state.selection && !state.selectedIds.has(state.selection)) {
+    state.selectedIds.add(state.selection);
+  }
+  if (state.activeTrackIndex >= state.tracks.length) {
+    state.activeTrackIndex = 0;
+  }
+
+  updateViewDuration();
+  const projectSelect = $("projectSelect");
+  if (projectSelect) {
+    projectSelect.innerHTML = state.projects.map((item) => (
+      `<option value="${item.id}" ${item.id === state.activeProjectId ? "selected" : ""}>${escapeHtml(item.name)}</option>`
+    )).join("");
+  }
+
+  renderAssets();
+  renderTrackHeaders();
+  renderInspector();
+  $("commandPreview").textContent = data.render && data.render.command
+    ? data.render.command
+    : "（时间线为空）";
+
+  if (options.preserveView) {
+    state.pxPerSec = zoom;
+  } else {
+    state.pxPerSec = clamp((scrollEl.clientWidth || 900) / Math.max(state.viewDuration, 10), 2, 2000);
+  }
+
+  timeline.layout();
+  scrollEl.scrollLeft = options.preserveView ? scrollLeft : 0;
+  updateTimecode();
+  updatePlayButton();
+  draw();
+}
+
+async function loadPeaks() {
+  const used = new Set();
+  state.tracks.forEach((track) => {
+    track.clips.forEach((clip) => used.add(clip.asset_id));
+  });
+  const pending = state.assets.filter((asset) => !asset.peaks && used.has(asset.id));
+  if (!pending.length) return;
+  await Promise.all(pending.map(async (asset) => {
+    try {
+      const response = await fetch(asset.peaks_url);
+      if (!response.ok) return;
+      asset.peaks = await response.json();
+      // 旧素材是 300 点/秒，新素材是 600 点/秒，用实际长度反推，避免波形拉伸
+      asset.peaks_per_sec = asset.peaks.length && asset.duration > 0
+        ? asset.peaks.length / asset.duration
+        : 300;
+    } catch (error) {
+      // 峰值失败时保持占位，不影响其他功能
+    }
+  }));
+  draw();
+}
+
+// ---------------------------------------------------------------------------
+// 侧栏渲染
+// ---------------------------------------------------------------------------
+
+function renderAssets() {
+  const list = $("assetList");
+  if (!state.assets.length) {
+    list.innerHTML = '<div class="empty">还没有素材。点击顶栏「导入」或把音频拖进窗口。</div>';
+    return;
+  }
+  list.innerHTML = state.assets.map((asset) => `
+    <div class="asset-item" draggable="true" data-id="${asset.id}" title="拖到时间线，或双击插入">
+      <div class="asset-name">${escapeHtml(asset.name)}</div>
+      <div class="asset-meta">${formatDuration(asset.duration)} · ${(asset.sample_rate / 1000).toFixed(1)}k · ${asset.channels === 2 ? "立体声" : `${asset.channels} 声道`}</div>
+      <button class="asset-delete" data-delete="${asset.id}" title="删除素材">×</button>
+    </div>
+  `).join("");
+}
+
+function renderTrackHeaders() {
+  const wrap = $("trackHeaders");
+  const soloMode = state.tracks.some((track) => track.solo);
+  const rows = state.tracks.map((track, index) => {
+    const classes = [
+      "track-header",
+      track.muted ? "muted" : "",
+      track.solo ? "soloed" : "",
+      soloMode && !track.solo ? "inactive" : "",
+    ].filter(Boolean).join(" ");
+    return `
+    <div class="${classes}" data-track="${track.id}" style="--track-color: ${TRACK_COLORS[index % TRACK_COLORS.length]}">
+      <div class="th-head">
+        <span class="th-index">${String(index + 1).padStart(2, "0")}</span>
+        <span class="th-name">${escapeHtml(track.name)}</span>
+      </div>
+      <div class="th-controls">
+        <button class="th-btn ${track.muted ? "on" : ""}" data-act="mute" title="静音">M</button>
+        <button class="th-btn ${track.solo ? "on" : ""}" data-act="solo" title="独奏">S</button>
+        <input class="th-vol" type="range" min="0" max="1.5" step="0.01" value="${track.volume}" data-act="volume" title="音量">
+      </div>
+      <div class="th-meta">${track.clips.length} 个片段</div>
+    </div>
+    `;
+  }).join("");
+  wrap.innerHTML = '<div class="headers-spacer"></div>' + rows;
+}
+
+function renderInspector() {
+  const box = $("inspector");
+  const clip = findClip(state.selection);
+  if (!clip) {
+    box.innerHTML = '<div class="empty">在时间线中选择一个片段，这里会显示入点、出点、增益与淡入淡出。</div>';
+    renderSidePanelIfVisible();
+    return;
+  }
+  const asset = state.assetMap.get(clip.asset_id);
+  const length = clip.src_out - clip.src_in;
+
+  let remixHtml = "";
+  if (clip.remix) {
+    const rows = clip.remix.stems.map((stem) => {
+      const gain = clip.remix.gains[stem.stem] ?? 1;
+      return `
+        <div class="remix-row">
+          <label>${escapeHtml(stem.label)}</label>
+          <input type="range" min="0" max="200" step="1" value="${Math.round(gain * 100)}" data-stem="${stem.stem}">
+          <span class="remix-val">${Math.round(gain * 100)}%</span>
+        </div>
+      `;
+    }).join("");
+    remixHtml = `
+      <div class="remix-section">
+        <div class="remix-title">
+          <span>再平衡 · 分轨音量</span>
+          <button class="mini" id="btnResetRemix">重置</button>
+        </div>
+        ${rows}
+        <div class="remix-hint">释放推子后重新混合这一段，导出会使用同样的音量。</div>
+      </div>
+    `;
+  }
+
+  box.innerHTML = `
+    ${state.selectedIds.size > 1 ? `<div class="hint">已选中 ${state.selectedIds.size} 个片段，下面是主选片段的属性；Delete 会删除全部。</div>` : ""}
+    <div class="field">
+      <label>片段名称</label>
+      <input type="text" data-field="name" value="${escapeHtml(clip.name)}">
+    </div>
+    <div class="field">
+      <label>源文件</label>
+      <div class="static" title="${escapeHtml(asset ? asset.name : "")}">${escapeHtml(asset ? asset.name : "素材缺失")}</div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>起点（秒）</label>
+        <input type="number" step="0.01" min="0" data-field="start" value="${clip.start.toFixed(2)}">
+      </div>
+      <div class="field">
+        <label>增益</label>
+        <input type="number" step="0.05" min="0" max="4" data-field="gain" value="${clip.gain.toFixed(2)}">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>入点（秒）</label>
+        <input type="number" step="0.01" min="0" data-field="src_in" value="${clip.src_in.toFixed(2)}">
+      </div>
+      <div class="field">
+        <label>出点（秒）</label>
+        <input type="number" step="0.01" min="0" data-field="src_out" value="${clip.src_out.toFixed(2)}">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label>淡入（秒）</label>
+        <input type="number" step="0.01" min="0" data-field="fade_in" value="${clip.fade_in.toFixed(2)}">
+      </div>
+      <div class="field">
+        <label>淡出（秒）</label>
+        <input type="number" step="0.01" min="0" data-field="fade_out" value="${clip.fade_out.toFixed(2)}">
+      </div>
+    </div>
+    <div class="hint">片段时长 ${formatDuration(length)} · 素材 ${asset ? formatDuration(asset.duration) : "-"}</div>
+    ${remixHtml}
+  `;
+
+  box.querySelectorAll("input[data-field]").forEach((input) => {
+    input.addEventListener("change", async () => {
+      const field = input.dataset.field;
+      const patch = {};
+      if (field === "name") {
+        patch.name = input.value;
+      } else {
+        patch[field] = Number(input.value);
+      }
+      try {
+        await api.patchClip(clip.id, patch);
+        await syncProject({ preserveView: true });
+        setStatus("片段已更新");
+      } catch (error) {
+        setStatus(`更新失败：${error.message}`, "error");
+        await syncProject({ preserveView: true });
+      }
+    });
+  });
+
+  if (clip.remix) {
+    let busy = false;
+    const applyRemix = async () => {
+      if (busy) return;
+      const gains = {};
+      box.querySelectorAll("input[data-stem]").forEach((input) => {
+        gains[input.dataset.stem] = Number(input.value) / 100;
+      });
+      busy = true;
+      if (player.playing) {
+        state.playhead = player.currentTime();
+        player.stop();
+        updatePlayButton();
+        updateTimecode();
+      }
+      setStatus("正在重新混合这一段…");
+      try {
+        const result = await api.updateRemix(clip.remix.id, gains);
+        await syncProject({ preserveView: true });
+        setStatus(`再平衡完成，用时 ${result.elapsed}s`, "ok");
+      } catch (error) {
+        setStatus(`再平衡失败：${error.message}`, "error");
+        await syncProject({ preserveView: true });
+      } finally {
+        busy = false;
+      }
+    };
+
+    box.querySelectorAll("input[data-stem]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const value = input.closest(".remix-row").querySelector(".remix-val");
+        if (value) value.textContent = `${input.value}%`;
+      });
+      input.addEventListener("change", applyRemix);
+    });
+
+    const reset = $("btnResetRemix");
+    if (reset) {
+      reset.addEventListener("click", () => {
+        box.querySelectorAll("input[data-stem]").forEach((input) => {
+          input.value = 100;
+          const value = input.closest(".remix-row").querySelector(".remix-val");
+          if (value) value.textContent = "100%";
+        });
+        applyRemix();
+      });
+    }
+  }
+
+  renderSidePanelIfVisible();
+}
+
+function updateInspectorValues() {
+  const clip = findClip(state.selection);
+  if (!clip) return;
+  document.querySelectorAll("#inspector input[data-field]").forEach((input) => {
+    const field = input.dataset.field;
+    if (field === "name" || document.activeElement === input) return;
+    input.value = Number(clip[field]).toFixed(2);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 片段处理
+// ---------------------------------------------------------------------------
+
+function renderSidePanelIfVisible() {
+  if (!$("processor").classList.contains("hidden")) renderProcessor();
+  if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
+  if (!$("mixer").classList.contains("hidden")) renderMixer();
+}
+
+async function ensureOperations() {
+  if (!operations) {
+    operations = await api.getOperations();
+  }
+  return operations;
+}
+
+function renderProcessor() {
+  const box = $("processor");
+  const clip = findClip(state.selection);
+  if (!clip) {
+    box.innerHTML = '<div class="empty">先在时间线中选择一个片段，再选择处理方式。</div>';
+    return;
+  }
+  if (!operations) {
+    box.innerHTML = '<div class="empty">正在加载处理能力…</div>';
+    ensureOperations()
+      .then(renderProcessor)
+      .catch((error) => {
+        box.innerHTML = `<div class="empty">加载失败：${escapeHtml(error.message)}</div>`;
+      });
+    return;
+  }
+
+  if (!currentOperation || !operations.some((item) => item.id === currentOperation)) {
+    currentOperation = operations[0].id;
+  }
+  const operation = operations.find((item) => item.id === currentOperation);
+  if (!processParams.has(operation.id)) {
+    processParams.set(operation.id, Object.fromEntries(
+      operation.params.map((param) => [param.key, param.default])
+    ));
+  }
+  const values = processParams.get(operation.id);
+
+  box.innerHTML = `
+    <div class="field">
+      <label>处理方式</label>
+      <select id="opSelect">
+        ${operations.map((item) => `<option value="${item.id}" ${item.id === operation.id ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}
+      </select>
+    </div>
+    <div class="op-desc">${escapeHtml(operation.desc)}</div>
+    <div class="op-params">
+      ${operation.params.map((param) => `
+        <div class="field">
+          <label>${escapeHtml(param.label)}</label>
+          <input type="number" data-param="${param.key}" min="${param.min}" max="${param.max}" step="${param.step}" value="${values[param.key]}">
+        </div>
+      `).join("")}
+    </div>
+    <button id="btnApplyProcess" class="primary block">应用处理</button>
+    <pre id="processCommand" class="command mini-command">生成命令中…</pre>
+  `;
+
+  $("opSelect").addEventListener("change", (event) => {
+    currentOperation = event.target.value;
+    renderProcessor();
+  });
+
+  box.querySelectorAll("input[data-param]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const spec = operation.params.find((param) => param.key === input.dataset.param);
+      let value = Number(input.value);
+      if (!Number.isFinite(value)) value = spec.default;
+      values[input.dataset.param] = clamp(value, spec.min, spec.max);
+      requestProcessPreview();
+    });
+  });
+
+  $("btnApplyProcess").addEventListener("click", applyProcess);
+  requestProcessPreview();
+}
+
+function requestProcessPreview() {
+  clearTimeout(processPreviewTimer);
+  processPreviewTimer = setTimeout(async () => {
+    const clip = findClip(state.selection);
+    if (!clip) return;
+    try {
+      const result = await api.previewProcess(
+        clip.id,
+        currentOperation,
+        processParams.get(currentOperation) || {}
+      );
+      const preview = $("processCommand");
+      if (preview) preview.textContent = result.command;
+    } catch (error) {
+      const preview = $("processCommand");
+      if (preview) preview.textContent = `命令生成失败：${error.message}`;
+    }
+  }, 160);
+}
+
+async function applyProcess() {
+  const clip = findClip(state.selection);
+  if (!clip || !currentOperation) return;
+
+  if (player.playing) {
+    state.playhead = player.currentTime();
+    player.stop();
+    updatePlayButton();
+    updateTimecode();
+  }
+
+  const button = $("btnApplyProcess");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "处理中…";
+  }
+  setStatus("正在处理片段…");
+
+  try {
+    const result = await api.processClip(clip.id, currentOperation, processParams.get(currentOperation) || {});
+    selectClip(clip.id);
+    await syncProject({ preserveView: true });
+    setStatus(`处理完成：${result.asset.name}（${result.elapsed}s）`, "ok");
+    renderProcessor();
+  } catch (error) {
+    setStatus(`处理失败：${error.message}`, "error");
+    renderProcessor();
+  }
+}
+
+document.querySelectorAll(".panel-head.tabs .tab").forEach((tab) => {
+  tab.addEventListener("click", () => {
+    document.querySelectorAll(".panel-head.tabs .tab").forEach((item) => {
+      item.classList.toggle("active", item === tab);
+    });
+    const target = tab.dataset.tab;
+    $("inspector").classList.toggle("hidden", target !== "inspect");
+    $("processor").classList.toggle("hidden", target !== "process");
+    $("separator").classList.toggle("hidden", target !== "separate");
+    $("mixer").classList.toggle("hidden", target !== "mixer");
+    if (target === "process") renderProcessor();
+    if (target === "separate") renderSeparatePanel();
+    if (target === "mixer") renderMixer();
+    else stopMixerMeters();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Demucs 分轨
+// ---------------------------------------------------------------------------
+
+async function ensureEngines(force = false) {
+  if (enginesStatus && !force) return enginesStatus;
+  if (!enginesPromise) {
+    enginesPromise = api.getEngines()
+      .then((result) => {
+        enginesStatus = result;
+        return result;
+      })
+      .finally(() => {
+        enginesPromise = null;
+      });
+  }
+  return enginesPromise;
+}
+
+function updateEngineList() {
+  if (!enginesStatus) return;
+  const status = enginesStatus.demucs || {};
+  const item = document.querySelector('.engine-item[data-engine="demucs"]');
+  if (item) {
+    item.querySelector(".dot").classList.toggle("ok", Boolean(status.available));
+    const stateEl = item.querySelector(".engine-state");
+    stateEl.classList.toggle("ok", Boolean(status.available));
+    stateEl.classList.toggle("error", !status.available);
+    stateEl.textContent = status.available
+      ? (status.cuda ? "GPU 就绪" : "CPU 就绪")
+      : "不可用";
+    item.querySelector(".engine-desc").textContent = status.available
+      ? (status.device || "Demucs 已就绪")
+      : (status.error || "未检测到运行环境");
+  }
+
+  const uvr = enginesStatus.uvr || {};
+  const uvrItem = document.querySelector('.engine-item[data-engine="uvr"]');
+  if (uvrItem) {
+    uvrItem.querySelector(".dot").classList.toggle("ok", Boolean(uvr.available));
+    uvrItem.querySelector(".engine-state").textContent = uvr.available ? "就绪" : "待接入";
+  }
+}
+
+function updateTaskUI() {
+  const box = $("taskBox");
+  if (!box) return;
+  if (!separationTask) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+
+  const fill = $("taskFill");
+  const message = $("taskMessage");
+  const log = $("taskLog");
+  if (fill) fill.style.width = `${Math.round((separationTask.progress || 0) * 100)}%`;
+  const labels = { queued: "排队中", running: "分离中", done: "完成", error: "失败" };
+  if (message) {
+    message.textContent = `${labels[separationTask.status] || separationTask.status} · ${separationTask.message || ""}`;
+  }
+  if (log) log.textContent = separationTask.log || "等待 Demucs 输出…";
+
+  const running = separationTask.status === "queued" || separationTask.status === "running";
+  const button = $("btnSeparate");
+  if (button) {
+    const ready = enginesStatus && enginesStatus.demucs && enginesStatus.demucs.available;
+    button.disabled = running || !ready;
+    button.textContent = running ? "分离中…" : "开始分离";
+  }
+}
+
+function renderSeparatePanel() {
+  const box = $("separator");
+  const clip = findClip(state.selection);
+  if (!clip) {
+    box.innerHTML = '<div class="empty">先选择一个片段，再对它的素材做分轨。</div>';
+    return;
+  }
+  if (!enginesStatus) {
+    box.innerHTML = '<div class="empty">正在检测 Demucs 运行环境…</div>';
+    ensureEngines()
+      .then(() => {
+        updateEngineList();
+        renderSeparatePanel();
+      })
+      .catch((error) => {
+        box.innerHTML = `<div class="empty">检测失败：${escapeHtml(error.message)}</div>`;
+      });
+    return;
+  }
+
+  const demucs = enginesStatus.demucs || {};
+  const running = separationTask
+    && (separationTask.status === "queued" || separationTask.status === "running");
+  const models = demucs.models || [];
+  if (!separationOptions.model || !models.some((item) => item.id === separationOptions.model)) {
+    separationOptions.model = models.length ? models[0].id : "htdemucs";
+  }
+  if (!demucs.cuda) separationOptions.device = "cpu";
+
+  const deviceOptions = demucs.cuda
+    ? [["cuda", "CUDA · GPU"], ["cpu", "CPU"]]
+    : [["cpu", "CPU"]];
+
+  box.innerHTML = `
+    <div class="field">
+      <label>分离引擎</label>
+      <div class="static">${demucs.available ? `Demucs · ${escapeHtml(demucs.device || "")}` : "不可用"}</div>
+    </div>
+    <div class="field">
+      <label>分离方式</label>
+      <select id="sepMode" ${running ? "disabled" : ""}>
+        <option value="remix" ${separationOptions.mode === "remix" ? "selected" : ""}>原地再平衡（保持单轨）</option>
+        <option value="tracks" ${separationOptions.mode === "tracks" ? "selected" : ""}>分轨到轨道（4 条可见轨）</option>
+      </select>
+    </div>
+    <div class="op-desc">${separationOptions.mode === "remix"
+      ? "保持一条片段，在检查器里调节人声 / 鼓 / 贝斯 / 其他的音量。"
+      : "生成 4 条可见轨道，可在混音页统一调节各轨音量。"}</div>
+    <div class="field">
+      <label>模型</label>
+      <select id="sepModel" ${running ? "disabled" : ""}>
+        ${models.map((model) => `<option value="${model.id}" ${model.id === separationOptions.model ? "selected" : ""}>${escapeHtml(model.label)}${model.cached ? "" : "（首次需下载）"}</option>`).join("")}
+      </select>
+    </div>
+    <div class="field">
+      <label>设备</label>
+      <select id="sepDevice" ${running ? "disabled" : ""}>
+        ${deviceOptions.map(([value, label]) => `<option value="${value}" ${value === separationOptions.device ? "selected" : ""}>${label}</option>`).join("")}
+      </select>
+    </div>
+    ${separationOptions.mode === "tracks" ? `
+      <label class="checkbox-row">
+        <input type="checkbox" id="sepPlace" ${separationOptions.place ? "checked" : ""} ${running ? "disabled" : ""}>
+        分离后自动放到空轨道
+      </label>` : ""}
+    <button id="btnSeparate" class="primary block" ${!demucs.available || running ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
+    ${demucs.available ? "" : `<div class="task-message" style="color: var(--danger)">${escapeHtml(demucs.error || "Demucs 未就绪")}</div>`}
+    <div class="task-box ${separationTask ? "" : "hidden"}" id="taskBox">
+      <div class="progress-bar"><div class="progress-fill" id="taskFill"></div></div>
+      <div class="task-message" id="taskMessage"></div>
+      <pre class="command mini-command task-log" id="taskLog"></pre>
+    </div>
+  `;
+
+  const modelSelect = $("sepModel");
+  if (modelSelect) {
+    modelSelect.addEventListener("change", (event) => {
+      separationOptions.model = event.target.value;
+    });
+  }
+  const deviceSelect = $("sepDevice");
+  if (deviceSelect) {
+    deviceSelect.addEventListener("change", (event) => {
+      separationOptions.device = event.target.value;
+    });
+  }
+  const modeSelect = $("sepMode");
+  if (modeSelect) {
+    modeSelect.addEventListener("change", (event) => {
+      separationOptions.mode = event.target.value;
+      renderSeparatePanel();
+    });
+  }
+  const placeBox = $("sepPlace");
+  if (placeBox) {
+    placeBox.addEventListener("change", (event) => {
+      separationOptions.place = event.target.checked;
+    });
+  }
+  const button = $("btnSeparate");
+  if (button) button.addEventListener("click", startSeparation);
+
+  updateTaskUI();
+}
+
+async function startSeparation() {
+  const clip = findClip(state.selection);
+  if (!clip) return;
+  if (!enginesStatus || !enginesStatus.demucs || !enginesStatus.demucs.available) {
+    setStatus("Demucs 未就绪，请检查运行环境", "warn");
+    return;
+  }
+
+  const button = $("btnSeparate");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "分离中…";
+  }
+  setStatus("正在启动 Demucs 分离任务…");
+
+  try {
+    const result = await api.separate(clip.id, {
+      model: separationOptions.model,
+      device: separationOptions.device,
+      place: separationOptions.place,
+      mode: separationOptions.mode,
+    });
+    separationTask = {
+      id: result.task_id,
+      status: "queued",
+      progress: 0,
+      message: "排队中…",
+      log: "",
+      result: null,
+    };
+    renderSeparatePanel();
+    pollSeparation();
+  } catch (error) {
+    setStatus(`启动失败：${error.message}`, "error");
+    if (button) {
+      button.disabled = false;
+      button.textContent = "开始分离";
+    }
+  }
+}
+
+function pollSeparation() {
+  clearTimeout(separationTimer);
+  const tick = async () => {
+    if (!separationTask) return;
+    try {
+      const task = await api.getTask(separationTask.id);
+      separationTask = task;
+      updateTaskUI();
+
+      if (task.status === "done") {
+        const count = task.result && task.result.assets ? task.result.assets.length : 0;
+        const placed = task.result ? task.result.placed : 0;
+        const mode = task.result ? task.result.mode : "tracks";
+        await syncProject({ preserveView: true });
+        renderSeparatePanel();
+        if (mode === "remix") {
+          const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
+          if (inspectTab) inspectTab.click();
+          setStatus("分离完成：已生成原地再平衡片段，在检查器里调节各轨音量", "ok");
+        } else {
+          setStatus(`分离完成：新增 ${count} 条音轨${placed ? `，已放入 ${placed} 条轨道` : ""}`, "ok");
+        }
+        return;
+      }
+      if (task.status === "error") {
+        setStatus(`分离失败：${task.message}`, "error");
+        renderSeparatePanel();
+        return;
+      }
+      separationTimer = setTimeout(tick, 900);
+    } catch (error) {
+      setStatus(`任务状态获取失败：${error.message}`, "error");
+      separationTimer = setTimeout(tick, 1800);
+    }
+  };
+  tick();
+}
+
+// ---------------------------------------------------------------------------
+// 混音 / 再平衡
+// ---------------------------------------------------------------------------
+
+function refreshRenderCommand() {
+  clearTimeout(renderRefreshTimer);
+  renderRefreshTimer = setTimeout(async () => {
+    try {
+      const render = await api.getRender();
+      $("commandPreview").textContent = render.command || "（时间线为空）";
+    } catch (error) {
+      // 预览刷新失败不打断操作
+    }
+  }, 180);
+}
+
+function updateHeaderVolume(track) {
+  const header = document.querySelector(`.track-header[data-track="${track.id}"]`);
+  if (!header) return;
+  const slider = header.querySelector('input[data-act="volume"]');
+  if (slider) slider.value = track.volume;
+}
+
+function updateHeaderState(track) {
+  const header = document.querySelector(`.track-header[data-track="${track.id}"]`);
+  if (!header) return;
+  const mute = header.querySelector('button[data-act="mute"]');
+  const solo = header.querySelector('button[data-act="solo"]');
+  if (mute) mute.classList.toggle("on", track.muted);
+  if (solo) solo.classList.toggle("on", track.solo);
+}
+
+function updateMixerFader(track) {
+  const strip = document.querySelector(`.mixer-strip[data-track="${track.id}"]`);
+  if (!strip) return;
+  const fader = strip.querySelector(".mixer-fader");
+  const value = strip.querySelector(".mixer-value");
+  if (fader) fader.value = Math.round(track.volume * 100);
+  if (value) value.textContent = `${Math.round(track.volume * 100)}%`;
+}
+
+function updateMixerDimming() {
+  const anySolo = state.tracks.some((track) => track.solo);
+  document.querySelectorAll(".mixer-strip").forEach((strip) => {
+    const track = state.tracks.find((item) => item.id === strip.dataset.track);
+    if (!track) return;
+    strip.classList.toggle("muted", track.muted || (anySolo && !track.solo));
+    strip.classList.toggle("soloed", track.solo);
+    const mute = strip.querySelector('button[data-mix="mute"]');
+    const solo = strip.querySelector('button[data-mix="solo"]');
+    if (mute) mute.classList.toggle("on", track.muted);
+    if (solo) solo.classList.toggle("on", track.solo);
+  });
+}
+
+function startMixerMeters() {
+  if (mixerMeterTimer) return;
+  mixerMeterTimer = setInterval(() => {
+    if ($("mixer").classList.contains("hidden")) {
+      stopMixerMeters();
+      return;
+    }
+    const levels = player.getLevels();
+    document.querySelectorAll(".mixer-meter-fill").forEach((el) => {
+      const level = levels[el.dataset.meter] || 0;
+      el.style.width = `${Math.round(level * 100)}%`;
+    });
+  }, 80);
+}
+
+function stopMixerMeters() {
+  if (mixerMeterTimer) {
+    clearInterval(mixerMeterTimer);
+    mixerMeterTimer = null;
+  }
+  document.querySelectorAll(".mixer-meter-fill").forEach((el) => {
+    el.style.width = "0%";
+  });
+}
+
+function renderMixer() {
+  const box = $("mixer");
+  const tracks = state.tracks.filter((track) => track.clips.length > 0);
+  if (!tracks.length) {
+    box.innerHTML = '<div class="empty">时间线上还没有音频。拖入素材或分离出音轨后，这里会出现每条轨道的音量推子。</div>';
+    stopMixerMeters();
+    return;
+  }
+
+  box.innerHTML = `
+    <div class="mixer-head-row">
+      <span class="mixer-title">轨道混音 · 再平衡</span>
+      <button id="btnResetMix" class="mini mixer-reset">重置全部</button>
+    </div>
+    ${tracks.map((track) => {
+      const index = state.tracks.indexOf(track);
+      const color = TRACK_COLORS[index % TRACK_COLORS.length];
+      const volume = Math.round((track.volume ?? 1) * 100);
+      return `
+        <div class="mixer-strip ${track.muted ? "muted" : ""} ${track.solo ? "soloed" : ""}" data-track="${track.id}">
+          <div class="mixer-top">
+            <span class="mixer-dot" style="background: ${color}"></span>
+            <span class="mixer-name" title="${escapeHtml(track.name)}">${escapeHtml(track.name)}</span>
+            <span class="mixer-count">${track.clips.length} 片段</span>
+            <button class="th-btn ${track.solo ? "on" : ""}" data-mix="solo" title="独奏">S</button>
+            <button class="th-btn ${track.muted ? "on" : ""}" data-mix="mute" title="静音">M</button>
+          </div>
+          <div class="mixer-slider-row">
+            <input class="mixer-fader" type="range" min="0" max="150" step="1" value="${volume}" data-mix="volume">
+            <span class="mixer-value">${volume}%</span>
+          </div>
+          <div class="mixer-meter"><div class="mixer-meter-fill" data-meter="${track.id}"></div></div>
+        </div>
+      `;
+    }).join("")}
+  `;
+
+  box.querySelectorAll('input[data-mix="volume"]').forEach((input) => {
+    input.addEventListener("input", () => {
+      const strip = input.closest(".mixer-strip");
+      const track = state.tracks.find((item) => item.id === strip.dataset.track);
+      if (!track) return;
+      track.volume = Number(input.value) / 100;
+      const value = strip.querySelector(".mixer-value");
+      if (value) value.textContent = `${input.value}%`;
+      updateHeaderVolume(track);
+      player.applyMix(state);
+      clearTimeout(mixerSaveTimer);
+      mixerSaveTimer = setTimeout(async () => {
+        try {
+          await api.patchTrack(track.id, { volume: track.volume });
+          refreshRenderCommand();
+        } catch (error) {
+          setStatus(`音量保存失败：${error.message}`, "error");
+        }
+      }, 180);
+    });
+  });
+
+  box.querySelectorAll("button[data-mix]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const strip = button.closest(".mixer-strip");
+      const track = state.tracks.find((item) => item.id === strip.dataset.track);
+      if (!track) return;
+      if (button.dataset.mix === "mute") track.muted = !track.muted;
+      else track.solo = !track.solo;
+      player.applyMix(state);
+      updateHeaderState(track);
+      updateMixerDimming();
+      renderTrackHeaders();
+      draw();
+      try {
+        await api.patchTrack(track.id, { muted: track.muted, solo: track.solo });
+        refreshRenderCommand();
+      } catch (error) {
+        setStatus(`轨道更新失败：${error.message}`, "error");
+      }
+    });
+  });
+
+  const reset = $("btnResetMix");
+  if (reset) reset.addEventListener("click", resetMixer);
+
+  startMixerMeters();
+}
+
+async function resetMixer() {
+  const tracks = state.tracks.filter((track) => track.clips.length > 0);
+  if (!tracks.length) return;
+  tracks.forEach((track) => {
+    track.volume = 1;
+    track.muted = false;
+    track.solo = false;
+  });
+  player.applyMix(state);
+  renderTrackHeaders();
+  renderMixer();
+  refreshRenderCommand();
+  setStatus("混音已重置为 100%");
+  try {
+    await Promise.all(tracks.map((track) => api.patchTrack(track.id, {
+      volume: 1,
+      muted: false,
+      solo: false,
+    })));
+  } catch (error) {
+    setStatus(`重置失败：${error.message}`, "error");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 播放控制
+// ---------------------------------------------------------------------------
+
+async function togglePlay() {
+  const end = projectEnd();
+  if (end <= 0) {
+    setStatus("时间线为空，先拖入音频素材", "warn");
+    return;
+  }
+  if (player.playing) {
+    const position = Math.min(player.currentTime(), end);
+    player.stop();
+    state.playhead = position;
+    updatePlayButton();
+    updateTimecode();
+    draw();
+    return;
+  }
+
+  try {
+    if (state.playhead >= end - 0.01) state.playhead = 0;
+    await player.play(state.playhead, state);
+    updatePlayButton();
+    startTick();
+  } catch (error) {
+    setStatus(`播放失败：${error.message}`, "error");
+  }
+}
+
+function stopPlayback() {
+  player.stop();
+  state.playhead = 0;
+  updatePlayButton();
+  updateTimecode();
+  draw();
+}
+
+function startTick() {
+  const generation = ++tickGeneration;
+  const run = () => {
+    if (generation !== tickGeneration || !player.playing) return;
+    state.playhead = player.currentTime();
+    const end = projectEnd();
+
+    if (state.playhead >= end - 0.001) {
+      if (state.loop && end > 0) {
+        state.playhead = 0;
+        player.play(0, state)
+          .then(startTick)
+          .catch((error) => setStatus(`循环播放失败：${error.message}`, "error"));
+        return;
+      }
+      player.stop();
+      state.playhead = end;
+      updatePlayButton();
+      updateTimecode();
+      draw();
+      return;
+    }
+
+    updateTimecode();
+    draw();
+    autoScroll();
+    requestAnimationFrame(run);
+  };
+  requestAnimationFrame(run);
+}
+
+function autoScroll() {
+  const x = state.playhead * state.pxPerSec;
+  const left = scrollEl.scrollLeft;
+  const right = left + scrollEl.clientWidth;
+  if (x > right - 24) {
+    scrollEl.scrollLeft = Math.max(0, x - scrollEl.clientWidth * 0.6);
+  } else if (x < left) {
+    scrollEl.scrollLeft = Math.max(0, x - 24);
+  }
+}
+
+async function seek(seconds) {
+  state.playhead = clamp(seconds, 0, Math.max(projectEnd(), state.viewDuration));
+  updateTimecode();
+  draw();
+  if (player.playing) {
+    try {
+      await player.play(state.playhead, state);
+      startTick();
+    } catch (error) {
+      setStatus(`定位失败：${error.message}`, "error");
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 编辑操作
+// ---------------------------------------------------------------------------
+
+async function addClip(assetId, trackId, start) {
+  try {
+    const clip = await api.createClip(trackId, assetId, start);
+    selectClip(clip.id);
+    await syncProject({ preserveView: true });
+    setStatus("已添加片段");
+  } catch (error) {
+    setStatus(`添加失败：${error.message}`, "error");
+  }
+}
+
+async function deleteSelected() {
+  const clips = selectedClips();
+  if (!clips.length) {
+    setStatus("先选中片段", "warn");
+    return;
+  }
+  try {
+    await Promise.all(clips.map((clip) => api.deleteClip(clip.id)));
+    clearSelection();
+    await syncProject({ preserveView: true });
+    setStatus(`已删除 ${clips.length} 个片段`);
+  } catch (error) {
+    setStatus(`删除失败：${error.message}`, "error");
+  }
+}
+
+async function splitSelected() {
+  if (state.selectedIds.size !== 1) {
+    setStatus("切割只支持单个片段", "warn");
+    return;
+  }
+  const clip = findClip(state.selection);
+  if (!clip) {
+    setStatus("先选中一个片段", "warn");
+    return;
+  }
+  const at = state.playhead;
+  const length = clip.src_out - clip.src_in;
+  if (at <= clip.start + 0.02 || at >= clip.start + length - 0.02) {
+    setStatus("播放头需要位于片段内部", "warn");
+    return;
+  }
+  try {
+    const result = await api.splitClip(clip.id, at);
+    selectClip(result.right.id);
+    await syncProject({ preserveView: true });
+    setStatus("已在播放头处切割");
+  } catch (error) {
+    setStatus(`切割失败：${error.message}`, "error");
+  }
+}
+
+async function uploadFiles(files) {
+  const audioFiles = [...files].filter((file) =>
+    file.type.startsWith("audio/") || /\.(mp3|wav|flac|m4a|aac|ogg|opus|aiff?)$/i.test(file.name)
+  );
+  if (!audioFiles.length) {
+    setStatus("没有可用的音频文件", "warn");
+    return;
+  }
+
+  const usedTracks = new Set();
+  let overflow = Math.max(projectEnd(), state.playhead);
+  let createdAny = false;
+
+  for (const file of audioFiles) {
+    setStatus(`上传中：${file.name}`);
+    try {
+      const asset = await api.uploadAsset(file);
+
+      let track = state.tracks.find((item, index) =>
+        index >= state.activeTrackIndex && item.clips.length === 0 && !usedTracks.has(item.id)
+      );
+      let start = state.playhead;
+      if (!track) {
+        track = state.tracks[state.activeTrackIndex] || state.tracks[0] || null;
+        start = overflow;
+        overflow = start + asset.duration;
+      }
+      if (track) {
+        usedTracks.add(track.id);
+        const clip = await api.createClip(track.id, asset.id, start);
+        if (!createdAny) {
+          selectClip(clip.id);
+          createdAny = true;
+        }
+      }
+    } catch (error) {
+      setStatus(`上传失败：${error.message}`, "error");
+      return;
+    }
+  }
+
+  await syncProject({ preserveView: true });
+  setStatus(`已导入 ${audioFiles.length} 个文件并放入轨道`);
+}
+
+async function exportProject() {
+  if (!projectEnd()) {
+    setStatus("时间线为空，无法导出", "warn");
+    return;
+  }
+  const button = $("btnExport");
+  button.disabled = true;
+  const wasPlaying = player.playing;
+  if (wasPlaying) {
+    state.playhead = player.currentTime();
+    player.stop();
+    updatePlayButton();
+  }
+  setStatus("正在渲染…");
+  try {
+    const result = await api.exportProject();
+    setStatus(`导出完成，用时 ${result.elapsed}s`, "ok");
+    $("outputSlot").innerHTML = `<a href="${result.url}" download>下载 ${escapeHtml(result.file)}</a>`;
+  } catch (error) {
+    setStatus(`导出失败：${error.message}`, "error");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 缩放
+// ---------------------------------------------------------------------------
+
+function setZoom(nextPxPerSec, anchorTime = state.playhead) {
+  const anchorX = timeline.timeToX(anchorTime);
+  state.pxPerSec = clamp(nextPxPerSec, 2, 2000);
+  timeline.layout();
+  scrollEl.scrollLeft = Math.max(0, anchorTime * state.pxPerSec - anchorX);
+  draw();
+}
+
+function fitView() {
+  state.pxPerSec = clamp(scrollEl.clientWidth / Math.max(state.viewDuration, 5), 2, 2000);
+  timeline.layout();
+  scrollEl.scrollLeft = 0;
+  draw();
+}
+
+// ---------------------------------------------------------------------------
+// 画布交互
+// ---------------------------------------------------------------------------
+
+canvas.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  const point = pointOf(event);
+  const hit = timeline.hitTest(point.x, point.y);
+  if (!hit) return;
+
+  if (hit.type === "ruler") {
+    seek(hit.time);
+    return;
+  }
+
+  if (hit.type === "track") {
+    state.activeTrackIndex = hit.trackIndex;
+    marqueeDrag = {
+      startX: point.x,
+      startY: point.y,
+      additive: event.ctrlKey || event.metaKey,
+    };
+    state.marquee = { x0: point.x, y0: point.y, x1: point.x, y1: point.y };
+    canvas.setPointerCapture(event.pointerId);
+    draw();
+    return;
+  }
+
+  if (hit.type === "clip") {
+    selectClip(hit.clip.id, event.ctrlKey || event.metaKey);
+    state.activeTrackIndex = hit.trackIndex;
+    renderInspector();
+    draw();
+    if (!isSelected(hit.clip.id)) return;
+
+    if (hit.edge) {
+      drag = {
+        mode: hit.edge === "left" ? "trim-left" : "trim-right",
+        clip: hit.clip,
+        trackIndex: hit.trackIndex,
+        origin: { ...hit.clip },
+        asset: state.assetMap.get(hit.clip.asset_id),
+      };
+    } else {
+      drag = {
+        mode: "move",
+        clip: hit.clip,
+        trackIndex: hit.trackIndex,
+        origin: { ...hit.clip },
+        grabOffset: hit.time - hit.clip.start,
+      };
+    }
+    canvas.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  }
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  if (marqueeDrag) {
+    const point = pointOf(event);
+    state.marquee = {
+      x0: marqueeDrag.startX,
+      y0: marqueeDrag.startY,
+      x1: point.x,
+      y1: point.y,
+    };
+    draw();
+    return;
+  }
+  if (!drag) {
+    const point = pointOf(event);
+    const hit = timeline.hitTest(point.x, point.y);
+    let cursor = "default";
+    if (hit && hit.type === "ruler") cursor = "pointer";
+    if (hit && hit.type === "clip") cursor = hit.edge ? "ew-resize" : "grab";
+    canvas.style.cursor = cursor;
+    return;
+  }
+
+  const point = pointOf(event);
+  const time = timeline.xToTime(point.x);
+  const clip = drag.clip;
+  const origin = drag.origin;
+
+  if (drag.mode === "move") {
+    clip.start = snapTime(Math.max(0, time - drag.grabOffset));
+    const index = timeline.trackIndexAt(point.y);
+    if (index !== null && index !== drag.trackIndex) {
+      const fromTrack = state.tracks[drag.trackIndex];
+      fromTrack.clips = fromTrack.clips.filter((item) => item.id !== clip.id);
+      state.tracks[index].clips.push(clip);
+      clip.track_id = state.tracks[index].id;
+      drag.trackIndex = index;
+      state.activeTrackIndex = index;
+      renderTrackHeaders();
+    }
+  } else if (drag.mode === "trim-left") {
+    const maxIn = origin.src_out - MIN_CLIP;
+    let nextIn = clamp(snapTime(origin.src_in + (time - origin.start)), 0, maxIn);
+    let nextStart = Math.max(0, origin.start + (nextIn - origin.src_in));
+    nextIn = origin.src_in + (nextStart - origin.start);
+    clip.src_in = Math.max(0, nextIn);
+    clip.start = nextStart;
+  } else {
+    const originEnd = origin.start + (origin.src_out - origin.src_in);
+    const maxOut = drag.asset ? drag.asset.duration : origin.src_out;
+    clip.src_out = clamp(
+      snapTime(origin.src_out + (time - originEnd)),
+      origin.src_in + MIN_CLIP,
+      maxOut
+    );
+  }
+
+  updateInspectorValues();
+  draw();
+});
+
+async function finishDrag(event) {
+  if (marqueeDrag) {
+    const stateMarquee = state.marquee;
+    const additive = marqueeDrag.additive;
+    marqueeDrag = null;
+    state.marquee = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    const boxWidth = stateMarquee ? Math.abs(stateMarquee.x1 - stateMarquee.x0) : 0;
+    const boxHeight = stateMarquee ? Math.abs(stateMarquee.y1 - stateMarquee.y0) : 0;
+    if (boxWidth < 4 && boxHeight < 4) {
+      if (!additive) clearSelection();
+      renderInspector();
+      seek(timeline.xToTime(pointOf(event).x));
+      draw();
+      return;
+    }
+
+    const left = Math.min(stateMarquee.x0, stateMarquee.x1);
+    const right = Math.max(stateMarquee.x0, stateMarquee.x1);
+    const top = Math.min(stateMarquee.y0, stateMarquee.y1);
+    const bottom = Math.max(stateMarquee.y0, stateMarquee.y1);
+    const ids = [];
+    state.tracks.forEach((track, index) => {
+      const trackTop = RULER_H + index * TRACK_H + 8;
+      const trackBottom = trackTop + TRACK_H - 16;
+      if (trackBottom < top || trackTop > bottom) return;
+      track.clips.forEach((clip) => {
+        const x0 = timeline.timeToX(clip.start);
+        const x1 = timeline.timeToX(clip.start + clip.src_out - clip.src_in);
+        if (x1 < left || x0 > right) return;
+        ids.push(clip.id);
+      });
+    });
+
+    if (additive) {
+      ids.forEach((id) => state.selectedIds.add(id));
+      state.selection = ids[0] || state.selection;
+    } else {
+      setSelection(ids, ids[0] || null);
+    }
+    renderInspector();
+    draw();
+    setStatus(ids.length ? `已选中 ${state.selectedIds.size} 个片段` : "未选中片段");
+    return;
+  }
+  if (!drag) return;
+  const current = drag;
+  drag = null;
+  try {
+    canvas.releasePointerCapture(event.pointerId);
+  } catch (error) {
+    // 指针可能已经释放
+  }
+
+  const origin = current.origin;
+  const clip = current.clip;
+  const changed =
+    Math.abs(clip.start - origin.start) > 1e-4 ||
+    Math.abs(clip.src_in - origin.src_in) > 1e-4 ||
+    Math.abs(clip.src_out - origin.src_out) > 1e-4 ||
+    clip.track_id !== origin.track_id;
+
+  if (!changed) {
+    canvas.style.cursor = "default";
+    return;
+  }
+
+  try {
+    await api.patchClip(clip.id, {
+      start: Math.round(clip.start * 1000) / 1000,
+      src_in: Math.round(clip.src_in * 1000) / 1000,
+      src_out: Math.round(clip.src_out * 1000) / 1000,
+      track_id: clip.track_id,
+    });
+    await syncProject({ preserveView: true });
+    setStatus("时间线已更新");
+  } catch (error) {
+    setStatus(`更新失败：${error.message}`, "error");
+    await syncProject({ preserveView: true });
+  }
+  canvas.style.cursor = "default";
+}
+
+canvas.addEventListener("pointerup", finishDrag);
+canvas.addEventListener("pointercancel", finishDrag);
+
+// 中键 / 右键拖动平移时间线（鼠标事件在 Windows 上更可靠）
+canvas.addEventListener("mousedown", (event) => {
+  if (event.button !== 1 && event.button !== 2) return;
+  pan = { startX: event.clientX, startLeft: scrollEl.scrollLeft };
+  canvas.style.cursor = "grabbing";
+  event.preventDefault();
+});
+
+window.addEventListener("mousemove", (event) => {
+  if (!pan) return;
+  scrollEl.scrollLeft = Math.max(0, pan.startLeft - (event.clientX - pan.startX));
+  draw();
+});
+
+window.addEventListener("mouseup", (event) => {
+  if (!pan) return;
+  if (event.button === 1 || event.button === 2) {
+    pan = null;
+    canvas.style.cursor = "default";
+  }
+});
+
+canvas.addEventListener("wheel", (event) => {
+  if (event.ctrlKey) {
+    event.preventDefault();
+    const point = pointOf(event);
+    const anchor = timeline.xToTime(point.x);
+    const factor = event.deltaY < 0 ? 1.2 : 0.83;
+    setZoom(state.pxPerSec * factor, anchor);
+  } else {
+    event.preventDefault();
+    scrollEl.scrollLeft += event.deltaY;
+    draw();
+  }
+}, { passive: false });
+
+canvas.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+  const point = pointOf(event);
+  const hit = timeline.hitTest(point.x, point.y);
+  if (hit && hit.type === "clip") {
+    if (!isSelected(hit.clip.id)) selectClip(hit.clip.id);
+    renderInspector();
+    draw();
+    showContextMenu(event.clientX, event.clientY, [
+      { label: "查看属性", action: () => document.querySelector('.tab[data-tab="inspect"]').click() },
+      { label: "在播放头切割", action: splitSelected },
+      { separator: true },
+      {
+        label: `删除${state.selectedIds.size > 1 ? `选中的 ${state.selectedIds.size} 个` : ""}片段`,
+        danger: true,
+        action: deleteSelected,
+      },
+    ]);
+  } else {
+    showContextMenu(event.clientX, event.clientY, [
+      { label: "导入音频", action: () => $("fileInput").click() },
+      { label: "全选片段", action: selectAllClips },
+    ]);
+  }
+});
+canvas.addEventListener("auxclick", (event) => event.preventDefault());
+
+// ---------------------------------------------------------------------------
+// 拖放与上传
+// ---------------------------------------------------------------------------
+
+$("assetList").addEventListener("dragstart", (event) => {
+  const item = event.target.closest(".asset-item");
+  if (!item) return;
+  event.dataTransfer.setData("text/plain", item.dataset.id);
+  event.dataTransfer.effectAllowed = "copy";
+});
+
+$("assetList").addEventListener("dblclick", (event) => {
+  const item = event.target.closest(".asset-item");
+  if (!item) return;
+  const track = state.tracks[state.activeTrackIndex] || state.tracks[0];
+  if (!track) return;
+  addClip(item.dataset.id, track.id, state.playhead);
+});
+
+canvas.addEventListener("dragover", (event) => {
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "copy";
+});
+
+canvas.addEventListener("drop", (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  const assetId = event.dataTransfer.getData("text/plain");
+  if (!assetId) return;
+  const point = pointOf(event);
+  const index = timeline.trackIndexAt(point.y) ?? 0;
+  const track = state.tracks[index];
+  if (!track) return;
+  addClip(assetId, track.id, snapTime(Math.max(0, timeline.xToTime(point.x))));
+});
+
+window.addEventListener("dragover", (event) => {
+  if (event.dataTransfer && event.dataTransfer.types.includes("Files")) {
+    event.preventDefault();
+  }
+});
+
+window.addEventListener("drop", (event) => {
+  if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
+    event.preventDefault();
+    uploadFiles(event.dataTransfer.files);
+  }
+});
+
+$("btnUpload").addEventListener("click", () => $("fileInput").click());
+$("btnImport").addEventListener("click", () => $("fileInput").click());
+
+$("btnToggleLibrary").addEventListener("click", () => {
+  const hidden = $("app").classList.toggle("hide-left");
+  $("btnToggleLibrary").classList.toggle("active", !hidden);
+  requestAnimationFrame(() => {
+    timeline.layout();
+    draw();
+  });
+});
+
+$("btnToggleCmd").addEventListener("click", () => {
+  const panel = $("commandPanel");
+  panel.classList.toggle("collapsed");
+  const caret = $("btnToggleCmd").querySelector(".caret");
+  if (caret) caret.textContent = panel.classList.contains("collapsed") ? "▸" : "▾";
+});
+
+$("projectSelect").addEventListener("change", (event) => {
+  switchProject(Number(event.target.value));
+});
+
+$("btnNewProject").addEventListener("click", newProject);
+
+$("btnProjectMenu").addEventListener("click", (event) => {
+  event.stopPropagation();
+  const rect = event.currentTarget.getBoundingClientRect();
+  showContextMenu(rect.left, rect.bottom + 4, [
+    { label: "新建项目", action: newProject },
+    { label: "重命名当前项目", action: renameCurrentProject },
+    { label: "清理空轨道", action: cleanupTracks },
+    { separator: true },
+    { label: "删除当前项目", danger: true, action: deleteCurrentProject },
+  ]);
+});
+
+$("assetList").addEventListener("contextmenu", (event) => {
+  const item = event.target.closest(".asset-item");
+  if (!item) return;
+  event.preventDefault();
+  const assetId = item.dataset.id;
+  showContextMenu(event.clientX, event.clientY, [
+    { label: "添加到当前轨道", action: () => addAssetToCurrentTrack(assetId) },
+    { separator: true },
+    { label: "删除素材", danger: true, action: () => deleteAsset(assetId) },
+  ]);
+});
+
+$("assetList").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-delete]");
+  if (!button) return;
+  event.stopPropagation();
+  deleteAsset(button.dataset.delete);
+});
+
+document.addEventListener("click", (event) => {
+  if (!event.target.closest("#contextMenu")) hideContextMenu();
+});
+
+document.addEventListener("contextmenu", (event) => {
+  if (!event.target.closest("#contextMenu, canvas, .asset-item, #projectSelect, #btnProjectMenu, #btnProjectMenu")) {
+    hideContextMenu();
+  }
+});
+
+window.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") hideContextMenu();
+});
+window.addEventListener("blur", hideContextMenu);
+window.addEventListener("resize", hideContextMenu);
+
+$("fileInput").addEventListener("change", async (event) => {
+  if (event.target.files && event.target.files.length) {
+    await uploadFiles(event.target.files);
+  }
+  event.target.value = "";
+});
+
+// ---------------------------------------------------------------------------
+// 轨道头交互
+// ---------------------------------------------------------------------------
+
+$("trackHeaders").addEventListener("click", async (event) => {
+  const header = event.target.closest(".track-header");
+  if (!header) return;
+  const track = state.tracks.find((item) => item.id === header.dataset.track);
+  if (!track) return;
+  state.activeTrackIndex = state.tracks.indexOf(track);
+
+  const button = event.target.closest("button[data-act]");
+  if (!button) return;
+
+  if (button.dataset.act === "mute") {
+    track.muted = !track.muted;
+  } else if (button.dataset.act === "solo") {
+    track.solo = !track.solo;
+  }
+  player.applyMix(state);
+  try {
+    await api.patchTrack(track.id, { muted: track.muted, solo: track.solo });
+    await syncProject({ preserveView: true });
+  } catch (error) {
+    setStatus(`轨道更新失败：${error.message}`, "error");
+  }
+});
+
+let volumeTimer = null;
+$("trackHeaders").addEventListener("input", (event) => {
+  if (event.target.dataset.act !== "volume") return;
+  const header = event.target.closest(".track-header");
+  const track = state.tracks.find((item) => item.id === header.dataset.track);
+  if (!track) return;
+  track.volume = Number(event.target.value);
+  player.applyMix(state);
+  updateMixerFader(track);
+  refreshRenderCommand();
+  clearTimeout(volumeTimer);
+  volumeTimer = setTimeout(async () => {
+    try {
+      await api.patchTrack(track.id, { volume: track.volume });
+    } catch (error) {
+      setStatus(`音量更新失败：${error.message}`, "error");
+    }
+  }, 200);
+});
+
+// ---------------------------------------------------------------------------
+// 顶栏按钮
+// ---------------------------------------------------------------------------
+
+$("btnPlay").addEventListener("click", togglePlay);
+$("btnStop").addEventListener("click", stopPlayback);
+
+$("btnLoop").addEventListener("click", () => {
+  state.loop = !state.loop;
+  $("btnLoop").classList.toggle("active", state.loop);
+  setStatus(state.loop ? "循环播放已开启" : "循环播放已关闭");
+});
+
+$("btnSplit").addEventListener("click", splitSelected);
+$("btnDelete").addEventListener("click", deleteSelected);
+$("btnExport").addEventListener("click", exportProject);
+$("btnFit").addEventListener("click", fitView);
+$("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 1.25));
+$("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 1.25));
+
+$("btnCopyCmd").addEventListener("click", async () => {
+  const command = $("commandPreview").textContent;
+  if (!command || command.startsWith("（")) return;
+  try {
+    await navigator.clipboard.writeText(command);
+    setStatus("命令已复制到剪贴板", "ok");
+  } catch (error) {
+    setStatus("复制失败，请手动选择文本", "error");
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 键盘快捷键
+// ---------------------------------------------------------------------------
+
+window.addEventListener("keydown", (event) => {
+  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+    event.preventDefault();
+    selectAllClips();
+    return;
+  }
+  if (event.code === "Space") {
+    event.preventDefault();
+    togglePlay();
+  } else if (event.key === "Delete" || event.key === "Backspace") {
+    event.preventDefault();
+    deleteSelected();
+  } else if (event.key.toLowerCase() === "s") {
+    splitSelected();
+  } else if (event.key.toLowerCase() === "l") {
+    $("btnLoop").click();
+  } else if (event.key === "Home") {
+    seek(0);
+  }
+});
+
+window.addEventListener("resize", () => {
+  timeline.layout();
+  draw();
+});
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+
+async function boot() {
+  try {
+    await syncProject();
+    setStatus("就绪");
+  } catch (error) {
+    setStatus(`初始化失败：${error.message}`, "error");
+  }
+
+  const demucsItem = document.querySelector('.engine-item[data-engine="demucs"]');
+  if (demucsItem) demucsItem.querySelector(".engine-state").textContent = "检测中…";
+  ensureEngines().then(updateEngineList).catch(() => {
+    if (demucsItem) {
+      demucsItem.querySelector(".engine-state").textContent = "不可用";
+      demucsItem.querySelector(".engine-state").classList.add("error");
+    }
+  });
+}
+
+boot();
