@@ -846,12 +846,31 @@ function renderProcessor() {
     ));
   }
   const values = processParams.get(operation.id);
+  const categoryOrder = ["音量", "动态", "均衡与滤波", "修复", "空间", "时间与音高"];
+  const categories = new Map();
+  operations.forEach((item) => {
+    const category = item.category || "其他";
+    if (!categories.has(category)) categories.set(category, []);
+    categories.get(category).push(item);
+  });
+  const orderedCategories = [...categories.keys()].sort((a, b) => {
+    const ai = categoryOrder.indexOf(a);
+    const bi = categoryOrder.indexOf(b);
+    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+  });
+  const operationOptions = orderedCategories.map((category) => `
+    <optgroup label="${escapeHtml(category)}">
+      ${categories.get(category).map((item) => `
+        <option value="${item.id}" ${item.id === operation.id ? "selected" : ""}>${escapeHtml(item.label)}</option>
+      `).join("")}
+    </optgroup>
+  `).join("");
 
   box.innerHTML = `
     <div class="field">
       <label>处理方式</label>
       <select id="opSelect">
-        ${operations.map((item) => `<option value="${item.id}" ${item.id === operation.id ? "selected" : ""}>${escapeHtml(item.label)}</option>`).join("")}
+        ${operationOptions}
       </select>
     </div>
     <div class="op-desc">${escapeHtml(operation.desc)}</div>
@@ -992,6 +1011,18 @@ function updateEngineList() {
       }
       hint.textContent = `安装：${ffmpeg.install || "ffmpeg"}`;
     }
+  }
+
+  const rubberband = enginesStatus.rubberband || {};
+  const rubberbandItem = document.querySelector('.engine-item[data-engine="rubberband"]');
+  if (rubberbandItem) {
+    rubberbandItem.querySelector(".dot").classList.toggle("ok", Boolean(rubberband.available));
+    const stateEl = rubberbandItem.querySelector(".engine-state");
+    stateEl.classList.toggle("ok", Boolean(rubberband.available));
+    stateEl.textContent = rubberband.available ? "就绪" : "可选";
+    rubberbandItem.querySelector(".engine-desc").textContent = rubberband.available
+      ? "高质量变速 · 变调"
+      : "未编译，变调将使用采样率法";
   }
 
   const status = enginesStatus.demucs || {};

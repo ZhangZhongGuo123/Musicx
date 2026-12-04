@@ -863,6 +863,12 @@ main {
   border-color: var(--accent-line);
 }
 
+.field select optgroup {
+  background: #0f1316;
+  color: var(--muted);
+  font-style: normal;
+}
+
 .op-desc {
   margin: -2px 0 8px;
   font-size: 10px;
