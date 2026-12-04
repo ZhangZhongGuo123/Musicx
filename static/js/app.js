@@ -613,12 +613,6 @@ function renderInspector() {
         gains[input.dataset.stem] = Number(input.value) / 100;
       });
       busy = true;
-      if (player.playing) {
-        state.playhead = player.currentTime();
-        player.stop();
-        updatePlayButton();
-        updateTimecode();
-      }
       setStatus("正在重新混合这一段…");
       try {
         const result = await api.updateRemix(clip.remix.id, gains);
@@ -773,13 +767,6 @@ function requestProcessPreview() {
 async function applyProcess() {
   const clip = findClip(state.selection);
   if (!clip || !currentOperation) return;
-
-  if (player.playing) {
-    state.playhead = player.currentTime();
-    player.stop();
-    updatePlayButton();
-    updateTimecode();
-  }
 
   const button = $("btnApplyProcess");
   if (button) {
@@ -1493,12 +1480,6 @@ async function exportProject() {
   }
   const button = $("btnExport");
   button.disabled = true;
-  const wasPlaying = player.playing;
-  if (wasPlaying) {
-    state.playhead = player.currentTime();
-    player.stop();
-    updatePlayButton();
-  }
   setStatus("正在渲染…");
   try {
     const result = await api.exportProject();
