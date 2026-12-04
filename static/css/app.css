@@ -913,6 +913,60 @@ main {
   color: var(--muted);
 }
 
+.fx-head-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.fx-favorites {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.fx-favorite {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel-2);
+  overflow: hidden;
+}
+
+.fx-fav-load {
+  max-width: 150px;
+  height: 20px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fx-fav-load:hover {
+  background: var(--accent-soft);
+}
+
+.fx-fav-remove {
+  width: 18px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-left: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+.fx-fav-remove:hover {
+  color: var(--danger);
+}
+
 .fx-item {
   padding: 8px;
   margin-bottom: 8px;

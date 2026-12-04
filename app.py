@@ -2638,6 +2638,71 @@ def api_operations():
     ])
 
 
+# ---------------------------------------------------------------------------
+# 效果链收藏（跨项目共享，不参与项目撤销历史）
+# ---------------------------------------------------------------------------
+
+FAVORITES_KEY = "fx_favorites"
+
+
+def load_favorites() -> list[dict]:
+    row = query_one("SELECT value FROM app_state WHERE key = ?", (FAVORITES_KEY,))
+    if row is None:
+        return []
+    try:
+        data = json.loads(row["value"])
+    except (TypeError, ValueError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def save_favorites(items: list[dict]) -> None:
+    execute(
+        "INSERT OR REPLACE INTO app_state(key, value) VALUES(?, ?)",
+        (FAVORITES_KEY, json.dumps(items, ensure_ascii=False)),
+    )
+
+
+@app.get("/api/favorites")
+def api_get_favorites():
+    return jsonify(load_favorites())
+
+
+@app.post("/api/favorites")
+def api_create_favorite():
+    data = request.get_json(silent=True) or {}
+    steps = data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return json_error("效果链是空的")
+    try:
+        chain = build_chain(steps)
+    except ValueError as exc:
+        return json_error(str(exc))
+    if not chain:
+        return json_error("效果链没有可执行的处理（可能全部被旁通）")
+
+    item = {
+        "id": uuid.uuid4().hex,
+        "name": str(data.get("name") or "").strip() or "未命名收藏",
+        "steps": steps,
+        "created_at": now_iso(),
+    }
+    items = load_favorites()
+    items.insert(0, item)
+    save_favorites(items)
+    return jsonify(item), 201
+
+
+@app.delete("/api/favorites/<favorite_id>")
+def api_delete_favorite(favorite_id: str):
+    items = load_favorites()
+    remaining = [item for item in items if item.get("id") != favorite_id]
+    if len(remaining) == len(items):
+        return json_error("收藏不存在", 404)
+    save_favorites(remaining)
+    return jsonify({"ok": True})
+
+
 def build_chain(steps: list) -> list[str]:
     """把效果机架的多步处理拼成一条 FFmpeg 滤镜链。"""
     chain: list[str] = []
@@ -2672,32 +2737,11 @@ def api_process_preview(clip_id: str):
     return jsonify({"command": format_command(args)})
 
 
-@app.post("/api/clips/<clip_id>/process")
-def api_process_clip(clip_id: str):
-    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
-    if clip is None:
-        return json_error("片段不存在", 404)
+def process_clip_chain(clip: sqlite3.Row, chain: list[str], label: str) -> dict:
+    """对单个片段执行效果链，生成新素材并把片段指向它。"""
     asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
     if asset is None:
-        return json_error("片段引用的素材不存在", 404)
-
-    data = request.get_json(silent=True) or {}
-    try:
-        if isinstance(data.get("steps"), list):
-            if not data["steps"]:
-                return json_error("效果链是空的")
-            chain = build_chain(data["steps"])
-        else:
-            operation = str(data.get("operation") or "")
-            definition = OPERATIONS.get(operation)
-            if definition is None:
-                return json_error("未知的处理方式")
-            values = resolve_params(operation, data.get("params") or {})
-            chain = effect_chain(operation, values)
-    except ValueError as exc:
-        return json_error(str(exc))
-    if not chain:
-        return json_error("效果链没有可执行的处理（可能全部被旁通）")
+        raise LookupError("片段引用的素材不存在")
 
     new_asset_id = uuid.uuid4().hex
     output = ASSET_DIR / f"{new_asset_id}.wav"
@@ -2709,13 +2753,13 @@ def api_process_clip(clip_id: str):
     if result.returncode != 0:
         output.unlink(missing_ok=True)
         tail = result.stderr.strip().splitlines()
-        return json_error("处理失败：" + (tail[-1] if tail else "未知错误"), 500)
+        raise RuntimeError("处理失败：" + (tail[-1] if tail else "未知错误"))
 
     try:
         meta = probe_audio(output)
     except Exception as exc:  # noqa: BLE001
         output.unlink(missing_ok=True)
-        return json_error(f"处理结果无法读取：{exc}", 500)
+        raise RuntimeError(f"处理结果无法读取：{exc}") from exc
 
     try:
         peaks = compute_peaks(output, meta["duration"])
@@ -2725,11 +2769,8 @@ def api_process_clip(clip_id: str):
         json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
     )
 
-    label = "效果链" if isinstance(data.get("steps"), list) else definition["label"]
-    display_name = (
-        f"{safe_file_stem(asset['filename'])}_"
-        f"{label.replace('/', '').replace(chr(92), '').replace(' ', '')}.wav"
-    )
+    safe_label = label.replace("/", "").replace("\\", "").replace(" ", "")
+    display_name = f"{safe_file_stem(asset['filename'])}_{safe_label}.wav"
     execute(
         "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
         "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2749,17 +2790,88 @@ def api_process_clip(clip_id: str):
     )
     execute(
         "UPDATE clips SET asset_id = ?, src_in = 0, src_out = ? WHERE id = ?",
-        (new_asset_id, meta["duration"], clip_id),
+        (new_asset_id, meta["duration"], clip["id"]),
     )
 
-    new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip["id"],))
     new_asset = query_one("SELECT * FROM assets WHERE id = ?", (new_asset_id,))
-    return jsonify({
+    return {
         "clip": serialize_clip(new_clip),
         "asset": serialize_asset(new_asset),
         "command": format_command(args),
         "elapsed": round(elapsed, 2),
-    })
+    }
+
+
+@app.post("/api/clips/<clip_id>/process")
+def api_process_clip(clip_id: str):
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    try:
+        if isinstance(data.get("steps"), list):
+            if not data["steps"]:
+                return json_error("效果链是空的")
+            chain = build_chain(data["steps"])
+            label = "效果链"
+        else:
+            operation = str(data.get("operation") or "")
+            definition = OPERATIONS.get(operation)
+            if definition is None:
+                return json_error("未知的处理方式")
+            values = resolve_params(operation, data.get("params") or {})
+            chain = effect_chain(operation, values)
+            label = definition["label"]
+    except ValueError as exc:
+        return json_error(str(exc))
+    if not chain:
+        return json_error("效果链没有可执行的处理（可能全部被旁通）")
+
+    try:
+        return jsonify(process_clip_chain(clip, chain, label))
+    except LookupError as exc:
+        return json_error(str(exc), 404)
+    except RuntimeError as exc:
+        return json_error(str(exc), 500)
+
+
+@app.post("/api/clips/process-batch")
+def api_process_batch():
+    data = request.get_json(silent=True) or {}
+    clip_ids = data.get("clip_ids")
+    if not isinstance(clip_ids, list) or not clip_ids:
+        return json_error("请选择要处理的片段")
+    steps = data.get("steps")
+    if not isinstance(steps, list) or not steps:
+        return json_error("效果链是空的")
+    try:
+        chain = build_chain(steps)
+    except ValueError as exc:
+        return json_error(str(exc))
+    if not chain:
+        return json_error("效果链没有可执行的处理（可能全部被旁通）")
+
+    results: list[dict] = []
+    failures: list[dict] = []
+    for raw_id in clip_ids:
+        clip_id = str(raw_id)
+        clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+        if clip is None:
+            failures.append({"clip_id": clip_id, "error": "片段不存在"})
+            continue
+        try:
+            item = process_clip_chain(clip, chain, "效果链")
+            item["clip_id"] = clip_id
+            results.append(item)
+        except (LookupError, RuntimeError) as exc:
+            failures.append({"clip_id": clip_id, "error": str(exc)})
+
+    if not results:
+        message = failures[0]["error"] if failures else "没有可处理的片段"
+        return json_error(message, 500)
+    return jsonify({"results": results, "failures": failures})
 
 
 @app.delete("/api/clips/<clip_id>")

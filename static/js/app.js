@@ -849,6 +849,7 @@ async function ensureOperations() {
 
 const effectRack = [];
 let fxSeq = 0;
+let favorites = null;
 
 function defaultValues(operation) {
   return Object.fromEntries(operation.params.map((param) => [param.key, param.default]));
@@ -878,6 +879,64 @@ function rackSteps() {
     params: step.params,
     bypass: step.bypass,
   }));
+}
+
+async function loadFavorites() {
+  try {
+    favorites = await api.getFavorites();
+  } catch (error) {
+    favorites = [];
+  }
+  if (!$("processor").classList.contains("hidden")) renderProcessor();
+}
+
+function loadFavorite(favoriteId) {
+  const favorite = (favorites || []).find((item) => item.id === favoriteId);
+  if (!favorite || !operations) return;
+  effectRack.length = 0;
+  for (const step of favorite.steps || []) {
+    const operation = operations.find((item) => item.id === step.operation);
+    if (!operation) continue;
+    effectRack.push({
+      id: `fx${++fxSeq}`,
+      operation: operation.id,
+      params: { ...defaultValues(operation), ...(step.params || {}) },
+      bypass: Boolean(step.bypass),
+    });
+  }
+  ensureRack();
+  renderProcessor();
+  setStatus(`已载入收藏：${favorite.name}`);
+}
+
+async function saveFavorite() {
+  if (!operations) return;
+  const steps = rackSteps();
+  if (!steps.length) return;
+  const input = window.prompt("收藏名称", "我的效果链");
+  if (input === null) return;
+  try {
+    const favorite = await api.createFavorite(input.trim() || "未命名收藏", steps);
+    favorites = [favorite, ...(favorites || [])];
+    renderProcessor();
+    setStatus(`已收藏：${favorite.name}`, "ok");
+  } catch (error) {
+    setStatus(`收藏失败：${error.message}`, "error");
+  }
+}
+
+async function removeFavorite(favoriteId) {
+  const favorite = (favorites || []).find((item) => item.id === favoriteId);
+  if (!favorite) return;
+  if (!window.confirm(`删除收藏「${favorite.name}」？`)) return;
+  try {
+    await api.deleteFavorite(favoriteId);
+    favorites = (favorites || []).filter((item) => item.id !== favoriteId);
+    renderProcessor();
+    setStatus("已删除收藏");
+  } catch (error) {
+    setStatus(`删除收藏失败：${error.message}`, "error");
+  }
 }
 
 function rackOperationOptions(selectedId) {
@@ -924,8 +983,21 @@ function renderProcessor() {
   box.innerHTML = `
     <div class="fx-rack-head">
       <span>效果机架</span>
-      <button id="btnAddFx" class="mini">+ 添加效果</button>
+      <div class="fx-head-actions">
+        <button id="btnSaveFavorite" class="mini" title="把当前效果链保存为收藏">收藏</button>
+        <button id="btnAddFx" class="mini">+ 添加效果</button>
+      </div>
     </div>
+    ${(favorites || []).length ? `
+      <div class="fx-favorites">
+        ${favorites.map((fav) => `
+          <div class="fx-favorite">
+            <button class="fx-fav-load" data-fav-load="${fav.id}" title="载入此收藏">${escapeHtml(fav.name)}</button>
+            <button class="fx-fav-remove" data-fav-remove="${fav.id}" title="删除收藏">×</button>
+          </div>
+        `).join("")}
+      </div>
+    ` : ""}
     ${effectRack.map((step, index) => {
       const operation = operations.find((item) => item.id === step.operation) || operations[0];
       return `
@@ -960,6 +1032,16 @@ function renderProcessor() {
       bypass: false,
     });
     renderProcessor();
+  });
+
+  $("btnSaveFavorite").addEventListener("click", saveFavorite);
+
+  box.querySelectorAll("[data-fav-load]").forEach((button) => {
+    button.addEventListener("click", () => loadFavorite(button.dataset.favLoad));
+  });
+
+  box.querySelectorAll("[data-fav-remove]").forEach((button) => {
+    button.addEventListener("click", () => removeFavorite(button.dataset.favRemove));
   });
 
   box.querySelectorAll("[data-fx-op]").forEach((select) => {
@@ -1027,21 +1109,41 @@ function requestProcessPreview() {
 }
 
 async function applyProcess() {
-  const clip = findClip(state.selection);
-  if (!clip) return;
+  const clips = selectedClips();
+  if (!clips.length) return;
+  const steps = rackSteps();
+  if (!steps.length) return;
 
   const button = $("btnApplyProcess");
+  const total = clips.length;
   if (button) {
     button.disabled = true;
-    button.textContent = "处理中…";
+    button.textContent = total > 1 ? `处理中（${total} 个片段）…` : "处理中…";
   }
-  setStatus("正在处理片段…");
+  setStatus(total > 1 ? `正在批量处理 ${total} 个片段…` : "正在处理片段…");
 
   try {
-    const result = await api.processClip(clip.id, rackSteps());
-    selectClip(clip.id);
-    await refreshAfterEdit();
-    setStatus(`处理完成：${result.asset.name}（${result.elapsed}s）`, "ok");
+    if (total === 1) {
+      const result = await api.processClip(clips[0].id, steps);
+      selectClip(clips[0].id);
+      await refreshAfterEdit();
+      setStatus(`处理完成：${result.asset.name}（${result.elapsed}s）`, "ok");
+    } else {
+      const ids = clips.map((clip) => clip.id);
+      const result = await api.processBatch(ids, steps);
+      setSelection(ids, ids[0]);
+      await refreshAfterEdit();
+      const okCount = result.results.length;
+      const failCount = result.failures.length;
+      if (failCount) {
+        setStatus(
+          `批量处理完成：成功 ${okCount} 个，失败 ${failCount} 个（${result.failures[0].error}）`,
+          "warn",
+        );
+      } else {
+        setStatus(`批量处理完成：${okCount} 个片段`, "ok");
+      }
+    }
     renderProcessor();
   } catch (error) {
     setStatus(`处理失败：${error.message}`, "error");
@@ -3070,6 +3172,8 @@ async function boot() {
   } catch (error) {
     setStatus(`初始化失败：${error.message}`, "error");
   }
+
+  loadFavorites();
 
   const demucsItem = document.querySelector('.engine-item[data-engine="demucs"]');
   if (demucsItem) demucsItem.querySelector(".engine-state").textContent = "检测中…";

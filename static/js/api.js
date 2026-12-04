@@ -111,6 +111,22 @@ export const api = {
     body: JSON.stringify({ steps }),
   }),
 
+  processBatch: (clipIds, steps) => request("/api/clips/process-batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clip_ids: clipIds, steps }),
+  }),
+
+  getFavorites: () => request("/api/favorites"),
+
+  createFavorite: (name, steps) => request("/api/favorites", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, steps }),
+  }),
+
+  deleteFavorite: (id) => request(`/api/favorites/${id}`, { method: "DELETE" }),
+
   getEngines: () => request("/api/engines"),
 
   separate: (clipId, options) => request("/api/separate", {
