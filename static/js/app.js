@@ -11,14 +11,13 @@ const ICON_SPEAKER = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.
 const ICON_SPEAKER_OFF = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.2h2.3L8.6 3.6v8.8L5.3 9.8H3z" fill="currentColor"/><path d="M10.4 6.2l3.2 3.2m0-3.2l-3.2 3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none"/></svg>`;
 const ICON_HEADPHONE = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 9.2V8a5 5 0 0110 0v1.2" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/><rect x="2" y="8.8" width="3" height="4.4" rx="1.2" fill="currentColor"/><rect x="11" y="8.8" width="3" height="4.4" rx="1.2" fill="currentColor"/></svg>`;
 
-const EQ_BANDS = [
-  { key: "low", label: "60", freq: 60 },
-  { key: "lowmid", label: "250", freq: 250 },
-  { key: "mid", label: "1k", freq: 1000 },
-  { key: "highmid", label: "4k", freq: 4000 },
-  { key: "high", label: "12k", freq: 12000 },
+const TRACK_EQ_DEFAULT = [
+  { type: "lowshelf", freq: 80, gain: 0, q: 0.7 },
+  { type: "peaking", freq: 500, gain: 0, q: 1.0 },
+  { type: "peaking", freq: 3000, gain: 0, q: 1.0 },
+  { type: "highshelf", freq: 12000, gain: 0, q: 0.7 },
 ];
-const eqValues = { low: 0, lowmid: 0, mid: 0, highmid: 0, high: 0 };
+const TRACK_EQ_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24"];
 
 const state = {
   project: null,
@@ -650,6 +649,7 @@ function renderTrackHeaders() {
       <div class="th-head">
         <span class="th-index">${String(index + 1).padStart(2, "0")}</span>
         <span class="th-name">${escapeHtml(track.name)}</span>
+        <button class="th-eq" data-act="eq" title="轨道均衡（e）">e</button>
         <button class="th-del" data-act="delete" title="删除轨道">×</button>
       </div>
       <div class="th-controls">
@@ -1001,25 +1001,6 @@ function renderProcessor() {
   ensureRack();
   box.innerHTML = `
     <div class="fx-rack-head">
-      <span>均衡器 EQ</span>
-      <span class="diag-name">5 段</span>
-    </div>
-    <canvas id="eqCanvas" class="eq-canvas"></canvas>
-    <div class="eq-bands">
-      ${EQ_BANDS.map((band) => `
-        <div class="eq-band">
-          <span class="eq-value" data-eq-value="${band.key}">${formatDb(eqValues[band.key])}</span>
-          <input class="eq-slider" type="range" min="-12" max="12" step="0.5" value="${eqValues[band.key]}" data-eq-band="${band.key}" title="${band.label} Hz">
-          <span class="eq-label">${band.label}</span>
-        </div>
-      `).join("")}
-    </div>
-    <div class="eq-actions">
-      <button id="btnEqReset" class="mini">重置</button>
-      <button id="btnEqApply" class="primary block">应用均衡</button>
-    </div>
-    <div class="diag-divider"></div>
-    <div class="fx-rack-head">
       <span>效果机架</span>
       <div class="fx-head-actions">
         <button id="btnSaveFavorite" class="mini" title="把当前效果链保存为收藏">收藏</button>
@@ -1127,121 +1108,7 @@ function renderProcessor() {
   });
 
   $("btnApplyProcess").addEventListener("click", applyProcess);
-
-  drawEqCurve();
-  box.querySelectorAll("[data-eq-band]").forEach((input) => {
-    input.addEventListener("input", () => {
-      const key = input.dataset.eqBand;
-      eqValues[key] = Number(input.value);
-      const valueEl = box.querySelector(`[data-eq-value="${key}"]`);
-      if (valueEl) valueEl.textContent = formatDb(eqValues[key]);
-      drawEqCurve();
-    });
-  });
-  $("btnEqReset").addEventListener("click", () => {
-    EQ_BANDS.forEach((band) => {
-      eqValues[band.key] = 0;
-    });
-    renderProcessor();
-  });
-  $("btnEqApply").addEventListener("click", applyEq);
   requestProcessPreview();
-}
-
-function formatDb(value) {
-  return `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
-}
-
-function drawEqCurve() {
-  const canvas = $("eqCanvas");
-  if (!canvas) return;
-  const dpr = window.devicePixelRatio || 1;
-  const width = canvas.clientWidth || 260;
-  const height = 90;
-  canvas.width = Math.round(width * dpr);
-  canvas.height = Math.round(height * dpr);
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-
-  const pad = 6;
-  const fMin = 20;
-  const fMax = 20000;
-  const px = (freq) => pad + (Math.log(freq / fMin) / Math.log(fMax / fMin)) * (width - pad * 2);
-  const py = (db) => height / 2 - (db / 15) * (height / 2 - pad);
-
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
-  ctx.beginPath();
-  ctx.moveTo(pad, height / 2);
-  ctx.lineTo(width - pad, height / 2);
-  ctx.stroke();
-
-  ctx.beginPath();
-  const steps = 180;
-  for (let index = 0; index <= steps; index += 1) {
-    const freq = fMin * Math.pow(fMax / fMin, index / steps);
-    let gain = 0;
-    EQ_BANDS.forEach((band) => {
-      const octaves = Math.log2(freq / band.freq);
-      gain += eqValues[band.key] * Math.exp(-(octaves * octaves) / (2 * 0.75 * 0.75));
-    });
-    const x = px(freq);
-    const y = py(gain);
-    if (index === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
-  ctx.lineWidth = 1.4;
-  ctx.stroke();
-
-  EQ_BANDS.forEach((band) => {
-    const x = px(band.freq);
-    const y = py(eqValues[band.key]);
-    ctx.beginPath();
-    ctx.arc(x, y, 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = "#fbbf24";
-    ctx.fill();
-  });
-}
-
-async function applyEq() {
-  const clips = selectedClips();
-  if (!clips.length) return;
-  if (!EQ_BANDS.some((band) => Math.abs(eqValues[band.key]) > 0.01)) {
-    setStatus("所有频段都是 0 dB，无需应用", "warn");
-    return;
-  }
-  const steps = [{ operation: "eq5", params: { ...eqValues } }];
-  const button = $("btnEqApply");
-  if (button) {
-    button.disabled = true;
-    button.textContent = "处理中…";
-  }
-  setStatus(`正在应用均衡（${clips.length} 个片段）…`);
-  try {
-    if (clips.length === 1) {
-      const result = await api.processClip(clips[0].id, steps);
-      selectClip(clips[0].id);
-      await refreshAfterEdit();
-      setStatus(`均衡已应用：${result.asset.name}`, "ok");
-    } else {
-      const ids = clips.map((clip) => clip.id);
-      const result = await api.processBatch(ids, steps);
-      setSelection(ids, ids[0]);
-      await refreshAfterEdit();
-      const failed = result.failures.length;
-      setStatus(
-        failed
-          ? `均衡完成：成功 ${result.results.length} 个，失败 ${failed} 个`
-          : `均衡已应用到 ${result.results.length} 个片段`,
-        failed ? "warn" : "ok",
-      );
-    }
-    renderProcessor();
-  } catch (error) {
-    setStatus(`均衡处理失败：${error.message}`, "error");
-    renderProcessor();
-  }
 }
 
 function requestProcessPreview() {
@@ -3578,6 +3445,286 @@ async function removeTrackById(trackId) {
   }
 }
 
+let eqTrackId = null;
+let eqBands = [];
+let eqSaveTimer = null;
+let eqDragBand = null;
+
+function normalizeEqBands(raw) {
+  return TRACK_EQ_DEFAULT.map((fallback, index) => {
+    const band = Array.isArray(raw) ? raw[index] : null;
+    if (!band) return { ...fallback };
+    return {
+      type: ["lowshelf", "peaking", "highshelf"].includes(band.type)
+        ? band.type
+        : fallback.type,
+      freq: clamp(Number(band.freq) || fallback.freq, 20, 20000),
+      gain: clamp(Number(band.gain) || 0, -18, 18),
+      q: clamp(Number(band.q) || fallback.q, 0.1, 10),
+    };
+  });
+}
+
+function formatBandsGain(value) {
+  return `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
+}
+
+function openTrackEq(trackId) {
+  const track = state.tracks.find((item) => item.id === trackId);
+  if (!track) return;
+  if (eqTrackId && eqTrackId !== trackId) flushTrackEq();
+  eqTrackId = trackId;
+  eqBands = normalizeEqBands(track.eq);
+  $("trackEqTitle").textContent = `轨道均衡 · ${track.name}`;
+  $("trackEqDialog").classList.remove("hidden");
+  renderTrackEqDialog();
+}
+
+function closeTrackEq() {
+  flushTrackEq();
+  eqTrackId = null;
+  eqDragBand = null;
+  $("trackEqDialog").classList.add("hidden");
+}
+
+function renderTrackEqDialog() {
+  const list = $("trackEqBands");
+  if (!list) return;
+  list.innerHTML = eqBands.map((band, index) => `
+    <div class="teq-band">
+      <span class="teq-index" style="--band-color:${TRACK_EQ_COLORS[index]}">${index + 1}</span>
+      <select data-teq-type="${index}">
+        <option value="lowshelf" ${band.type === "lowshelf" ? "selected" : ""}>低架</option>
+        <option value="peaking" ${band.type === "peaking" ? "selected" : ""}>峰值</option>
+        <option value="highshelf" ${band.type === "highshelf" ? "selected" : ""}>高架</option>
+      </select>
+      <label class="teq-field">频率
+        <input type="number" min="20" max="20000" step="10" value="${Math.round(band.freq)}" data-teq-freq="${index}">
+      </label>
+      <label class="teq-field teq-gain">增益
+        <input type="range" min="-18" max="18" step="0.5" value="${band.gain}" data-teq-gain="${index}">
+        <b data-teq-gainval="${index}">${formatBandsGain(band.gain)}</b>
+      </label>
+      <label class="teq-field">Q
+        <input type="number" min="0.1" max="10" step="0.1" value="${band.q}" data-teq-q="${index}">
+      </label>
+    </div>
+  `).join("");
+
+  list.querySelectorAll("[data-teq-type]").forEach((select) => {
+    select.addEventListener("change", () => {
+      eqBands[Number(select.dataset.teqType)].type = select.value;
+      drawTrackEqCurve();
+      scheduleTrackEqSave();
+    });
+  });
+  list.querySelectorAll("[data-teq-freq]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const index = Number(input.dataset.teqFreq);
+      eqBands[index].freq = clamp(Number(input.value) || 20, 20, 20000);
+      drawTrackEqCurve();
+      scheduleTrackEqSave();
+    });
+  });
+  list.querySelectorAll("[data-teq-gain]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const index = Number(input.dataset.teqGain);
+      eqBands[index].gain = clamp(Number(input.value) || 0, -18, 18);
+      updateTrackEqControls(index);
+      drawTrackEqCurve();
+      scheduleTrackEqSave();
+    });
+  });
+  list.querySelectorAll("[data-teq-q]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const index = Number(input.dataset.teqQ);
+      eqBands[index].q = clamp(Number(input.value) || 0.1, 0.1, 10);
+      drawTrackEqCurve();
+      scheduleTrackEqSave();
+    });
+  });
+  drawTrackEqCurve();
+}
+
+function updateTrackEqControls(index) {
+  const list = $("trackEqBands");
+  if (!list) return;
+  const freqInput = list.querySelector(`[data-teq-freq="${index}"]`);
+  if (freqInput) freqInput.value = Math.round(eqBands[index].freq);
+  const gainInput = list.querySelector(`[data-teq-gain="${index}"]`);
+  if (gainInput) gainInput.value = eqBands[index].gain;
+  const valueEl = list.querySelector(`[data-teq-gainval="${index}"]`);
+  if (valueEl) valueEl.textContent = formatBandsGain(eqBands[index].gain);
+}
+
+function eqBandResponse(band, freq) {
+  if (band.type === "peaking") {
+    const octaves = Math.log2(freq / band.freq);
+    const width = 1 / Math.max(0.3, band.q);
+    return band.gain * Math.exp(-(octaves * octaves) / (2 * width * width));
+  }
+  const signed = Math.log2(freq / band.freq) * (band.type === "lowshelf" ? 1 : -1);
+  return band.gain / (1 + Math.exp(signed * 2.2));
+}
+
+function drawTrackEqCurve() {
+  const canvas = $("trackEqCanvas");
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth || 380;
+  const height = 200;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const padX = 12;
+  const padY = 12;
+  const fMin = 20;
+  const fMax = 20000;
+  const px = (freq) => padX + (Math.log(freq / fMin) / Math.log(fMax / fMin)) * (width - padX * 2);
+  const py = (db) => height / 2 - (clamp(db, -18, 18) / 18) * (height / 2 - padY);
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
+  ctx.fillStyle = "rgba(139, 152, 165, 0.75)";
+  ctx.font = "9px sans-serif";
+  [-18, -9, 9, 18].forEach((db) => {
+    const y = py(db);
+    ctx.beginPath();
+    ctx.moveTo(padX, y);
+    ctx.lineTo(width - padX, y);
+    ctx.stroke();
+  });
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+  ctx.beginPath();
+  ctx.moveTo(padX, height / 2);
+  ctx.lineTo(width - padX, height / 2);
+  ctx.stroke();
+  [100, 1000, 10000].forEach((freq) => {
+    const x = px(freq);
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
+    ctx.beginPath();
+    ctx.moveTo(x, padY);
+    ctx.lineTo(x, height - padY);
+    ctx.stroke();
+    ctx.fillText(freq >= 1000 ? `${freq / 1000}k` : `${freq}`, x - 6, height - 3);
+  });
+
+  ctx.beginPath();
+  const steps = 240;
+  for (let index = 0; index <= steps; index += 1) {
+    const freq = fMin * Math.pow(fMax / fMin, index / steps);
+    let gain = 0;
+    eqBands.forEach((band) => {
+      gain += eqBandResponse(band, freq);
+    });
+    const x = px(freq);
+    const y = py(gain);
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  eqBands.forEach((band, index) => {
+    const x = px(band.freq);
+    const y = py(band.gain);
+    ctx.beginPath();
+    ctx.arc(x, y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = TRACK_EQ_COLORS[index];
+    ctx.fill();
+    ctx.strokeStyle = "#0d1012";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+  });
+}
+
+function scheduleTrackEqSave() {
+  clearTimeout(eqSaveTimer);
+  eqSaveTimer = setTimeout(flushTrackEq, 220);
+}
+
+async function flushTrackEq() {
+  if (!eqTrackId) return;
+  clearTimeout(eqSaveTimer);
+  const trackId = eqTrackId;
+  const track = state.tracks.find((item) => item.id === trackId);
+  if (!track) return;
+  const payload = eqBands.map((band) => ({ ...band }));
+  track.eq = payload;
+  try {
+    await api.patchTrack(trackId, { eq: payload });
+    player.applyMix(state);
+    refreshRenderCommand();
+  } catch (error) {
+    setStatus(`轨道 EQ 保存失败：${error.message}`, "error");
+  }
+}
+
+function trackEqPosition(event) {
+  const canvas = $("trackEqCanvas");
+  const rect = canvas.getBoundingClientRect();
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top, width: rect.width, height: rect.height };
+}
+
+function applyTrackEqPointer(x, y, width, height) {
+  if (eqDragBand === null) return;
+  const padX = 12;
+  const ratio = clamp((x - padX) / Math.max(1, width - padX * 2), 0, 1);
+  eqBands[eqDragBand].freq = clamp(20 * Math.pow(20000 / 20, ratio), 20, 20000);
+  eqBands[eqDragBand].gain = clamp((height / 2 - y) / (height / 2 - 12) * 18, -18, 18);
+  updateTrackEqControls(eqDragBand);
+  drawTrackEqCurve();
+  scheduleTrackEqSave();
+}
+
+$("btnTrackEqClose").addEventListener("click", closeTrackEq);
+$("btnTrackEqReset").addEventListener("click", () => {
+  eqBands = normalizeEqBands([]);
+  renderTrackEqDialog();
+  scheduleTrackEqSave();
+});
+
+$("trackEqCanvas").addEventListener("pointerdown", (event) => {
+  const pos = trackEqPosition(event);
+  const padX = 12;
+  const px = (freq) => padX + (Math.log(freq / 20) / Math.log(20000 / 20)) * (pos.width - padX * 2);
+  const py = (db) => pos.height / 2 - (clamp(db, -18, 18) / 18) * (pos.height / 2 - 12);
+  let nearest = -1;
+  let best = 18;
+  eqBands.forEach((band, index) => {
+    const distance = Math.hypot(px(band.freq) - pos.x, py(band.gain) - pos.y);
+    if (distance < best) {
+      best = distance;
+      nearest = index;
+    }
+  });
+  if (nearest < 0) return;
+  eqDragBand = nearest;
+  $("trackEqCanvas").setPointerCapture(event.pointerId);
+  applyTrackEqPointer(pos.x, pos.y, pos.width, pos.height);
+  event.preventDefault();
+});
+
+$("trackEqCanvas").addEventListener("pointermove", (event) => {
+  if (eqDragBand === null) return;
+  const pos = trackEqPosition(event);
+  applyTrackEqPointer(pos.x, pos.y, pos.width, pos.height);
+});
+
+$("trackEqCanvas").addEventListener("pointerup", (event) => {
+  if (eqDragBand === null) return;
+  eqDragBand = null;
+  try {
+    $("trackEqCanvas").releasePointerCapture(event.pointerId);
+  } catch (error) {
+    // 指针可能已释放
+  }
+  flushTrackEq();
+});
+
 async function detectProjectBpm() {
   let clip = findClip(state.selection);
   if (!clip) {
@@ -3628,6 +3775,10 @@ $("trackHeaders").addEventListener("click", async (event) => {
 
   if (button.dataset.act === "delete") {
     await removeTrackById(track.id);
+    return;
+  }
+  if (button.dataset.act === "eq") {
+    openTrackEq(track.id);
     return;
   }
   if (button.dataset.act === "mute") {

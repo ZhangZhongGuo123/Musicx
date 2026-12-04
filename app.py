@@ -240,6 +240,11 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE remixes ADD COLUMN source_asset_id TEXT NOT NULL DEFAULT ''"
             )
+        track_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
+        }
+        if "eq" not in track_columns:
+            conn.execute("ALTER TABLE tracks ADD COLUMN eq TEXT NOT NULL DEFAULT '[]'")
         project = conn.execute("SELECT id FROM projects ORDER BY id LIMIT 1").fetchone()
         if project is None:
             cursor = conn.execute(
@@ -532,6 +537,55 @@ def split_envelope(raw, offset: float) -> tuple[str, str]:
     return json.dumps(left_points), json.dumps(right_points)
 
 
+def parse_track_eq(value) -> list[dict]:
+    """解析轨道均衡 JSON，异常数据按空处理。"""
+    try:
+        data = json.loads(value or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    bands = []
+    for item in data[:4]:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "peaking")
+        if kind not in {"lowshelf", "peaking", "highshelf"}:
+            kind = "peaking"
+        try:
+            freq = max(20.0, min(20000.0, float(item.get("freq", 1000))))
+            gain = max(-18.0, min(18.0, float(item.get("gain", 0))))
+            q = max(0.1, min(10.0, float(item.get("q", 0.8))))
+        except (TypeError, ValueError):
+            continue
+        bands.append({
+            "type": kind,
+            "freq": round(freq, 1),
+            "gain": round(gain, 2),
+            "q": round(q, 2),
+        })
+    return bands
+
+
+def eq_filters_for_bands(bands: list[dict]) -> list[str]:
+    """把轨道 EQ 频段转换为 FFmpeg 滤镜。"""
+    filters = []
+    for band in bands:
+        gain = float(band.get("gain", 0) or 0)
+        if abs(gain) < 0.01:
+            continue
+        freq = float(band.get("freq", 1000))
+        q = float(band.get("q", 0.8))
+        kind = band.get("type", "peaking")
+        if kind == "lowshelf" and has_filter("lowshelf"):
+            filters.append(f"lowshelf=f={freq:.1f}:g={gain:.1f}")
+        elif kind == "highshelf" and has_filter("highshelf"):
+            filters.append(f"highshelf=f={freq:.1f}:g={gain:.1f}")
+        else:
+            filters.append(f"equalizer=f={freq:.1f}:t=q:w={q:.2f}:g={gain:.1f}")
+    return filters
+
+
 def serialize_clip(row: sqlite3.Row) -> dict:
     length = max(0.0, float(row["src_out"]) - float(row["src_in"]))
     raw_envelope = row["envelope"] if "envelope" in row.keys() else "[]"
@@ -709,8 +763,8 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
         conn.execute("DELETE FROM tracks WHERE project_id = ?", (project_id,))
         for track in snapshot["tracks"]:
             conn.execute(
-                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo, eq) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     track["id"],
                     project_id,
@@ -719,6 +773,7 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
                     track["volume"],
                     track["muted"],
                     track["solo"],
+                    track.get("eq") or "[]",
                 ),
             )
         for clip in snapshot["clips"]:
@@ -881,6 +936,10 @@ def build_render(output_path: Path | None = None) -> dict:
         track["id"]: float(track["volume"] if track["volume"] is not None else 1.0)
         for track in tracks
     }
+    track_eq = {
+        track["id"]: parse_track_eq(track["eq"] if "eq" in track.keys() else "[]")
+        for track in tracks
+    }
 
     placeholders = ",".join("?" for _ in active_ids)
     rows = query_all(
@@ -946,6 +1005,7 @@ def build_render(output_path: Path | None = None) -> dict:
         if fade_out > 0:
             begin = max(0.0, length - fade_out)
             chain.append(f"afade=t=out:st={begin:.4f}:d={min(fade_out, length):.4f}")
+        chain.extend(eq_filters_for_bands(track_eq.get(row["track_id"], [])))
         if start > 0.0005:
             delay = int(round(start * 1000))
             chain.append(f"adelay={delay}:all=1")
@@ -1385,6 +1445,7 @@ def project_state() -> dict:
             "volume": float(track["volume"]),
             "muted": bool(track["muted"]),
             "solo": bool(track["solo"]),
+            "eq": parse_track_eq(track["eq"] if "eq" in track.keys() else "[]"),
             "clips": clip_items,
         })
 
@@ -3556,6 +3617,8 @@ def api_patch_track(track_id: str):
         updates["muted"] = 1 if data["muted"] else 0
     if "solo" in data:
         updates["solo"] = 1 if data["solo"] else 0
+    if "eq" in data:
+        updates["eq"] = json.dumps(parse_track_eq(json.dumps(data["eq"])))
 
     if updates:
         assignments = ", ".join(f"{field} = ?" for field in updates)
@@ -3570,6 +3633,7 @@ def api_patch_track(track_id: str):
         "volume": float(row["volume"]),
         "muted": bool(row["muted"]),
         "solo": bool(row["solo"]),
+        "eq": parse_track_eq(row["eq"]),
     })
 
 

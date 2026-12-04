@@ -1,10 +1,30 @@
 // Web Audio 多轨播放引擎
+const DEFAULT_TRACK_EQ = [
+  { type: "lowshelf", freq: 80, gain: 0, q: 0.7 },
+  { type: "peaking", freq: 500, gain: 0, q: 1.0 },
+  { type: "peaking", freq: 3000, gain: 0, q: 1.0 },
+  { type: "highshelf", freq: 12000, gain: 0, q: 0.7 },
+];
+
+function trackEqBands(track) {
+  const raw = Array.isArray(track.eq) ? track.eq : [];
+  return DEFAULT_TRACK_EQ.map((fallback, index) => {
+    const band = raw[index];
+    return band ? { ...fallback, ...band } : { ...fallback };
+  });
+}
+
+function clampEq(value, min, max) {
+  return Math.max(min, Math.min(max, Number(value) || 0));
+}
+
 export class Player {
   constructor() {
     this.ctx = null;
     this.buffers = new Map();
     this.nodes = [];
     this.trackGains = new Map();
+    this.trackEq = new Map();
     this.meters = new Map();
     this.levelBuffer = null;
     this.playing = false;
@@ -65,9 +85,27 @@ export class Player {
         analyser.fftSize = 256;
         const audible = !track.muted && (!soloMode || track.solo);
         trackGain.gain.value = audible ? Math.max(0, track.volume) : 0;
-        trackGain.connect(analyser);
+
+        // 轨道均衡：Gain -> 4 段 Biquad -> Analyser -> 输出
+        const bands = trackEqBands(track);
+        const filters = bands.map((band) => {
+          const filter = ctx.createBiquadFilter();
+          filter.type = band.type === "lowshelf" ? "lowshelf"
+            : band.type === "highshelf" ? "highshelf" : "peaking";
+          filter.frequency.value = clampEq(band.freq, 20, 20000);
+          filter.Q.value = clampEq(band.q, 0.1, 10) || 0.7;
+          filter.gain.value = clampEq(band.gain, -18, 18);
+          return filter;
+        });
+        let node = trackGain;
+        filters.forEach((filter) => {
+          node.connect(filter);
+          node = filter;
+        });
+        node.connect(analyser);
         analyser.connect(ctx.destination);
         this.trackGains.set(track.id, trackGain);
+        this.trackEq.set(track.id, filters);
         this.meters.set(track.id, analyser);
       }
 
@@ -147,6 +185,19 @@ export class Player {
       const target = audible ? Math.max(0, track.volume) : 0;
       gainNode.gain.cancelScheduledValues(now);
       gainNode.gain.setTargetAtTime(target, now, 0.02);
+
+      const filters = this.trackEq.get(track.id);
+      if (filters) {
+        const bands = trackEqBands(track);
+        filters.forEach((filter, index) => {
+          const band = bands[index];
+          filter.type = band.type === "lowshelf" ? "lowshelf"
+            : band.type === "highshelf" ? "highshelf" : "peaking";
+          filter.frequency.setTargetAtTime(clampEq(band.freq, 20, 20000), now, 0.02);
+          filter.Q.setTargetAtTime(clampEq(band.q, 0.1, 10) || 0.7, now, 0.02);
+          filter.gain.setTargetAtTime(clampEq(band.gain, -18, 18), now, 0.02);
+        });
+      }
     }
   }
 
@@ -178,6 +229,7 @@ export class Player {
     }
     this.nodes = [];
     this.trackGains.clear();
+    this.trackEq.clear();
     this.meters.clear();
     this.playing = false;
   }

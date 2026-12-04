@@ -191,6 +191,18 @@
     <button id="btnSpectralRepair" class="primary">修复</button>
     <button id="btnSpectralCancel" class="mini">取消</button>
   </div>
+  <div id="trackEqDialog" class="eq-dialog hidden">
+    <div class="eq-dialog-head">
+      <span id="trackEqTitle">轨道均衡</span>
+      <div class="eq-dialog-actions">
+        <button id="btnTrackEqReset" class="mini">重置</button>
+        <button id="btnTrackEqClose" class="mini">关闭</button>
+      </div>
+    </div>
+    <div class="eq-dialog-sub">非破坏性 · 实时作用于整条轨道，并参与导出</div>
+    <canvas id="trackEqCanvas" class="track-eq-canvas"></canvas>
+    <div id="trackEqBands" class="track-eq-band-list"></div>
+  </div>
   <div id="dropOverlay" class="drop-overlay hidden"><div>松开以导入音频</div></div>
 
   <div id="projectDialog" class="modal hidden">
