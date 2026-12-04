@@ -34,7 +34,11 @@ export class Timeline {
   layout() {
     const width = Math.max(1, this.scrollEl.clientWidth);
     const trackCount = Math.max(1, this.state.tracks.length);
-    const height = RULER_H + trackCount * TRACK_H;
+    // 画布至少铺满工作区，轨道下方的空白区域也能接收框选
+    const height = Math.max(
+      RULER_H + trackCount * TRACK_H,
+      this.scrollEl.clientHeight || 0,
+    );
     const dpr = window.devicePixelRatio || 1;
 
     this.width = width;

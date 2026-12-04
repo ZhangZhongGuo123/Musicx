@@ -1766,7 +1766,20 @@ canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
   const point = pointOf(event);
   const hit = timeline.hitTest(point.x, point.y);
-  if (!hit) return;
+
+  if (!hit) {
+    if (state.tool !== "select") return;
+    // 轨道下方空白区域也能拖出选框
+    marqueeDrag = {
+      startX: point.x,
+      startY: point.y,
+      additive: event.ctrlKey || event.metaKey,
+    };
+    state.marquee = { x0: point.x, y0: point.y, x1: point.x, y1: point.y };
+    canvas.setPointerCapture(event.pointerId);
+    draw();
+    return;
+  }
 
   if (state.tool === "razor") {
     if (hit.type === "clip") splitClipAt(hit.clip, hit.time);
@@ -1950,7 +1963,6 @@ async function finishDrag(event) {
     if (boxWidth < 4 && boxHeight < 4) {
       if (!additive) clearSelection();
       renderInspector();
-      seek(timeline.xToTime(pointOf(event).x));
       draw();
       return;
     }
