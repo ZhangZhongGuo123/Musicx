@@ -814,6 +814,20 @@ async function ensureEngines(force = false) {
 
 function updateEngineList() {
   if (!enginesStatus) return;
+
+  const ffmpeg = enginesStatus.ffmpeg || {};
+  const ffItem = document.querySelector('.engine-item[data-engine="ffmpeg"]');
+  if (ffItem) {
+    ffItem.querySelector(".dot").classList.toggle("ok", Boolean(ffmpeg.available));
+    const stateEl = ffItem.querySelector(".engine-state");
+    stateEl.classList.toggle("ok", Boolean(ffmpeg.available));
+    stateEl.classList.toggle("error", !ffmpeg.available);
+    stateEl.textContent = ffmpeg.available ? "就绪" : "缺失";
+    ffItem.querySelector(".engine-desc").textContent = ffmpeg.available
+      ? (ffmpeg.version || "FFmpeg")
+      : (ffmpeg.error || "请安装 FFmpeg 并加入 PATH");
+  }
+
   const status = enginesStatus.demucs || {};
   const item = document.querySelector('.engine-item[data-engine="demucs"]');
   if (item) {
@@ -2038,7 +2052,12 @@ async function boot() {
 
   const demucsItem = document.querySelector('.engine-item[data-engine="demucs"]');
   if (demucsItem) demucsItem.querySelector(".engine-state").textContent = "检测中…";
-  ensureEngines().then(updateEngineList).catch(() => {
+  ensureEngines().then((engines) => {
+    updateEngineList();
+    if (engines.ffmpeg && !engines.ffmpeg.available) {
+      setStatus("未检测到 FFmpeg：导入、波形和导出不可用", "error");
+    }
+  }).catch(() => {
     if (demucsItem) {
       demucsItem.querySelector(".engine-state").textContent = "不可用";
       demucsItem.querySelector(".engine-state").classList.add("error");

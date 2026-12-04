@@ -750,6 +750,65 @@ def project_state() -> dict:
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
+# 引擎检测
+# ---------------------------------------------------------------------------
+
+FFMPEG_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
+
+
+def check_tool(name: str) -> dict:
+    """检测外部命令是否可执行，返回版本号或错误信息。"""
+    try:
+        result = subprocess.run(
+            [name, "-version"], capture_output=True, text=True, timeout=15
+        )
+    except FileNotFoundError:
+        return {"available": False, "version": "", "error": f"未找到 {name}"}
+    except Exception as exc:  # noqa: BLE001
+        return {"available": False, "version": "", "error": str(exc)[:200]}
+
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        return {
+            "available": False,
+            "version": "",
+            "error": (lines[-1] if lines else f"{name} 执行失败")[:200],
+        }
+
+    lines = result.stdout.strip().splitlines()
+    return {"available": True, "version": lines[0] if lines else "", "error": ""}
+
+
+def check_ffmpeg(force: bool = False) -> dict:
+    """检测 ffmpeg / ffprobe，结果缓存两分钟。"""
+    now = time.time()
+    cached = FFMPEG_CACHE["status"]
+    if not force and cached is not None and now - float(FFMPEG_CACHE["checked_at"]) < 120:
+        return cached  # type: ignore[return-value]
+
+    ffmpeg = check_tool(FFMPEG)
+    ffprobe = check_tool(FFPROBE)
+    available = bool(ffmpeg["available"] and ffprobe["available"])
+    error = ffmpeg["error"] or ffprobe["error"]
+    if not available:
+        error = (
+            (error or "FFmpeg 不可用")
+            + "；请安装 FFmpeg 并加入 PATH，"
+            + "或用 MUSICX_FFMPEG / MUSICX_FFPROBE 指定可执行文件路径"
+        )
+    status = {
+        "available": available,
+        "path": FFMPEG,
+        "version": ffmpeg["version"],
+        "ffprobe": ffprobe,
+        "error": error,
+    }
+    FFMPEG_CACHE["checked_at"] = now
+    FFMPEG_CACHE["status"] = status
+    return status
+
+
+# ---------------------------------------------------------------------------
 # Demucs 分轨引擎
 # ---------------------------------------------------------------------------
 
@@ -844,9 +903,15 @@ def check_demucs(force: bool = False) -> dict:
         "models": demucs_model_info(models),
     }
     if not python.exists():
-        status["error"] = "未找到 Demucs 运行环境（python311-embed）"
+        status["error"] = (
+            "Demucs 为可选组件，未找到运行环境；"
+            "设置 MUSICX_DEMUCS_PYTHON 指向已安装 demucs 的 Python 即可启用"
+        )
     elif gui is None:
-        status["error"] = "未找到 Demucs-GUI 的 torch 运行时"
+        status["error"] = (
+            "未找到 Demucs 的 torch 运行时；"
+            "设置 MUSICX_DEMUCS_GUI 指向包含 torch 目录的运行时"
+        )
     else:
         code = (
             "import json, torch, torchaudio, demucs;"
@@ -1389,7 +1454,7 @@ def api_patch_clip(clip_id: str):
 @app.get("/api/engines")
 def api_engines():
     return jsonify({
-        "ffmpeg": {"available": True},
+        "ffmpeg": check_ffmpeg(),
         "demucs": check_demucs(),
         "uvr": {"available": False, "error": "UVR 模型适配将在后续接入"},
     })
@@ -1744,11 +1809,23 @@ def api_export_file(filename: str):
 
 @app.get("/api/health")
 def api_health():
-    return jsonify({"ok": True, "ffmpeg": FFMPEG, "ffprobe": FFPROBE})
+    ffmpeg = check_ffmpeg()
+    return jsonify({
+        "ok": True,
+        "ffmpeg": FFMPEG,
+        "ffprobe": FFPROBE,
+        "ffmpeg_ready": ffmpeg["available"],
+    })
 
 
 init_db()
 
 
 if __name__ == "__main__":
-    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)
+    status = check_ffmpeg()
+    if not status["available"]:
+        print(f"[Musicx] FFmpeg 不可用：{status['error']}", file=sys.stderr)
+        print("[Musicx] 导入、波形、试听和导出都会失败，请先安装 FFmpeg。", file=sys.stderr)
+    port = int(os.environ.get("MUSICX_PORT") or os.environ.get("PORT") or 5000)
+    print(f"[Musicx] 服务已启动：http://127.0.0.1:{port}")
+    app.run(host="127.0.0.1", port=port, debug=False, threaded=True)
