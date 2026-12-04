@@ -1440,6 +1440,28 @@ main {
   font-size: 10.5px;
 }
 
+.freq-canvas {
+  display: block;
+  width: 100%;
+  height: 110px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #0d1012;
+}
+
+.freq-peaks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  font-size: 10.5px;
+}
+
 .field-row {
   display: grid;
   grid-template-columns: 1fr 1fr;

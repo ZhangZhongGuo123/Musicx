@@ -2967,6 +2967,141 @@ def api_loudness_match():
     })
 
 
+def _fft(values: list[complex]) -> None:
+    """原地基 2 迭代 FFT，避免引入 numpy 依赖。"""
+    n = len(values)
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            values[i], values[j] = values[j], values[i]
+
+    length = 2
+    while length <= n:
+        angle = -2.0 * math.pi / length
+        wlen = complex(math.cos(angle), math.sin(angle))
+        half = length // 2
+        for start in range(0, n, length):
+            w = 1 + 0j
+            for k in range(start, start + half):
+                u = values[k]
+                v = values[k + half] * w
+                values[k] = u + v
+                values[k + half] = u - v
+                w *= wlen
+        length <<= 1
+
+
+@app.get("/api/clips/<clip_id>/frequency")
+def api_clip_frequency(clip_id: str):
+    """分析片段平均频谱，返回对数频率曲线与主要峰值。"""
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if asset is None:
+        return json_error("片段引用的素材不存在", 404)
+
+    length = float(clip["src_out"]) - float(clip["src_in"])
+    if length <= 0:
+        return json_error("片段长度为 0")
+    analyzed = min(length, 10.0)
+    rate = 48000
+    args = [
+        FFMPEG, "-v", "error",
+        "-ss", f"{float(clip['src_in']):.6f}",
+        "-t", f"{analyzed:.6f}",
+        "-i", asset["path"],
+        "-map", "0:a",
+        "-ac", "1", "-ar", str(rate),
+        "-f", "f32le", "-",
+    ]
+    result = subprocess.run(args, capture_output=True)
+    if result.returncode != 0 or not result.stdout:
+        return json_error("频谱分析失败：无法解码音频", 500)
+
+    samples = array("f")
+    samples.frombytes(result.stdout[: (len(result.stdout) // 4) * 4])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if len(samples) < 512:
+        return json_error("片段太短，无法分析频谱")
+
+    size = 4096
+    while size > len(samples):
+        size >>= 1
+    hop = size // 2
+    window = [
+        0.5 - 0.5 * math.cos(2.0 * math.pi * index / (size - 1))
+        for index in range(size)
+    ]
+
+    max_frames = 8
+    available = (len(samples) - size) // hop + 1
+    frame_count = max(1, min(max_frames, available))
+    step = max(1, available // frame_count)
+    power = [0.0] * (size // 2)
+
+    for frame in range(frame_count):
+        offset = frame * step * hop
+        chunk = samples[offset: offset + size]
+        if len(chunk) < size:
+            break
+        buffer = [
+            complex(float(chunk[index]) * window[index], 0.0)
+            for index in range(size)
+        ]
+        _fft(buffer)
+        for bin_index in range(1, size // 2):
+            magnitude = 2.0 * abs(buffer[bin_index]) / size
+            power[bin_index] += magnitude * magnitude
+
+    dbs = []
+    for value in power:
+        magnitude = math.sqrt(max(value / frame_count, 1e-18))
+        dbs.append(20.0 * math.log10(max(magnitude, 1e-9)))
+
+    bin_hz = rate / size
+    nyquist = rate / 2
+    fmax = min(20000.0, nyquist)
+    points = []
+    for index in range(256):
+        freq = 20.0 * math.pow(fmax / 20.0, index / 255.0)
+        bin_index = min(len(dbs) - 1, max(1, int(round(freq / bin_hz))))
+        points.append({"f": round(freq, 1), "db": round(dbs[bin_index], 1)})
+
+    max_db = max(dbs[1:])
+    candidates = []
+    for bin_index in range(2, len(dbs) - 1):
+        freq = bin_index * bin_hz
+        if freq < 30 or freq > fmax:
+            continue
+        db = dbs[bin_index]
+        if db >= dbs[bin_index - 1] and db >= dbs[bin_index + 1] and db >= max_db - 55:
+            candidates.append((db, freq))
+    candidates.sort(reverse=True)
+
+    peaks = []
+    for db, freq in candidates:
+        if all(abs(math.log2(freq / item["freq"])) > 0.16 for item in peaks):
+            peaks.append({"freq": round(freq, 1), "db": round(db, 1)})
+        if len(peaks) >= 5:
+            break
+
+    return jsonify({
+        "clip_id": clip_id,
+        "duration": round(length, 3),
+        "analyzed_seconds": round(analyzed, 3),
+        "floor_db": -120,
+        "points": points,
+        "peaks": peaks,
+    })
+
+
 @app.get("/api/clips/<clip_id>/diagnose")
 def api_diagnose_clip(clip_id: str):
     """扫描片段范围的削波、静音、直流偏移等常见问题。"""

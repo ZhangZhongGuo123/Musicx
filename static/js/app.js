@@ -840,6 +840,7 @@ function updateInspectorValues() {
 function renderSidePanelIfVisible() {
   if (!$("processor").classList.contains("hidden")) renderProcessor();
   if (!$("diagnoser").classList.contains("hidden")) renderDiagnoser();
+  if (!$("analyzer").classList.contains("hidden")) renderAnalyzer();
   if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
   if (!$("mixer").classList.contains("hidden")) renderMixer();
 }
@@ -1158,6 +1159,7 @@ async function applyProcess() {
 let diagnosis = null;
 let loudnessReport = null;
 let loudnessTargetValue = -16;
+let frequencyReport = null;
 
 function renderDiagnoser() {
   const box = $("diagnoser");
@@ -1280,6 +1282,136 @@ async function runDiagnosis(clipId) {
   }
 }
 
+function formatFreq(freq) {
+  return freq >= 1000 ? `${(freq / 1000).toFixed(2)} kHz` : `${Math.round(freq)} Hz`;
+}
+
+function renderAnalyzer() {
+  const box = $("analyzer");
+  const clip = findClip(state.selection);
+  if (!clip) {
+    box.innerHTML = '<div class="empty">先选择片段，再分析频谱。</div>';
+    return;
+  }
+  const report = frequencyReport && frequencyReport.clipId === clip.id
+    ? frequencyReport.data
+    : null;
+
+  box.innerHTML = `
+    <div class="fx-rack-head">
+      <span>频率分析</span>
+      <span class="diag-name">${escapeHtml(clip.name)}</span>
+    </div>
+    ${report ? `
+      <canvas id="freqCanvas" class="freq-canvas"></canvas>
+      <div class="freq-peaks">
+        ${report.peaks.length ? report.peaks.map((peak, index) => `
+          <div class="diag-row">
+            <span>#${index + 1} ${formatFreq(peak.freq)}</span>
+            <b>${peak.db.toFixed(1)} dB</b>
+          </div>
+        `).join("") : '<div class="diag-sub">未检测到明显峰值</div>'}
+      </div>
+      <div class="diag-sub">分析前 ${report.analyzed_seconds.toFixed(1)} 秒 · 对数频率轴 20 Hz–20 kHz</div>
+    ` : '<div class="empty">计算片段平均频谱，并列出主要峰值频率。</div>'}
+    <button id="btnAnalyze" class="primary block">${report ? "重新分析" : "开始分析"}</button>
+  `;
+  if (report) drawFrequencyChart($("freqCanvas"), report);
+  $("btnAnalyze").addEventListener("click", () => runFrequencyAnalysis(clip.id));
+}
+
+function drawFrequencyChart(canvas, data) {
+  if (!canvas || !data.points.length) return;
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth || 260;
+  const height = 110;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const maxDb = Math.max(...data.points.map((point) => point.db));
+  const yMax = maxDb + 3;
+  const yMin = maxDb - 72;
+  const fMin = 20;
+  const fMax = data.points[data.points.length - 1].f;
+  const pad = { l: 6, r: 6, t: 10, b: 14 };
+  const px = (freq) => pad.l + (Math.log(freq / fMin) / Math.log(fMax / fMin)) * (width - pad.l - pad.r);
+  const py = (db) => pad.t + ((yMax - db) / (yMax - yMin)) * (height - pad.t - pad.b);
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.06)";
+  ctx.fillStyle = "rgba(139, 152, 165, 0.7)";
+  ctx.font = "9px sans-serif";
+  for (let db = Math.ceil(yMin / 12) * 12; db <= yMax; db += 12) {
+    const y = py(db);
+    ctx.beginPath();
+    ctx.moveTo(pad.l, y);
+    ctx.lineTo(width - pad.r, y);
+    ctx.stroke();
+  }
+  [100, 1000, 10000].forEach((freq) => {
+    if (freq < fMin || freq > fMax) return;
+    const x = px(freq);
+    ctx.fillText(freq >= 1000 ? `${freq / 1000}k` : `${freq}`, x - 5, height - 3);
+  });
+
+  ctx.beginPath();
+  data.points.forEach((point, index) => {
+    const x = px(point.f);
+    const y = py(point.db);
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  const gradient = ctx.createLinearGradient(0, pad.t, 0, height - pad.b);
+  gradient.addColorStop(0, "rgba(34, 211, 238, 0.42)");
+  gradient.addColorStop(1, "rgba(34, 211, 238, 0.02)");
+  ctx.lineTo(width - pad.r, height - pad.b);
+  ctx.lineTo(pad.l, height - pad.b);
+  ctx.closePath();
+  ctx.fillStyle = gradient;
+  ctx.fill();
+  ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  data.peaks.forEach((peak) => {
+    const x = px(peak.freq);
+    const y = py(peak.db);
+    ctx.beginPath();
+    ctx.arc(x, y, 2, 0, Math.PI * 2);
+    ctx.fillStyle = "#fbbf24";
+    ctx.fill();
+    ctx.fillStyle = "rgba(251, 191, 36, 0.9)";
+    const label = peak.freq >= 1000 ? `${(peak.freq / 1000).toFixed(1)}k` : `${Math.round(peak.freq)}`;
+    ctx.fillText(label, Math.min(x + 3, width - 30), Math.max(9, y - 3));
+  });
+}
+
+async function runFrequencyAnalysis(clipId) {
+  const button = $("btnAnalyze");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "分析中…";
+  }
+  setStatus("正在分析频谱…");
+  try {
+    const data = await api.analyzeClipFrequency(clipId);
+    frequencyReport = { clipId, data };
+    renderAnalyzer();
+    const top = data.peaks[0];
+    setStatus(
+      top
+        ? `频率分析完成：主峰 ${formatFreq(top.freq)}（${top.db.toFixed(1)} dB）`
+        : "频率分析完成：未检测到明显峰值",
+      "ok",
+    );
+  } catch (error) {
+    setStatus(`频率分析失败：${error.message}`, "error");
+    renderAnalyzer();
+  }
+}
+
 function spectralSelectionFrom(dragInfo, point) {
   const clip = dragInfo.clip;
   const length = clip.src_out - clip.src_in;
@@ -1379,10 +1511,12 @@ document.querySelectorAll(".panel-head.tabs .tab").forEach((tab) => {
     $("inspector").classList.toggle("hidden", target !== "inspect");
     $("processor").classList.toggle("hidden", target !== "process");
     $("diagnoser").classList.toggle("hidden", target !== "diagnose");
+    $("analyzer").classList.toggle("hidden", target !== "analyze");
     $("separator").classList.toggle("hidden", target !== "separate");
     $("mixer").classList.toggle("hidden", target !== "mixer");
     if (target === "process") renderProcessor();
     if (target === "diagnose") renderDiagnoser();
+    if (target === "analyze") renderAnalyzer();
     if (target === "separate") renderSeparatePanel();
     if (target === "mixer") renderMixer();
     else stopMixerMeters();
