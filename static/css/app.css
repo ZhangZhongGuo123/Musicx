@@ -111,6 +111,47 @@ input {
   flex: none;
 }
 
+/* ---------------- 鼠标工具 ---------------- */
+
+.tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-left: 12px;
+  border-left: 1px solid var(--border);
+  flex: none;
+}
+
+.tool-btn {
+  width: 26px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted);
+}
+
+.tool-btn svg {
+  display: block;
+  width: 13px;
+  height: 13px;
+}
+
+.tool-btn:hover {
+  background: var(--panel-2);
+  color: var(--text);
+}
+
+.tool-btn.active {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .project-select {
   height: 24px;
   max-width: 170px;
@@ -1215,6 +1256,22 @@ main {
 }
 
 /* ---------------- 模态框 ---------------- */
+
+.drop-overlay {
+  position: fixed;
+  inset: 8px;
+  z-index: 55;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px dashed var(--accent-line);
+  border-radius: 8px;
+  background: rgba(14, 17, 19, 0.82);
+  color: var(--accent);
+  font-size: 13px;
+  letter-spacing: 1px;
+  pointer-events: none;
+}
 
 .modal {
   position: fixed;

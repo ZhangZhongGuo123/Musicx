@@ -292,8 +292,42 @@ def compute_peaks(path: Path, duration: float) -> list[float]:
     if sys.byteorder == "big":
         samples.byteswap()
 
+    return bucket_peaks(samples, int(duration * PEAKS_PER_SEC))
+
+
+def compute_peak_window(
+    path: Path,
+    start: float,
+    duration: float,
+    buckets: int,
+    sample_rate: int,
+) -> list[float]:
+    """按时间窗口解码原始采样，用于高倍缩放到音频帧。"""
+    rate = max(8000, min(96000, int(sample_rate or 48000)))
+    command = [
+        FFMPEG, "-v", "error",
+        "-ss", f"{max(0.0, start):.6f}",
+        "-t", f"{max(0.0005, duration):.6f}",
+        "-i", str(path),
+        "-ac", "1", "-ar", str(rate), "-f", "s16le", "pipe:1",
+    ]
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode != 0:
+        return []
+
+    samples = array("h")
+    samples.frombytes(result.stdout)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    return bucket_peaks(samples, buckets)
+
+
+def bucket_peaks(samples: array, buckets: int) -> list[float]:
+    """把 PCM 采样按桶取峰值并归一化。"""
     total = len(samples)
-    buckets = max(1, int(duration * PEAKS_PER_SEC))
+    buckets = max(1, int(buckets))
+    if total <= 0:
+        return []
     step = max(1, total // buckets)
     peaks: list[float] = []
     for index in range(buckets):
@@ -1480,9 +1514,25 @@ def api_asset_file(asset_id: str):
 
 @app.get("/api/assets/<asset_id>/peaks")
 def api_asset_peaks(asset_id: str):
-    row = query_one("SELECT id FROM assets WHERE id = ?", (asset_id,))
+    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
     if row is None:
         abort(404)
+    start = request.args.get("start", type=float)
+    end = request.args.get("end", type=float)
+    buckets = request.args.get("buckets", type=int)
+    if start is not None and end is not None and buckets:
+        start = max(0.0, start)
+        end = min(float(row["duration"]), end)
+        if end <= start:
+            return jsonify([])
+        peaks = compute_peak_window(
+            Path(row["path"]),
+            start,
+            end - start,
+            min(4000, max(64, buckets)),
+            int(row["sample_rate"]),
+        )
+        return jsonify(peaks)
     peak_path = PEAK_DIR / f"{asset_id}.json"
     if not peak_path.exists():
         return jsonify([])

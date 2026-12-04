@@ -205,6 +205,28 @@ export class Timeline {
       ctx.textAlign = "left";
     }
 
+    // 拖放预览：高亮目标轨道并画出落点幽灵片段
+    if (state.dropPreview) {
+      const { trackIndex, start, duration } = state.dropPreview;
+      if (trackIndex >= 0 && trackIndex < state.tracks.length) {
+        const top = RULER_H + trackIndex * TRACK_H;
+        ctx.fillStyle = "rgba(34, 211, 238, 0.07)";
+        ctx.fillRect(0, top, width, TRACK_H);
+        const x = this.timeToX(start);
+        const w = Math.max(4, duration * pxPerSec);
+        ctx.fillStyle = "rgba(34, 211, 238, 0.1)";
+        ctx.fillRect(x, top + 8, w, TRACK_H - 16);
+        ctx.strokeStyle = "rgba(34, 211, 238, 0.8)";
+        ctx.setLineDash([5, 4]);
+        ctx.strokeRect(x + 0.5, top + 8.5, w, TRACK_H - 16);
+        ctx.setLineDash([]);
+        ctx.fillStyle = "#22d3ee";
+        ctx.font = "600 14px 'Inter', 'Microsoft YaHei', sans-serif";
+        ctx.textBaseline = "middle";
+        ctx.fillText("+", x + 6, top + TRACK_H / 2);
+      }
+    }
+
     // 播放头
     const playheadX = this.timeToX(state.playhead);
     if (playheadX >= -1 && playheadX <= width + 1) {
@@ -262,12 +284,15 @@ export class Timeline {
 
     // 波形
     const asset = state.assetMap.get(clip.asset_id);
-    if (asset && asset.peaks && asset.peaks.length) {
+    const detail = state.detailPeaks ? state.detailPeaks.get(clip.asset_id) : null;
+    const coarse = asset && asset.peaks && asset.peaks.length;
+    const fine = detail && detail.peaks && detail.peaks.length;
+    if (fine || coarse) {
       ctx.save();
       roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
       ctx.clip();
 
-      const peaks = asset.peaks;
+      const peaks = coarse ? asset.peaks : [];
       const peaksPerSec = asset.peaks_per_sec || 300;
       const centerY = top + height / 2;
       const half = height / 2 - 5;
@@ -277,9 +302,22 @@ export class Timeline {
       ctx.fillStyle = selected ? "rgba(34, 211, 238, 0.72)" : "rgba(126, 160, 172, 0.5)";
       for (let x = startX; x < endX; x += 1) {
         const seconds = clip.src_in + (x - x0) / pxPerSec;
-        const index = Math.floor(seconds * peaksPerSec);
-        if (index < 0 || index >= peaks.length) continue;
-        const amplitude = peaks[index] * half;
+        let amplitude = -1;
+        if (fine) {
+          const span = detail.end - detail.start;
+          if (span > 0 && seconds >= detail.start && seconds <= detail.end) {
+            const index = Math.min(
+              detail.peaks.length - 1,
+              Math.max(0, Math.floor((seconds - detail.start) / span * detail.peaks.length))
+            );
+            amplitude = detail.peaks[index] * half;
+          }
+        }
+        if (amplitude < 0) {
+          const index = Math.floor(seconds * peaksPerSec);
+          if (index < 0 || index >= peaks.length) continue;
+          amplitude = peaks[index] * half;
+        }
         if (amplitude <= 0.1) continue;
         ctx.fillRect(x, centerY - amplitude, 1, amplitude * 2);
       }

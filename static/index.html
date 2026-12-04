@@ -17,6 +17,21 @@
         <button id="btnProjectMenu" class="icon-btn" title="项目管理">⋯</button>
       </div>
 
+      <div class="tools">
+        <button class="tool-btn active" data-tool="select" title="选择工具（V）">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.2l7.6 6.4-3.4.6 1.7 3.9-1.7.7-1.7-3.9L4 12.6z" fill="currentColor"/></svg>
+        </button>
+        <button class="tool-btn" data-tool="razor" title="剃刀工具（R）">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13.2L11.4 2.6l2 2L5 15.2z" fill="currentColor"/></svg>
+        </button>
+        <button class="tool-btn" data-tool="audition" title="监听工具（Y）">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.2h2.3L8.6 3.6v8.8L5.3 9.8H3z" fill="currentColor"/><path d="M10.8 6.1a3.2 3.2 0 010 3.8" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>
+        </button>
+        <button class="tool-btn" data-tool="zoom" title="缩放工具（Z），Alt 点击缩小">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="3.6" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M9.8 9.8l3.6 3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+
       <div class="transport">
         <button id="btnPlay" class="icon-btn" title="播放 / 暂停（空格）">▶</button>
         <button id="btnStop" class="icon-btn" title="停止">■</button>
@@ -138,6 +153,7 @@
 
   <input type="file" id="fileInput" accept="audio/*" multiple hidden>
   <div id="contextMenu" class="context-menu hidden"></div>
+  <div id="dropOverlay" class="drop-overlay hidden"><div>松开以导入音频</div></div>
 
   <div id="projectDialog" class="modal hidden">
     <div class="modal-panel">

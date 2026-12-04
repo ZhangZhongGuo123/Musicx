@@ -4,6 +4,7 @@ import { Timeline, RULER_H, TRACK_H } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
 const MIN_CLIP = 0.05;
+const MAX_ZOOM = 60000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
 const state = {
@@ -26,6 +27,10 @@ const state = {
   snapGrid: false,
   selectedAssetId: null,
   assetFilter: "",
+  tool: "select",
+  dropPreview: null,
+  detailPeaks: new Map(),
+  draggingAssetId: null,
 };
 
 const player = new Player();
@@ -60,6 +65,16 @@ let renderRefreshTimer = null;
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+function maxZoom() {
+  const seconds = Math.max(30, state.viewDuration || 30);
+  // 控制时间线总宽度，避免浏览器布局宽度上限导致无法滚动
+  return clamp(Math.floor(24000000 / seconds), 2000, MAX_ZOOM);
+}
+
+function viewCenterTime() {
+  return (scrollEl.scrollLeft + scrollEl.clientWidth / 2) / state.pxPerSec;
 }
 
 function escapeHtml(value) {
@@ -403,6 +418,7 @@ async function syncProject(options = {}) {
 
 function applyProject(data, options = {}) {
   const firstLoad = !state.project;
+  const previousProjectId = state.project ? state.project.id : null;
   const previousAssets = state.assetMap;
   const scrollLeft = scrollEl.scrollLeft;
   const zoom = state.pxPerSec;
@@ -418,6 +434,9 @@ function applyProject(data, options = {}) {
   }
 
   state.project = data.project;
+  if (previousProjectId !== null && previousProjectId !== state.project.id) {
+    state.detailPeaks.clear();
+  }
   state.projects = data.projects || [];
   state.activeProjectId = data.active_project_id || data.project.id;
   state.assets = data.assets;
@@ -469,9 +488,9 @@ function applyProject(data, options = {}) {
     : "（时间线为空）";
 
   if (options.preserveView) {
-    state.pxPerSec = zoom;
+    state.pxPerSec = clamp(zoom, 2, maxZoom());
   } else {
-    state.pxPerSec = clamp((scrollEl.clientWidth || 900) / Math.max(state.viewDuration, 10), 2, 2000);
+    state.pxPerSec = clamp((scrollEl.clientWidth || 900) / Math.max(state.viewDuration, 10), 2, maxZoom());
   }
 
   timeline.layout();
@@ -479,6 +498,7 @@ function applyProject(data, options = {}) {
   updateTimecode();
   updatePlayButton();
   draw();
+  scheduleDetailPeaks();
 }
 
 async function loadPeaks() {
@@ -1502,6 +1522,22 @@ async function deleteSelected() {
   }
 }
 
+async function splitClipAt(clip, at) {
+  const length = clip.src_out - clip.src_in;
+  if (at <= clip.start + 0.005 || at >= clip.start + length - 0.005) {
+    setStatus("请点在片段内部切割", "warn");
+    return;
+  }
+  try {
+    const result = await api.splitClip(clip.id, at);
+    selectClip(result.right.id);
+    await refreshAfterEdit();
+    setStatus("已切割片段");
+  } catch (error) {
+    setStatus(`切割失败：${error.message}`, "error");
+  }
+}
+
 async function splitSelected() {
   if (state.selectedIds.size !== 1) {
     setStatus("切割只支持单个片段", "warn");
@@ -1598,18 +1634,99 @@ async function exportProject() {
 
 function setZoom(nextPxPerSec, anchorTime = state.playhead) {
   const anchorX = timeline.timeToX(anchorTime);
-  state.pxPerSec = clamp(nextPxPerSec, 2, 2000);
+  state.pxPerSec = clamp(nextPxPerSec, 2, maxZoom());
   timeline.layout();
   scrollEl.scrollLeft = Math.max(0, anchorTime * state.pxPerSec - anchorX);
   draw();
+  scheduleDetailPeaks();
 }
 
 function fitView() {
-  state.pxPerSec = clamp(scrollEl.clientWidth / Math.max(state.viewDuration, 5), 2, 2000);
+  state.pxPerSec = clamp(scrollEl.clientWidth / Math.max(state.viewDuration, 5), 2, maxZoom());
   timeline.layout();
   scrollEl.scrollLeft = 0;
   draw();
+  scheduleDetailPeaks();
 }
+
+// ---------------------------------------------------------------------------
+// 高倍缩放：按可见窗口取原始采样峰值
+// ---------------------------------------------------------------------------
+
+let detailTimer = null;
+let detailGeneration = 0;
+
+function scheduleDetailPeaks() {
+  clearTimeout(detailTimer);
+  detailTimer = setTimeout(loadDetailPeaks, 180);
+}
+
+async function loadDetailPeaks() {
+  const px = state.pxPerSec;
+  if (px < 2400) {
+    if (state.detailPeaks.size) {
+      state.detailPeaks.clear();
+      draw();
+    }
+    return;
+  }
+  const start = scrollEl.scrollLeft / px;
+  const end = (scrollEl.scrollLeft + scrollEl.clientWidth) / px;
+  const pad = Math.max(0.01, (end - start) * 0.2);
+  const t0 = Math.max(0, start - pad);
+  const t1 = end + pad;
+  const ids = new Set();
+  for (const track of state.tracks) {
+    for (const clip of track.clips) {
+      if (clip.start + (clip.src_out - clip.src_in) < t0 || clip.start > t1) continue;
+      ids.add(clip.asset_id);
+      if (ids.size >= 6) break;
+    }
+  }
+  const generation = ++detailGeneration;
+  await Promise.all([...ids].map(async (id) => {
+    const asset = state.assetMap.get(id);
+    if (!asset) return;
+    const aEnd = Math.min(t1, asset.duration);
+    const aStart = Math.min(t0, aEnd);
+    if (aEnd - aStart <= 0.0005) return;
+    try {
+      const response = await fetch(
+        `/api/assets/${id}/peaks?start=${aStart.toFixed(5)}&end=${aEnd.toFixed(5)}&buckets=900`
+      );
+      if (!response.ok) return;
+      const peaks = await response.json();
+      if (generation !== detailGeneration || !Array.isArray(peaks)) return;
+      state.detailPeaks.set(id, { start: aStart, end: aEnd, peaks });
+    } catch (error) {
+      // 取细节失败时继续用粗波形
+    }
+  }));
+  if (generation === detailGeneration) draw();
+}
+
+// ---------------------------------------------------------------------------
+// 鼠标工具
+// ---------------------------------------------------------------------------
+
+function toolCursor() {
+  if (state.tool === "razor") return "crosshair";
+  if (state.tool === "zoom") return "zoom-in";
+  if (state.tool === "audition") return "pointer";
+  return "default";
+}
+
+function setTool(tool) {
+  state.tool = tool;
+  document.querySelectorAll(".tool-btn").forEach((button) => {
+    button.classList.toggle("active", button.dataset.tool === tool);
+  });
+  canvas.style.cursor = toolCursor();
+  const names = { select: "选择", razor: "剃刀", audition: "监听", zoom: "缩放" };
+  setStatus(`${names[tool] || ""}工具`);
+}
+
+scrollEl.addEventListener("scroll", scheduleDetailPeaks);
 
 // ---------------------------------------------------------------------------
 // 画布交互
@@ -1620,6 +1737,20 @@ canvas.addEventListener("pointerdown", (event) => {
   const point = pointOf(event);
   const hit = timeline.hitTest(point.x, point.y);
   if (!hit) return;
+
+  if (state.tool === "razor") {
+    if (hit.type === "clip") splitClipAt(hit.clip, hit.time);
+    return;
+  }
+  if (state.tool === "audition") {
+    seek(hit.time);
+    if (!player.playing) togglePlay();
+    return;
+  }
+  if (state.tool === "zoom") {
+    setZoom(state.pxPerSec * (event.altKey ? 0.5 : 2), hit.time);
+    return;
+  }
 
   if (hit.type === "ruler") {
     scrub = { wasPlaying: player.playing };
@@ -1706,9 +1837,11 @@ canvas.addEventListener("pointermove", (event) => {
   if (!drag) {
     const point = pointOf(event);
     const hit = timeline.hitTest(point.x, point.y);
-    let cursor = "default";
-    if (hit && hit.type === "ruler") cursor = "ew-resize";
-    if (hit && hit.type === "clip") cursor = hit.edge ? "ew-resize" : "grab";
+    let cursor = toolCursor();
+    if (state.tool === "select") {
+      if (hit && hit.type === "ruler") cursor = "ew-resize";
+      if (hit && hit.type === "clip") cursor = hit.edge ? "ew-resize" : "grab";
+    }
     canvas.style.cursor = cursor;
     return;
   }
@@ -1760,7 +1893,7 @@ async function finishDrag(event) {
     } catch (error) {
       // 指针可能已经释放
     }
-    canvas.style.cursor = "default";
+    canvas.style.cursor = toolCursor();
     if (wasPlaying) togglePlay();
     return;
   }
@@ -1830,7 +1963,7 @@ async function finishDrag(event) {
     clip.track_id !== origin.track_id;
 
   if (!changed) {
-    canvas.style.cursor = "default";
+    canvas.style.cursor = toolCursor();
     return;
   }
 
@@ -1847,7 +1980,7 @@ async function finishDrag(event) {
     setStatus(`更新失败：${error.message}`, "error");
     await syncProject({ preserveView: true });
   }
-  canvas.style.cursor = "default";
+  canvas.style.cursor = toolCursor();
 }
 
 canvas.addEventListener("pointerup", finishDrag);
@@ -1855,7 +1988,7 @@ canvas.addEventListener("pointercancel", finishDrag);
 
 // 中键 / 右键拖动平移时间线（鼠标事件在 Windows 上更可靠）
 canvas.addEventListener("mousedown", (event) => {
-  if (event.button !== 1 && event.button !== 2) return;
+  if (event.button !== 1) return;
   pan = { startX: event.clientX, startLeft: scrollEl.scrollLeft };
   canvas.style.cursor = "grabbing";
   event.preventDefault();
@@ -1869,9 +2002,9 @@ window.addEventListener("mousemove", (event) => {
 
 window.addEventListener("mouseup", (event) => {
   if (!pan) return;
-  if (event.button === 1 || event.button === 2) {
+  if (event.button === 1) {
     pan = null;
-    canvas.style.cursor = "default";
+    canvas.style.cursor = toolCursor();
   }
 });
 
@@ -1925,6 +2058,13 @@ $("assetList").addEventListener("dragstart", (event) => {
   if (!item) return;
   event.dataTransfer.setData("text/plain", item.dataset.id);
   event.dataTransfer.effectAllowed = "copy";
+  state.draggingAssetId = item.dataset.id;
+});
+
+$("assetList").addEventListener("dragend", () => {
+  state.draggingAssetId = null;
+  state.dropPreview = null;
+  draw();
 });
 
 $("assetList").addEventListener("dblclick", (event) => {
@@ -1938,27 +2078,76 @@ $("assetList").addEventListener("dblclick", (event) => {
 canvas.addEventListener("dragover", (event) => {
   event.preventDefault();
   event.dataTransfer.dropEffect = "copy";
+  const point = pointOf(event);
+  const index = timeline.trackIndexAt(point.y);
+  if (index === null) {
+    if (state.dropPreview) {
+      state.dropPreview = null;
+      draw();
+    }
+    return;
+  }
+  const asset = state.draggingAssetId ? state.assetMap.get(state.draggingAssetId) : null;
+  state.dropPreview = {
+    trackIndex: index,
+    start: snapTime(Math.max(0, timeline.xToTime(point.x))),
+    duration: asset ? asset.duration : 0,
+  };
+  canvas.style.cursor = "copy";
+  draw();
+});
+
+canvas.addEventListener("dragleave", (event) => {
+  if (event.target !== canvas) return;
+  if (state.dropPreview) {
+    state.dropPreview = null;
+    canvas.style.cursor = toolCursor();
+    draw();
+  }
 });
 
 canvas.addEventListener("drop", (event) => {
   event.preventDefault();
   event.stopPropagation();
-  const assetId = event.dataTransfer.getData("text/plain");
-  if (!assetId) return;
+  state.dropPreview = null;
+  canvas.style.cursor = toolCursor();
+  $("dropOverlay").classList.add("hidden");
+
+  const files = [...(event.dataTransfer.files || [])];
+  if (files.length) {
+    draw();
+    uploadFiles(files);
+    return;
+  }
+
+  const assetId = event.dataTransfer.getData("text/plain") || state.draggingAssetId;
+  state.draggingAssetId = null;
   const point = pointOf(event);
   const index = timeline.trackIndexAt(point.y) ?? 0;
   const track = state.tracks[index];
-  if (!track) return;
+  if (!assetId || !track) {
+    draw();
+    return;
+  }
   addClip(assetId, track.id, snapTime(Math.max(0, timeline.xToTime(point.x))));
+  draw();
 });
 
 window.addEventListener("dragover", (event) => {
-  if (event.dataTransfer && event.dataTransfer.types.includes("Files")) {
+  if (event.dataTransfer && [...event.dataTransfer.types].includes("Files")) {
     event.preventDefault();
+    $("dropOverlay").classList.remove("hidden");
   }
 });
 
+window.addEventListener("dragleave", (event) => {
+  if (event.relatedTarget === null) $("dropOverlay").classList.add("hidden");
+});
+
 window.addEventListener("drop", (event) => {
+  $("dropOverlay").classList.add("hidden");
+  state.dropPreview = null;
+  draw();
   if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
     event.preventDefault();
     uploadFiles(event.dataTransfer.files);
@@ -1967,6 +2156,10 @@ window.addEventListener("drop", (event) => {
 
 $("btnUpload").addEventListener("click", () => $("fileInput").click());
 $("btnImport").addEventListener("click", () => $("fileInput").click());
+
+document.querySelectorAll(".tool-btn").forEach((button) => {
+  button.addEventListener("click", () => setTool(button.dataset.tool));
+});
 
 $("btnToggleLibrary").addEventListener("click", () => {
   const hidden = $("app").classList.toggle("hide-left");
@@ -2164,8 +2357,8 @@ $("btnSplit").addEventListener("click", splitSelected);
 $("btnDelete").addEventListener("click", deleteSelected);
 $("btnExport").addEventListener("click", exportProject);
 $("btnFit").addEventListener("click", fitView);
-$("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 1.25));
-$("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 1.25));
+$("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 1.6, viewCenterTime()));
+$("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 1.6, viewCenterTime()));
 
 $("btnCopyCmd").addEventListener("click", async () => {
   const command = $("commandPreview").textContent;
@@ -2190,6 +2383,25 @@ window.addEventListener("keydown", (event) => {
     event.preventDefault();
     selectAllClips();
     return;
+  }
+  if (!event.ctrlKey && !event.metaKey && !event.altKey) {
+    const key = event.key.toLowerCase();
+    if (key === "v") {
+      setTool("select");
+      return;
+    }
+    if (key === "r") {
+      setTool("razor");
+      return;
+    }
+    if (key === "y") {
+      setTool("audition");
+      return;
+    }
+    if (key === "z") {
+      setTool("zoom");
+      return;
+    }
   }
   if (event.code === "Space") {
     event.preventDefault();
