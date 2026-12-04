@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS projects (
     name TEXT NOT NULL,
     bpm REAL NOT NULL DEFAULT 120,
     time_sig TEXT NOT NULL DEFAULT '4/4',
+    sample_rate INTEGER NOT NULL DEFAULT 48000,
+    bit_depth INTEGER NOT NULL DEFAULT 16,
+    channels INTEGER NOT NULL DEFAULT 2,
     created_at TEXT NOT NULL
 );
 
@@ -151,6 +154,18 @@ def init_db() -> None:
             conn.execute("ALTER TABLE projects ADD COLUMN bpm REAL NOT NULL DEFAULT 120")
         if "time_sig" not in columns:
             conn.execute("ALTER TABLE projects ADD COLUMN time_sig TEXT NOT NULL DEFAULT '4/4'")
+        if "sample_rate" not in columns:
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN sample_rate INTEGER NOT NULL DEFAULT 48000"
+            )
+        if "bit_depth" not in columns:
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN bit_depth INTEGER NOT NULL DEFAULT 16"
+            )
+        if "channels" not in columns:
+            conn.execute(
+                "ALTER TABLE projects ADD COLUMN channels INTEGER NOT NULL DEFAULT 2"
+            )
         project = conn.execute("SELECT id FROM projects ORDER BY id LIMIT 1").fetchone()
         if project is None:
             cursor = conn.execute(
@@ -411,6 +426,11 @@ def format_command(args: list[str]) -> str:
 def build_render(output_path: Path | None = None) -> dict:
     """把时间线转换成 ffmpeg filter_complex。"""
     project = active_project()
+    sample_rate = int(project["sample_rate"] or 48000)
+    channels = int(project["channels"] or 2)
+    bit_depth = int(project["bit_depth"] or 16)
+    codec = {24: "pcm_s24le", 32: "pcm_s32le"}.get(bit_depth, "pcm_s16le")
+    channel_layout = "stereo" if channels == 2 else "mono"
     tracks = query_all(
         "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
         (project["id"],),
@@ -483,8 +503,8 @@ def build_render(output_path: Path | None = None) -> dict:
         chain = [
             f"atrim=start={src_in:.6f}:end={src_out:.6f}",
             "asetpts=PTS-STARTPTS",
-            "aresample=48000",
-            "aformat=sample_fmts=fltp:channel_layouts=stereo",
+            f"aresample={sample_rate}",
+            f"aformat=sample_fmts=fltp:channel_layouts={channel_layout}",
         ]
         if abs(gain - 1.0) > 1e-4:
             chain.append(f"volume={gain:.4f}")
@@ -495,7 +515,7 @@ def build_render(output_path: Path | None = None) -> dict:
             chain.append(f"afade=t=out:st={begin:.4f}:d={min(fade_out, length):.4f}")
         if start > 0.0005:
             delay = int(round(start * 1000))
-            chain.append(f"adelay={delay}|{delay}")
+            chain.append(f"adelay={delay}:all=1")
 
         label = labels[row["asset_id"]][cursor[row["asset_id"]]]
         cursor[row["asset_id"]] += 1
@@ -519,8 +539,8 @@ def build_render(output_path: Path | None = None) -> dict:
     args += [
         "-filter_complex", filter_complex,
         "-map", "[out]",
-        "-ar", "48000", "-ac", "2",
-        "-c:a", "pcm_s16le",
+        "-ar", str(sample_rate), "-ac", str(channels),
+        "-c:a", codec,
         str(target),
     ]
     return {
@@ -747,6 +767,9 @@ def project_state() -> dict:
             "name": project["name"],
             "bpm": float(project["bpm"] or 120.0),
             "time_sig": str(project["time_sig"] or "4/4"),
+            "sample_rate": int(project["sample_rate"] or 48000),
+            "bit_depth": int(project["bit_depth"] or 16),
+            "channels": int(project["channels"] or 2),
         },
         "projects": [{"id": item["id"], "name": item["name"]} for item in projects],
         "active_project_id": project["id"],
@@ -1309,6 +1332,33 @@ def api_update_project(project_id: int):
             return json_error("拍号格式应为 4/4 这样的形式")
         updates["time_sig"] = time_sig
 
+    if "sample_rate" in data:
+        try:
+            sample_rate = int(data["sample_rate"])
+        except (TypeError, ValueError):
+            return json_error("采样率格式不正确")
+        if sample_rate not in {22050, 32000, 44100, 48000, 88200, 96000}:
+            return json_error("不支持该采样率")
+        updates["sample_rate"] = sample_rate
+
+    if "bit_depth" in data:
+        try:
+            bit_depth = int(data["bit_depth"])
+        except (TypeError, ValueError):
+            return json_error("位深格式不正确")
+        if bit_depth not in {16, 24, 32}:
+            return json_error("位深只支持 16 / 24 / 32")
+        updates["bit_depth"] = bit_depth
+
+    if "channels" in data:
+        try:
+            channels = int(data["channels"])
+        except (TypeError, ValueError):
+            return json_error("声道数格式不正确")
+        if channels not in {1, 2}:
+            return json_error("声道只支持 1 或 2")
+        updates["channels"] = channels
+
     if not updates:
         return json_error("没有需要更新的字段")
 
@@ -1325,6 +1375,9 @@ def api_update_project(project_id: int):
             "name": row["name"],
             "bpm": float(row["bpm"] or 120.0),
             "time_sig": str(row["time_sig"] or "4/4"),
+            "sample_rate": int(row["sample_rate"] or 48000),
+            "bit_depth": int(row["bit_depth"] or 16),
+            "channels": int(row["channels"] or 2),
         },
     })
 

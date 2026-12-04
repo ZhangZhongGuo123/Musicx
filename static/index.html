@@ -56,9 +56,13 @@
       <aside class="sidebar left">
         <section class="panel">
           <div class="panel-head">
-            <span>素材库</span>
+            <span>文件</span>
             <button id="btnUpload" class="mini">上传</button>
           </div>
+          <div class="asset-tools">
+            <input id="assetSearch" class="asset-search" type="search" placeholder="搜索文件">
+          </div>
+          <div class="asset-head"><span>名称</span><span>时长</span></div>
           <div id="assetList" class="asset-list"></div>
         </section>
 
@@ -134,6 +138,73 @@
 
   <input type="file" id="fileInput" accept="audio/*" multiple hidden>
   <div id="contextMenu" class="context-menu hidden"></div>
+
+  <div id="projectDialog" class="modal hidden">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <span>项目属性</span>
+        <button id="btnCloseProjectDialog" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>项目名称</span>
+          <input id="propName" type="text" maxlength="80">
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>BPM</span>
+            <input id="propBpm" type="number" min="20" max="300" step="1">
+          </label>
+          <label class="field">
+            <span>拍号</span>
+            <select id="propTimeSig">
+              <option value="4/4">4/4</option>
+              <option value="3/4">3/4</option>
+              <option value="6/8">6/8</option>
+              <option value="5/4">5/4</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>采样率</span>
+            <select id="propSampleRate">
+              <option value="44100">44.1 kHz</option>
+              <option value="48000">48 kHz</option>
+              <option value="96000">96 kHz</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>位深</span>
+            <select id="propBitDepth">
+              <option value="16">16 bit</option>
+              <option value="24">24 bit</option>
+              <option value="32">32 bit</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field">
+            <span>声道</span>
+            <select id="propChannels">
+              <option value="2">立体声</option>
+              <option value="1">单声道</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>时长</span>
+            <div id="propDuration" class="static">00:00.000</div>
+          </label>
+        </div>
+        <div id="propMeta" class="modal-meta"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnCancelProject" class="chip">取消</button>
+        <button id="btnSaveProject" class="primary">保存</button>
+      </div>
+    </div>
+  </div>
+
   <script type="module" src="/static/js/app.js"></script>
 </body>
 </html>

@@ -24,6 +24,8 @@ const state = {
   bpm: 120,
   timeSig: "4/4",
   snapGrid: false,
+  selectedAssetId: null,
+  assetFilter: "",
 };
 
 const player = new Player();
@@ -282,6 +284,47 @@ async function cleanupTracks() {
   }
 }
 
+function openProjectDialog() {
+  const project = state.project || {};
+  $("propName").value = project.name || "";
+  $("propBpm").value = String(project.bpm || 120);
+  $("propTimeSig").value = project.time_sig || "4/4";
+  $("propSampleRate").value = String(project.sample_rate || 48000);
+  $("propBitDepth").value = String(project.bit_depth || 16);
+  $("propChannels").value = String(project.channels || 2);
+  $("propDuration").textContent = formatTimecode(projectEnd());
+  $("propMeta").textContent = `${state.tracks.length} 条轨道 · ${state.assets.length} 个文件 · ${state.projects.length} 个项目`;
+  $("projectDialog").classList.remove("hidden");
+}
+
+function closeProjectDialog() {
+  $("projectDialog").classList.add("hidden");
+}
+
+async function saveProjectDialog() {
+  const name = $("propName").value.trim();
+  if (!name) {
+    setStatus("项目名不能为空", "warn");
+    return;
+  }
+  const patch = {
+    name,
+    bpm: Math.round(clamp(Number($("propBpm").value) || 120, 20, 300)),
+    time_sig: $("propTimeSig").value,
+    sample_rate: Number($("propSampleRate").value),
+    bit_depth: Number($("propBitDepth").value),
+    channels: Number($("propChannels").value),
+  };
+  try {
+    await api.updateProject(state.activeProjectId, patch);
+    closeProjectDialog();
+    await syncProject({ preserveView: true });
+    setStatus("项目属性已保存");
+  } catch (error) {
+    setStatus(`保存失败：${error.message}`, "error");
+  }
+}
+
 async function deleteAsset(assetId) {
   try {
     await api.deleteAsset(assetId);
@@ -380,6 +423,9 @@ function applyProject(data, options = {}) {
   state.assets = data.assets;
   state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
   state.tracks = data.tracks;
+  if (state.selectedAssetId && !state.assetMap.has(state.selectedAssetId)) {
+    state.selectedAssetId = null;
+  }
 
   const project = data.project || {};
   state.bpm = Number(project.bpm) || 120;
@@ -464,17 +510,32 @@ async function loadPeaks() {
 
 function renderAssets() {
   const list = $("assetList");
+  const keyword = state.assetFilter.trim().toLowerCase();
   if (!state.assets.length) {
-    list.innerHTML = '<div class="empty">还没有素材。点击顶栏「导入」或把音频拖进窗口。</div>';
+    list.innerHTML = '<div class="empty">还没有文件。点击「上传」或把音频拖进窗口。</div>';
     return;
   }
-  list.innerHTML = state.assets.map((asset) => `
-    <div class="asset-item" draggable="true" data-id="${asset.id}" title="拖到时间线，或双击插入">
-      <div class="asset-name">${escapeHtml(asset.name)}</div>
-      <div class="asset-meta">${formatDuration(asset.duration)} · ${(asset.sample_rate / 1000).toFixed(1)}k · ${asset.channels === 2 ? "立体声" : `${asset.channels} 声道`}</div>
-      <button class="asset-delete" data-delete="${asset.id}" title="删除素材">×</button>
-    </div>
-  `).join("");
+  const assets = keyword
+    ? state.assets.filter((asset) => asset.name.toLowerCase().includes(keyword))
+    : state.assets;
+  if (!assets.length) {
+    list.innerHTML = '<div class="empty">没有匹配的文件。</div>';
+    return;
+  }
+  list.innerHTML = assets.map((asset) => {
+    const ext = (asset.name.match(/\.([a-z0-9]{2,4})$/i) || [null, "AUD"])[1].toUpperCase();
+    return `
+      <div class="asset-item${state.selectedAssetId === asset.id ? " selected" : ""}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)}">
+        <span class="asset-ext">${escapeHtml(ext)}</span>
+        <div class="asset-main">
+          <div class="asset-name">${escapeHtml(asset.name)}</div>
+          <div class="asset-meta">${(asset.sample_rate / 1000).toFixed(1)} kHz · ${asset.channels === 2 ? "立体声" : "单声道"}</div>
+        </div>
+        <span class="asset-dur">${formatDuration(asset.duration)}</span>
+        <button class="asset-delete" data-delete="${asset.id}" title="删除素材">×</button>
+      </div>
+    `;
+  }).join("");
 }
 
 function renderTrackHeaders() {
@@ -1935,10 +1996,18 @@ $("btnProjectMenu").addEventListener("click", (event) => {
   showContextMenu(rect.left, rect.bottom + 4, [
     { label: "新建项目", action: newProject },
     { label: "重命名当前项目", action: renameCurrentProject },
+    { label: "项目属性", action: openProjectDialog },
     { label: "清理空轨道", action: cleanupTracks },
     { separator: true },
     { label: "删除当前项目", danger: true, action: deleteCurrentProject },
   ]);
+});
+
+$("btnCloseProjectDialog").addEventListener("click", closeProjectDialog);
+$("btnCancelProject").addEventListener("click", closeProjectDialog);
+$("btnSaveProject").addEventListener("click", saveProjectDialog);
+$("projectDialog").addEventListener("click", (event) => {
+  if (event.target === $("projectDialog")) closeProjectDialog();
 });
 
 $("assetList").addEventListener("contextmenu", (event) => {
@@ -1955,9 +2024,20 @@ $("assetList").addEventListener("contextmenu", (event) => {
 
 $("assetList").addEventListener("click", (event) => {
   const button = event.target.closest("[data-delete]");
-  if (!button) return;
-  event.stopPropagation();
-  deleteAsset(button.dataset.delete);
+  if (button) {
+    event.stopPropagation();
+    deleteAsset(button.dataset.delete);
+    return;
+  }
+  const item = event.target.closest(".asset-item");
+  if (!item) return;
+  state.selectedAssetId = item.dataset.id;
+  renderAssets();
+});
+
+$("assetSearch").addEventListener("input", (event) => {
+  state.assetFilter = event.target.value;
+  renderAssets();
 });
 
 document.addEventListener("click", (event) => {
@@ -1971,7 +2051,10 @@ document.addEventListener("contextmenu", (event) => {
 });
 
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") hideContextMenu();
+  if (event.key === "Escape") {
+    hideContextMenu();
+    closeProjectDialog();
+  }
 });
 window.addEventListener("blur", hideContextMenu);
 window.addEventListener("resize", hideContextMenu);
