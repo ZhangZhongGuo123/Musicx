@@ -2884,6 +2884,99 @@ def api_process_clip(clip_id: str):
         return json_error(str(exc), 500)
 
 
+@app.get("/api/clips/<clip_id>/diagnose")
+def api_diagnose_clip(clip_id: str):
+    """扫描片段范围的削波、静音、直流偏移等常见问题。"""
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if asset is None:
+        return json_error("片段引用的素材不存在", 404)
+
+    length = float(clip["src_out"]) - float(clip["src_in"])
+    if length <= 0:
+        return json_error("片段长度为 0")
+
+    args = [
+        FFMPEG, "-hide_banner", "-nostats",
+        "-ss", f"{float(clip['src_in']):.6f}",
+        "-t", f"{length:.6f}",
+        "-i", asset["path"],
+        "-af", "astats=metadata=1:reset=0,silencedetect=noise=-50dB:d=0.35",
+        "-f", "null", "-",
+    ]
+    result = subprocess.run(args, capture_output=True, text=True)
+    output = result.stderr or ""
+    if result.returncode != 0:
+        tail = output.strip().splitlines()
+        return json_error("诊断失败：" + (tail[-1] if tail else "未知错误"), 500)
+
+    def last_float(pattern: str) -> float | None:
+        matches = re.findall(pattern, output)
+        if not matches:
+            return None
+        value = matches[-1]
+        if value in {"-inf", "inf", "nan"}:
+            return None
+        try:
+            return float(value)
+        except ValueError:
+            return None
+
+    peak_db = last_float(r"Peak level dB:\s*(-?[\d.]+|-inf)")
+    rms_db = last_float(r"RMS level dB:\s*(-?[\d.]+|-inf)")
+    dc_offset = last_float(r"DC offset:\s*(-?[\d.]+)")
+    peak_count = int(last_float(r"Peak count:\s*(\d+)") or 0)
+    # 只有峰值到达满幅（0 dBFS）时才按削波统计采样数
+    clipping = peak_count if peak_db is not None and peak_db >= -0.05 else 0
+
+    silences = []
+    silence_start = None
+    for match in re.finditer(r"silence_(start|end):\s*([\d.]+)", output):
+        kind, value = match.group(1), float(match.group(2))
+        if kind == "start":
+            silence_start = value
+        elif silence_start is not None:
+            silences.append({
+                "start": round(silence_start, 3),
+                "end": round(value, 3),
+                "duration": round(max(0.0, value - silence_start), 3),
+            })
+            silence_start = None
+    if silence_start is not None:
+        silences.append({
+            "start": round(silence_start, 3),
+            "end": round(length, 3),
+            "duration": round(max(0.0, length - silence_start), 3),
+        })
+    silence_total = round(sum(item["duration"] for item in silences), 3)
+
+    warnings = []
+    if clipping > 0:
+        warnings.append(f"检测到削波（{clipping} 个满幅采样点）")
+    elif peak_db is not None and peak_db > -0.2:
+        warnings.append("峰值接近 0 dBFS，注意削波风险")
+    if silence_total >= 0.35:
+        warnings.append(f"包含 {silence_total:.2f} 秒静音")
+    if dc_offset is not None and abs(dc_offset) > 0.02:
+        warnings.append("存在明显直流偏移")
+    if not warnings:
+        warnings.append("未发现明显问题")
+
+    return jsonify({
+        "clip_id": clip_id,
+        "duration": round(length, 3),
+        "peak_db": None if peak_db is None else round(peak_db, 2),
+        "rms_db": None if rms_db is None else round(rms_db, 2),
+        "dc_offset": None if dc_offset is None else round(dc_offset, 5),
+        "clipping": clipping,
+        "silences": silences[:20],
+        "silence_total": silence_total,
+        "warnings": warnings,
+    })
+
+
 @app.post("/api/clips/<clip_id>/spectral-repair")
 def api_spectral_repair(clip_id: str):
     """在频谱视图中对选定时间 × 频率区域做窄带衰减修复。"""

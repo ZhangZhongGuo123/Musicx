@@ -123,6 +123,8 @@ export const api = {
     body: JSON.stringify(region),
   }),
 
+  diagnoseClip: (id) => request(`/api/clips/${id}/diagnose`),
+
   stretchClips: (clipIds, factor) => request("/api/clips/stretch", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

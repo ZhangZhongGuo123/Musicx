@@ -1353,6 +1353,66 @@ main {
   font-size: 10.5px;
 }
 
+.diag-name {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.diag-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  font-size: 10.5px;
+}
+
+.diag-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+}
+
+.diag-row b {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.diag-sub {
+  margin-bottom: 8px;
+  font-size: 10px;
+  color: var(--muted-2);
+  line-height: 1.5;
+}
+
+.diag-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px;
+  margin-bottom: 8px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(251, 191, 36, 0.35);
+  background: rgba(251, 191, 36, 0.08);
+  color: var(--warn);
+  font-size: 10.5px;
+  line-height: 1.5;
+}
+
+.diag-warnings.ok {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.08);
+  color: var(--ok);
+}
+
 .field-row {
   display: grid;
   grid-template-columns: 1fr 1fr;

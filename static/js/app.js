@@ -839,6 +839,7 @@ function updateInspectorValues() {
 
 function renderSidePanelIfVisible() {
   if (!$("processor").classList.contains("hidden")) renderProcessor();
+  if (!$("diagnoser").classList.contains("hidden")) renderDiagnoser();
   if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
   if (!$("mixer").classList.contains("hidden")) renderMixer();
 }
@@ -1154,6 +1155,65 @@ async function applyProcess() {
   }
 }
 
+let diagnosis = null;
+
+function renderDiagnoser() {
+  const box = $("diagnoser");
+  const clip = findClip(state.selection);
+  if (!clip) {
+    box.innerHTML = '<div class="empty">先在时间线中选择一个片段，再进行诊断。</div>';
+    return;
+  }
+  const result = diagnosis && diagnosis.clipId === clip.id ? diagnosis.data : null;
+  const details = result ? `
+    <div class="diag-card">
+      <div class="diag-row"><span>时长</span><b>${formatTimecode(result.duration)}</b></div>
+      <div class="diag-row"><span>峰值</span><b>${result.peak_db === null ? "—" : `${result.peak_db} dB`}</b></div>
+      <div class="diag-row"><span>RMS</span><b>${result.rms_db === null ? "—" : `${result.rms_db} dB`}</b></div>
+      <div class="diag-row"><span>直流偏移</span><b>${result.dc_offset === null ? "—" : result.dc_offset}</b></div>
+      <div class="diag-row"><span>削波采样</span><b>${result.clipping}</b></div>
+      <div class="diag-row"><span>静音总长</span><b>${result.silence_total.toFixed(2)}s</b></div>
+    </div>
+    ${result.silences.length ? `
+      <div class="diag-sub">静音段：${result.silences
+        .map((item) => `${formatTimecode(item.start)}–${formatTimecode(item.end)}`)
+        .join("、")}</div>
+    ` : ""}
+    <div class="diag-warnings ${result.warnings[0] === "未发现明显问题" ? "ok" : ""}">
+      ${result.warnings.map((text) => `<div>${escapeHtml(text)}</div>`).join("")}
+    </div>
+  ` : '<div class="empty">扫描削波、静音、直流偏移等常见问题。</div>';
+
+  box.innerHTML = `
+    <div class="fx-rack-head">
+      <span>片段诊断</span>
+      <span class="diag-name">${escapeHtml(clip.name)}</span>
+    </div>
+    ${details}
+    <button id="btnDiagnose" class="primary block">${result ? "重新诊断" : "开始诊断"}</button>
+  `;
+  $("btnDiagnose").addEventListener("click", () => runDiagnosis(clip.id));
+}
+
+async function runDiagnosis(clipId) {
+  const button = $("btnDiagnose");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "诊断中…";
+  }
+  setStatus("正在诊断片段…");
+  try {
+    const data = await api.diagnoseClip(clipId);
+    diagnosis = { clipId, data };
+    renderDiagnoser();
+    const clean = data.warnings[0] === "未发现明显问题";
+    setStatus(clean ? "诊断完成：未发现明显问题" : `诊断完成：${data.warnings[0]}`, clean ? "ok" : "warn");
+  } catch (error) {
+    setStatus(`诊断失败：${error.message}`, "error");
+    renderDiagnoser();
+  }
+}
+
 function spectralSelectionFrom(dragInfo, point) {
   const clip = dragInfo.clip;
   const length = clip.src_out - clip.src_in;
@@ -1252,9 +1312,11 @@ document.querySelectorAll(".panel-head.tabs .tab").forEach((tab) => {
     const target = tab.dataset.tab;
     $("inspector").classList.toggle("hidden", target !== "inspect");
     $("processor").classList.toggle("hidden", target !== "process");
+    $("diagnoser").classList.toggle("hidden", target !== "diagnose");
     $("separator").classList.toggle("hidden", target !== "separate");
     $("mixer").classList.toggle("hidden", target !== "mixer");
     if (target === "process") renderProcessor();
+    if (target === "diagnose") renderDiagnoser();
     if (target === "separate") renderSeparatePanel();
     if (target === "mixer") renderMixer();
     else stopMixerMeters();
