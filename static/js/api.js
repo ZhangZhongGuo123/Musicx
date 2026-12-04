@@ -73,6 +73,10 @@ export const api = {
 
   glueClip: (id) => request(`/api/clips/${id}/glue`, { method: "POST" }),
 
+  undo: () => request("/api/undo", { method: "POST" }),
+
+  redo: () => request("/api/redo", { method: "POST" }),
+
   patchTrack: (id, patch) => request(`/api/tracks/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },

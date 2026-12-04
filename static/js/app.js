@@ -1608,6 +1608,34 @@ async function eraseClip(clip) {
   }
 }
 
+async function undoEdit() {
+  if (separationBusy()) {
+    setStatus("分离任务进行中，完成后再撤销", "warn");
+    return;
+  }
+  try {
+    await api.undo();
+    await refreshAfterEdit();
+    setStatus("已撤销");
+  } catch (error) {
+    setStatus(error.message, "warn");
+  }
+}
+
+async function redoEdit() {
+  if (separationBusy()) {
+    setStatus("分离任务进行中，完成后再重做", "warn");
+    return;
+  }
+  try {
+    await api.redo();
+    await refreshAfterEdit();
+    setStatus("已重做");
+  } catch (error) {
+    setStatus(error.message, "warn");
+  }
+}
+
 async function splitClipAt(clip, at) {
   const length = clip.src_out - clip.src_in;
   if (at <= clip.start + 0.005 || at >= clip.start + length - 0.005) {
@@ -2479,6 +2507,8 @@ $("btnExport").addEventListener("click", exportProject);
 $("btnFit").addEventListener("click", fitView);
 $("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 2, viewCenterTime()));
 $("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 2, viewCenterTime()));
+$("btnUndo").addEventListener("click", undoEdit);
+$("btnRedo").addEventListener("click", redoEdit);
 
 $("btnCopyCmd").addEventListener("click", async () => {
   const command = $("commandPreview").textContent;
@@ -2498,6 +2528,20 @@ $("btnCopyCmd").addEventListener("click", async () => {
 window.addEventListener("keydown", (event) => {
   if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
     return;
+  }
+  if (event.ctrlKey || event.metaKey) {
+    const combo = event.key.toLowerCase();
+    if (combo === "z") {
+      event.preventDefault();
+      if (event.shiftKey) redoEdit();
+      else undoEdit();
+      return;
+    }
+    if (combo === "y") {
+      event.preventDefault();
+      redoEdit();
+      return;
+    }
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
     event.preventDefault();

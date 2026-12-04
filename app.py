@@ -22,7 +22,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, abort, jsonify, request, send_file, send_from_directory
+from flask import Flask, abort, g, jsonify, request, send_file, send_from_directory
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -494,6 +494,169 @@ def delete_asset_if_unused(asset_id: str | None) -> None:
         Path(row["play_path"]).unlink(missing_ok=True)
     (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+
+
+# ---------------------------------------------------------------------------
+# 撤销 / 重做（内存快照，重启后清空）
+# ---------------------------------------------------------------------------
+
+HISTORY_LIMIT = 50
+_history: dict[int, dict[str, list[dict]]] = {}
+
+
+def capture_snapshot(project_id: int) -> dict:
+    tracks = [
+        dict(row)
+        for row in query_all(
+            "SELECT * FROM tracks WHERE project_id = ? ORDER BY position", (project_id,)
+        )
+    ]
+    clips: list[dict] = []
+    remixes: list[dict] = []
+    if tracks:
+        placeholders = ",".join("?" for _ in tracks)
+        clip_rows = query_all(
+            f"SELECT * FROM clips WHERE track_id IN ({placeholders})",
+            tuple(track["id"] for track in tracks),
+        )
+        clips = [dict(row) for row in clip_rows]
+        if clips:
+            clip_placeholders = ",".join("?" for _ in clips)
+            remixes = [
+                dict(row)
+                for row in query_all(
+                    f"SELECT * FROM remixes WHERE clip_id IN ({clip_placeholders})",
+                    tuple(clip["id"] for clip in clips),
+                )
+            ]
+    return {"tracks": tracks, "clips": clips, "remixes": remixes}
+
+
+def restore_snapshot(project_id: int, snapshot: dict) -> None:
+    with closing(connect()) as conn, conn:
+        track_ids = [
+            row["id"]
+            for row in conn.execute(
+                "SELECT id FROM tracks WHERE project_id = ?", (project_id,)
+            ).fetchall()
+        ]
+        if track_ids:
+            placeholders = ",".join("?" for _ in track_ids)
+            conn.execute(
+                "DELETE FROM remixes WHERE clip_id IN "
+                f"(SELECT id FROM clips WHERE track_id IN ({placeholders}))",
+                tuple(track_ids),
+            )
+            conn.execute(
+                f"DELETE FROM clips WHERE track_id IN ({placeholders})", tuple(track_ids)
+            )
+        conn.execute("DELETE FROM tracks WHERE project_id = ?", (project_id,))
+        for track in snapshot["tracks"]:
+            conn.execute(
+                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    track["id"],
+                    project_id,
+                    track["name"],
+                    track["position"],
+                    track["volume"],
+                    track["muted"],
+                    track["solo"],
+                ),
+            )
+        for clip in snapshot["clips"]:
+            conn.execute(
+                "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
+                "gain, fade_in, fade_out) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    clip["id"],
+                    clip["track_id"],
+                    clip["asset_id"],
+                    clip["name"],
+                    clip["start"],
+                    clip["src_in"],
+                    clip["src_out"],
+                    clip["gain"],
+                    clip["fade_in"],
+                    clip["fade_out"],
+                ),
+            )
+        for remix in snapshot["remixes"]:
+            conn.execute(
+                "INSERT INTO remixes(id, clip_id, source_asset_id, stems, gains, "
+                "mix_asset_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (
+                    remix["id"],
+                    remix["clip_id"],
+                    remix["source_asset_id"],
+                    remix["stems"],
+                    remix["gains"],
+                    remix["mix_asset_id"],
+                    remix["created_at"],
+                ),
+            )
+
+
+def push_history(project_id: int, snapshot: dict) -> None:
+    stack = _history.setdefault(project_id, {"undo": [], "redo": []})
+    stack["undo"].append(snapshot)
+    if len(stack["undo"]) > HISTORY_LIMIT:
+        stack["undo"].pop(0)
+    stack["redo"].clear()
+
+
+@app.before_request
+def prepare_history():
+    if request.method not in {"POST", "PATCH", "DELETE"}:
+        return None
+    path = request.path
+    if path in {"/api/undo", "/api/redo"}:
+        return None
+    editable = path == "/api/separate" or path == "/api/clips" or (
+        path.startswith("/api/clips/") and not path.endswith("/preview")
+    )
+    if not editable:
+        return None
+    project = active_project()
+    g.history_snapshot = (project["id"], capture_snapshot(project["id"]))
+    return None
+
+
+@app.after_request
+def commit_history(response):
+    pending = getattr(g, "history_snapshot", None)
+    if pending is not None and response.status_code < 400:
+        push_history(pending[0], pending[1])
+    return response
+
+
+@app.post("/api/undo")
+def api_undo():
+    project_id = active_project()["id"]
+    stack = _history.get(project_id)
+    if not stack or not stack["undo"]:
+        return json_error("没有可撤销的操作", 400)
+    current = capture_snapshot(project_id)
+    restore_snapshot(project_id, stack["undo"].pop())
+    stack["redo"].append(current)
+    if len(stack["redo"]) > HISTORY_LIMIT:
+        stack["redo"].pop(0)
+    return jsonify(project_state())
+
+
+@app.post("/api/redo")
+def api_redo():
+    project_id = active_project()["id"]
+    stack = _history.get(project_id)
+    if not stack or not stack["redo"]:
+        return json_error("没有可重做的操作", 400)
+    current = capture_snapshot(project_id)
+    restore_snapshot(project_id, stack["redo"].pop())
+    stack["undo"].append(current)
+    if len(stack["undo"]) > HISTORY_LIMIT:
+        stack["undo"].pop(0)
+    return jsonify(project_state())
 
 
 # ---------------------------------------------------------------------------
