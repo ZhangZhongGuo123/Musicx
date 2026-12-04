@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS assets (
     project_id INTEGER NOT NULL,
     filename TEXT NOT NULL,
     path TEXT NOT NULL,
+    play_path TEXT NOT NULL DEFAULT '',
     duration REAL NOT NULL DEFAULT 0,
     sample_rate INTEGER NOT NULL DEFAULT 0,
     channels INTEGER NOT NULL DEFAULT 0,
@@ -166,6 +167,12 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE projects ADD COLUMN channels INTEGER NOT NULL DEFAULT 2"
             )
+
+        asset_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(assets)").fetchall()
+        }
+        if "play_path" not in asset_columns:
+            conn.execute("ALTER TABLE assets ADD COLUMN play_path TEXT NOT NULL DEFAULT ''")
         project = conn.execute("SELECT id FROM projects ORDER BY id LIMIT 1").fetchone()
         if project is None:
             cursor = conn.execute(
@@ -392,10 +399,35 @@ def serialize_remix(row: sqlite3.Row) -> dict:
     }
 
 
+# 浏览器可直接播放的容器与编码；其余格式导入时转成 48kHz WAV 供试听
+PLAYABLE_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".weba", ".webm"}
+PLAYABLE_CODECS = {
+    "mp3", "aac", "flac", "vorbis", "opus",
+    "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8",
+}
+
+
+def ensure_playable(path: Path, codec: str, asset_id: str) -> str:
+    """为浏览器不支持的格式生成试听副本，返回副本路径（不需要时为空字符串）。"""
+    if path.suffix.lower() in PLAYABLE_EXTS and (codec or "").lower() in PLAYABLE_CODECS:
+        return ""
+    target = ASSET_DIR / f"{asset_id}_preview.wav"
+    command = [
+        FFMPEG, "-v", "error", "-y", "-i", str(path),
+        "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(target),
+    ]
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode != 0 or not target.exists():
+        target.unlink(missing_ok=True)
+        return ""
+    return str(target)
+
+
 def add_asset(path: Path, display_name: str, project_id: int, asset_id: str | None = None) -> dict:
     """把已存在的音频文件登记为素材（用于处理产物、分离音轨、再平衡混音）。"""
     asset_id = asset_id or uuid.uuid4().hex
     meta = probe_audio(path)
+    play_path = ensure_playable(path, meta["codec"], asset_id)
     try:
         peaks = compute_peaks(path, meta["duration"])
     except Exception:  # noqa: BLE001
@@ -404,13 +436,15 @@ def add_asset(path: Path, display_name: str, project_id: int, asset_id: str | No
         json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
     )
     execute(
-        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
-        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO assets(id, project_id, filename, path, play_path, duration, sample_rate, "
+        "channels, bitrate, codec, size, created_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             asset_id,
             project_id,
             display_name,
             str(path),
+            play_path,
             meta["duration"],
             meta["sample_rate"],
             meta["channels"],
@@ -436,6 +470,8 @@ def delete_asset_if_unused(asset_id: str | None) -> None:
     if row is None:
         return
     Path(row["path"]).unlink(missing_ok=True)
+    if row["play_path"]:
+        Path(row["play_path"]).unlink(missing_ok=True)
     (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
 
@@ -1437,6 +1473,8 @@ def api_delete_project(project_id: int):
     execute("DELETE FROM projects WHERE id = ?", (project_id,))
     for asset in assets:
         Path(asset["path"]).unlink(missing_ok=True)
+        if asset["play_path"]:
+            Path(asset["play_path"]).unlink(missing_ok=True)
         (PEAK_DIR / f"{asset['id']}.json").unlink(missing_ok=True)
     if active["id"] == project_id:
         remaining = query_one("SELECT * FROM projects ORDER BY id LIMIT 1")
@@ -1468,48 +1506,19 @@ def api_upload_asset():
     upload.save(path)
 
     try:
-        meta = probe_audio(path)
+        asset = add_asset(path, upload.filename, active_project()["id"], asset_id=asset_id)
     except Exception as exc:  # noqa: BLE001
         path.unlink(missing_ok=True)
         return json_error(f"无法读取音频：{exc}")
-
-    try:
-        peaks = compute_peaks(path, meta["duration"])
-        (PEAK_DIR / f"{asset_id}.json").write_text(
-            json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
-        )
-    except Exception:  # noqa: BLE001
-        # 峰值失败不影响素材本身可用
-        (PEAK_DIR / f"{asset_id}.json").write_text("[]", encoding="utf-8")
-
-    project = active_project()
-    execute(
-        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
-        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            asset_id,
-            project["id"],
-            upload.filename,
-            str(path),
-            meta["duration"],
-            meta["sample_rate"],
-            meta["channels"],
-            meta["bitrate"],
-            meta["codec"],
-            meta["size"],
-            now_iso(),
-        ),
-    )
-    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
-    return jsonify(serialize_asset(row)), 201
+    return jsonify(asset), 201
 
 
 @app.get("/api/assets/<asset_id>/file")
 def api_asset_file(asset_id: str):
-    row = query_one("SELECT path FROM assets WHERE id = ?", (asset_id,))
+    row = query_one("SELECT path, play_path FROM assets WHERE id = ?", (asset_id,))
     if row is None:
         abort(404)
-    return send_file(row["path"], conditional=True)
+    return send_file(row["play_path"] or row["path"], conditional=True)
 
 
 @app.get("/api/assets/<asset_id>/peaks")
@@ -1550,6 +1559,8 @@ def api_delete_asset(asset_id: str):
         if any(stem["asset_id"] == asset_id for stem in json.loads(remix["stems"])):
             return json_error("素材属于再平衡分轨，无法删除", 400)
     Path(asset["path"]).unlink(missing_ok=True)
+    if asset["play_path"]:
+        Path(asset["play_path"]).unlink(missing_ok=True)
     (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
     return jsonify({"ok": True})
@@ -1910,6 +1921,55 @@ def api_split_clip(clip_id: str):
     left = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
     right = query_one("SELECT * FROM clips WHERE id = ?", (right_id,))
     return jsonify({"left": serialize_clip(left), "right": serialize_clip(right)})
+
+
+@app.post("/api/clips/<clip_id>/glue")
+def api_glue_clip(clip_id: str):
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+
+    start = float(clip["start"])
+    src_in = float(clip["src_in"])
+    src_out = float(clip["src_out"])
+    length = src_out - src_in
+
+    best = None
+    for row in query_all("SELECT * FROM clips WHERE track_id = ?", (clip["track_id"],)):
+        if row["id"] == clip_id or row["asset_id"] != clip["asset_id"]:
+            continue
+        other_start = float(row["start"])
+        other_in = float(row["src_in"])
+        other_out = float(row["src_out"])
+        other_length = other_out - other_in
+        # 右边的片段与当前片段首尾相接
+        if abs(other_in - src_out) <= 0.03 and abs(other_start - (start + length)) <= 0.03:
+            best = row
+            break
+        # 左边的片段与当前片段首尾相接
+        if abs(other_out - src_in) <= 0.03 and abs((other_start + other_length) - start) <= 0.03:
+            best = row
+
+    if best is None:
+        return json_error("没有可粘合的首尾相接片段", 400)
+
+    if float(best["start"]) < start:
+        base, tail = best, clip
+    else:
+        base, tail = clip, best
+
+    execute(
+        "UPDATE clips SET src_out = ?, fade_in = ?, fade_out = ? WHERE id = ?",
+        (
+            float(tail["src_out"]),
+            float(base["fade_in"]),
+            float(tail["fade_out"]),
+            base["id"],
+        ),
+    )
+    execute("DELETE FROM clips WHERE id = ?", (tail["id"],))
+    merged = query_one("SELECT * FROM clips WHERE id = ?", (base["id"],))
+    return jsonify({"clip": serialize_clip(merged)})
 
 
 @app.patch("/api/tracks/<track_id>")

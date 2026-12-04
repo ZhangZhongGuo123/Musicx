@@ -1522,6 +1522,31 @@ async function deleteSelected() {
   }
 }
 
+async function glueClip(clip) {
+  try {
+    const result = await api.glueClip(clip.id);
+    selectClip(result.clip.id);
+    await refreshAfterEdit();
+    setStatus("已粘合片段");
+  } catch (error) {
+    setStatus(`粘合失败：${error.message}`, "warn");
+  }
+}
+
+async function eraseClip(clip) {
+  try {
+    await api.deleteClip(clip.id);
+    if (state.selectedIds.has(clip.id)) {
+      state.selectedIds.delete(clip.id);
+      state.selection = state.selectedIds.size ? [...state.selectedIds][0] : null;
+    }
+    await refreshAfterEdit();
+    setStatus("已删除片段");
+  } catch (error) {
+    setStatus(`删除失败：${error.message}`, "error");
+  }
+}
+
 async function splitClipAt(clip, at) {
   const length = clip.src_out - clip.src_in;
   if (at <= clip.start + 0.005 || at >= clip.start + length - 0.005) {
@@ -1711,6 +1736,8 @@ async function loadDetailPeaks() {
 
 function toolCursor() {
   if (state.tool === "razor") return "crosshair";
+  if (state.tool === "glue") return "copy";
+  if (state.tool === "eraser") return "crosshair";
   if (state.tool === "zoom") return "zoom-in";
   if (state.tool === "audition") return "pointer";
   return "default";
@@ -1722,7 +1749,10 @@ function setTool(tool) {
     button.classList.toggle("active", button.dataset.tool === tool);
   });
   canvas.style.cursor = toolCursor();
-  const names = { select: "选择", razor: "剃刀", audition: "监听", zoom: "缩放" };
+  const names = {
+    select: "选择", razor: "剃刀", glue: "粘合",
+    eraser: "橡皮擦", audition: "监听", zoom: "缩放",
+  };
   setStatus(`${names[tool] || ""}工具`);
 }
 
@@ -1740,6 +1770,14 @@ canvas.addEventListener("pointerdown", (event) => {
 
   if (state.tool === "razor") {
     if (hit.type === "clip") splitClipAt(hit.clip, hit.time);
+    return;
+  }
+  if (state.tool === "glue") {
+    if (hit.type === "clip") glueClip(hit.clip);
+    return;
+  }
+  if (state.tool === "eraser") {
+    if (hit.type === "clip") eraseClip(hit.clip);
     return;
   }
   if (state.tool === "audition") {
@@ -2392,6 +2430,14 @@ window.addEventListener("keydown", (event) => {
     }
     if (key === "r") {
       setTool("razor");
+      return;
+    }
+    if (key === "g") {
+      setTool("glue");
+      return;
+    }
+    if (key === "e") {
+      setTool("eraser");
       return;
     }
     if (key === "y") {

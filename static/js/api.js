@@ -71,6 +71,8 @@ export const api = {
     body: JSON.stringify({ at }),
   }),
 
+  glueClip: (id) => request(`/api/clips/${id}/glue`, { method: "POST" }),
+
   patchTrack: (id, patch) => request(`/api/tracks/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
