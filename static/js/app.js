@@ -4,7 +4,7 @@ import { Timeline, RULER_H, TRACK_H } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
 const MIN_CLIP = 0.05;
-const MAX_ZOOM = 60000;
+const MAX_ZOOM = 300000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
 const state = {
@@ -27,6 +27,7 @@ const state = {
   snapGrid: false,
   selectedAssetId: null,
   assetFilter: "",
+  expandedAssets: new Set(),
   tool: "select",
   dropPreview: null,
   detailPeaks: new Map(),
@@ -70,7 +71,7 @@ function clamp(value, min, max) {
 function maxZoom() {
   const seconds = Math.max(30, state.viewDuration || 30);
   // 控制时间线总宽度，避免浏览器布局宽度上限导致无法滚动
-  return clamp(Math.floor(24000000 / seconds), 2000, MAX_ZOOM);
+  return clamp(Math.floor(20000000 / seconds), 2000, MAX_ZOOM);
 }
 
 function viewCenterTime() {
@@ -528,6 +529,25 @@ async function loadPeaks() {
 // 侧栏渲染
 // ---------------------------------------------------------------------------
 
+function buildRemixIndex() {
+  const groups = new Map();
+  const hidden = new Set();
+  state.tracks.forEach((track) => {
+    track.clips.forEach((clip) => {
+      const remix = clip.remix;
+      if (!remix) return;
+      const parent = remix.source_asset_id && state.assetMap.has(remix.source_asset_id)
+        ? remix.source_asset_id
+        : clip.asset_id;
+      hidden.add(remix.mix_asset_id);
+      remix.stems.forEach((stem) => hidden.add(stem.asset_id));
+      if (!groups.has(parent)) groups.set(parent, []);
+      groups.get(parent).push({ remix, clip });
+    });
+  });
+  return { groups, hidden };
+}
+
 function renderAssets() {
   const list = $("assetList");
   const keyword = state.assetFilter.trim().toLowerCase();
@@ -535,24 +555,65 @@ function renderAssets() {
     list.innerHTML = '<div class="empty">还没有文件。点击「上传」或把音频拖进窗口。</div>';
     return;
   }
-  const assets = keyword
-    ? state.assets.filter((asset) => asset.name.toLowerCase().includes(keyword))
-    : state.assets;
+
+  const { groups, hidden } = buildRemixIndex();
+  const assets = state.assets.filter((asset) => {
+    const visible = !hidden.has(asset.id) || groups.has(asset.id);
+    if (!visible) return false;
+    if (!keyword) return true;
+    if (asset.name.toLowerCase().includes(keyword)) return true;
+    return (groups.get(asset.id) || []).some(({ remix }) => (
+      remix.stems.some((stem) => (stem.label || stem.name).toLowerCase().includes(keyword))
+    ));
+  });
   if (!assets.length) {
     list.innerHTML = '<div class="empty">没有匹配的文件。</div>';
     return;
   }
+
   list.innerHTML = assets.map((asset) => {
     const ext = (asset.name.match(/\.([a-z0-9]{2,4})$/i) || [null, "AUD"])[1].toUpperCase();
-    return `
-      <div class="asset-item${state.selectedAssetId === asset.id ? " selected" : ""}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)}">
-        <span class="asset-ext">${escapeHtml(ext)}</span>
-        <div class="asset-main">
-          <div class="asset-name">${escapeHtml(asset.name)}</div>
-          <div class="asset-meta">${(asset.sample_rate / 1000).toFixed(1)} kHz · ${asset.channels === 2 ? "立体声" : "单声道"}</div>
+    const meta = `${(asset.sample_rate / 1000).toFixed(1)} kHz · ${asset.channels === 2 ? "立体声" : "单声道"}`;
+    const selected = state.selectedAssetId === asset.id ? " selected" : "";
+    const group = groups.get(asset.id);
+
+    if (!group) {
+      return `
+        <div class="asset-item${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)}">
+          <span class="asset-ext">${escapeHtml(ext)}</span>
+          <div class="asset-main">
+            <div class="asset-name">${escapeHtml(asset.name)}</div>
+            <div class="asset-meta">${meta}</div>
+          </div>
+          <span class="asset-dur">${formatDuration(asset.duration)}</span>
+          <button class="asset-delete" data-delete="${asset.id}" title="删除素材">×</button>
         </div>
-        <span class="asset-dur">${formatDuration(asset.duration)}</span>
-        <button class="asset-delete" data-delete="${asset.id}" title="删除素材">×</button>
+      `;
+    }
+
+    const remix = group[0].remix;
+    const expanded = state.expandedAssets.has(asset.id);
+    const stems = expanded ? `
+      <div class="asset-stems">
+        ${remix.stems.map((stem) => `
+          <div class="asset-stem" title="${escapeHtml(stem.name)}">
+            <span class="stem-name">${escapeHtml(stem.label || stem.name)}</span>
+            <span class="stem-gain">${Math.round((remix.gains[stem.stem] ?? 1) * 100)}%</span>
+          </div>
+        `).join("")}
+      </div>
+    ` : "";
+    return `
+      <div class="asset-group-block">
+        <div class="asset-item grouped${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)}">
+          <span class="asset-ext">${escapeHtml(ext)}</span>
+          <div class="asset-main">
+            <div class="asset-name">${escapeHtml(asset.name)}<span class="asset-tag">再平衡</span></div>
+            <div class="asset-meta">${meta} · ${remix.stems.length} 个分轨</div>
+          </div>
+          <button class="asset-expand${expanded ? " open" : ""}" data-expand="${asset.id}" title="${expanded ? "收起分轨" : "展开分轨"}">${expanded ? "▾" : "▸"}</button>
+        </div>
+        ${stems}
       </div>
     `;
   }).join("");
@@ -2063,7 +2124,7 @@ canvas.addEventListener("wheel", (event) => {
     event.preventDefault();
     const point = pointOf(event);
     const anchor = timeline.xToTime(point.x);
-    const factor = event.deltaY < 0 ? 1.2 : 0.83;
+    const factor = event.deltaY < 0 ? 1.35 : 0.74;
     setZoom(state.pxPerSec * factor, anchor);
   } else {
     event.preventDefault();
@@ -2266,6 +2327,15 @@ $("assetList").addEventListener("contextmenu", (event) => {
 });
 
 $("assetList").addEventListener("click", (event) => {
+  const expand = event.target.closest("[data-expand]");
+  if (expand) {
+    event.stopPropagation();
+    const assetId = expand.dataset.expand;
+    if (state.expandedAssets.has(assetId)) state.expandedAssets.delete(assetId);
+    else state.expandedAssets.add(assetId);
+    renderAssets();
+    return;
+  }
   const button = event.target.closest("[data-delete]");
   if (button) {
     event.stopPropagation();
@@ -2407,8 +2477,8 @@ $("btnSplit").addEventListener("click", splitSelected);
 $("btnDelete").addEventListener("click", deleteSelected);
 $("btnExport").addEventListener("click", exportProject);
 $("btnFit").addEventListener("click", fitView);
-$("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 1.6, viewCenterTime()));
-$("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 1.6, viewCenterTime()));
+$("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 2, viewCenterTime()));
+$("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 2, viewCenterTime()));
 
 $("btnCopyCmd").addEventListener("click", async () => {
   const command = $("commandPreview").textContent;

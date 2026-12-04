@@ -303,27 +303,70 @@ export class Timeline {
       const startX = Math.max(0, Math.floor(x0));
       const endX = Math.min(this.width, Math.ceil(x1));
 
-      ctx.fillStyle = selected ? "rgba(34, 211, 238, 0.72)" : "rgba(126, 160, 172, 0.5)";
-      for (let x = startX; x < endX; x += 1) {
-        const seconds = clip.src_in + (x - x0) / pxPerSec;
-        let amplitude = -1;
-        if (fine) {
-          const span = detail.end - detail.start;
-          if (span > 0 && seconds >= detail.start && seconds <= detail.end) {
-            const index = Math.min(
-              detail.peaks.length - 1,
-              Math.max(0, Math.floor((seconds - detail.start) / span * detail.peaks.length))
-            );
-            amplitude = detail.peaks[index] * half;
+      const color = selected ? "rgba(34, 211, 238, 0.78)" : "rgba(126, 160, 172, 0.55)";
+      const detailed = Boolean(fine) && pxPerSec >= 8000;
+      const sampleRate = asset && asset.sample_rate ? asset.sample_rate : 44100;
+      const pxPerSample = pxPerSec / sampleRate;
+
+      if (detailed) {
+        // 高倍缩放：画连续波形轮廓，足够放大时再标出采样点
+        const span = detail.end - detail.start;
+        const rate = detail.peaks.length / span;
+        const from = Math.max(0, Math.floor((this.xToTime(startX) - detail.start) * rate));
+        const to = Math.min(detail.peaks.length, Math.ceil((this.xToTime(endX) - detail.start) * rate));
+        const points = [];
+        for (let i = from; i < to; i += 1) {
+          const seconds = detail.start + i / rate;
+          if (seconds < clip.src_in || seconds > clip.src_in + length) continue;
+          points.push([seconds, Math.max(0, detail.peaks[i]) * half]);
+        }
+        if (points.length > 1) {
+          ctx.fillStyle = color;
+          ctx.beginPath();
+          for (let i = 0; i < points.length; i += 1) {
+            const x = this.timeToX(points[i][0]);
+            const y = centerY - points[i][1];
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          for (let i = points.length - 1; i >= 0; i -= 1) {
+            ctx.lineTo(this.timeToX(points[i][0]), centerY + points[i][1]);
+          }
+          ctx.closePath();
+          ctx.fill();
+
+          if (pxPerSample >= 1.8) {
+            for (let i = 0; i < points.length; i += 1) {
+              const x = this.timeToX(points[i][0]);
+              if (x < -2 || x > this.width + 2) continue;
+              ctx.fillRect(x - 0.75, centerY - points[i][1], 1.5, 1.5);
+              ctx.fillRect(x - 0.75, centerY + points[i][1] - 1.5, 1.5, 1.5);
+            }
           }
         }
-        if (amplitude < 0) {
-          const index = Math.floor(seconds * peaksPerSec);
-          if (index < 0 || index >= peaks.length) continue;
-          amplitude = peaks[index] * half;
+      } else {
+        ctx.fillStyle = color;
+        for (let x = startX; x < endX; x += 1) {
+          const seconds = clip.src_in + (x - x0) / pxPerSec;
+          let amplitude = -1;
+          if (fine) {
+            const span = detail.end - detail.start;
+            if (span > 0 && seconds >= detail.start && seconds <= detail.end) {
+              const index = Math.min(
+                detail.peaks.length - 1,
+                Math.max(0, Math.floor((seconds - detail.start) / span * detail.peaks.length))
+              );
+              amplitude = detail.peaks[index] * half;
+            }
+          }
+          if (amplitude < 0) {
+            const index = Math.floor(seconds * peaksPerSec);
+            if (index < 0 || index >= peaks.length) continue;
+            amplitude = peaks[index] * half;
+          }
+          if (amplitude <= 0.1) continue;
+          ctx.fillRect(x, centerY - amplitude, 1, amplitude * 2);
         }
-        if (amplitude <= 0.1) continue;
-        ctx.fillRect(x, centerY - amplitude, 1, amplitude * 2);
       }
 
       // 淡入淡出示意

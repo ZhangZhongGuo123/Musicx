@@ -109,6 +109,7 @@ CREATE INDEX IF NOT EXISTS idx_clips_track ON clips(track_id);
 CREATE TABLE IF NOT EXISTS remixes (
     id TEXT PRIMARY KEY,
     clip_id TEXT NOT NULL,
+    source_asset_id TEXT NOT NULL DEFAULT '',
     stems TEXT NOT NULL,
     gains TEXT NOT NULL,
     mix_asset_id TEXT NOT NULL,
@@ -183,6 +184,14 @@ def init_db() -> None:
         }
         if "play_path" not in asset_columns:
             conn.execute("ALTER TABLE assets ADD COLUMN play_path TEXT NOT NULL DEFAULT ''")
+
+        remix_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(remixes)").fetchall()
+        }
+        if "source_asset_id" not in remix_columns:
+            conn.execute(
+                "ALTER TABLE remixes ADD COLUMN source_asset_id TEXT NOT NULL DEFAULT ''"
+            )
         project = conn.execute("SELECT id FROM projects ORDER BY id LIMIT 1").fetchone()
         if project is None:
             cursor = conn.execute(
@@ -403,6 +412,7 @@ def serialize_clip(row: sqlite3.Row) -> dict:
 def serialize_remix(row: sqlite3.Row) -> dict:
     return {
         "id": row["id"],
+        "source_asset_id": row["source_asset_id"] or "",
         "stems": json.loads(row["stems"]),
         "gains": json.loads(row["gains"]),
         "mix_asset_id": row["mix_asset_id"],
@@ -1144,11 +1154,12 @@ def create_remix(clip: sqlite3.Row, asset: sqlite3.Row, found: list, new_assets:
     old_remix = query_one("SELECT * FROM remixes WHERE clip_id = ?", (clip["id"],))
     execute("DELETE FROM remixes WHERE clip_id = ?", (clip["id"],))
     execute(
-        "INSERT INTO remixes(id, clip_id, stems, gains, mix_asset_id, created_at) "
-        "VALUES(?, ?, ?, ?, ?, ?)",
+        "INSERT INTO remixes(id, clip_id, source_asset_id, stems, gains, mix_asset_id, created_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?)",
         (
             remix_id,
             clip["id"],
+            asset["id"],
             json.dumps(stems, ensure_ascii=False),
             json.dumps(gains),
             mix_asset["id"],
