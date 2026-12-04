@@ -43,6 +43,16 @@ for folder in (ASSET_DIR, PEAK_DIR, EXPORT_DIR):
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+
+
+@app.after_request
+def disable_frontend_cache(response):
+    """前端资源每次重新校验，避免改完代码后浏览器还在用旧版。"""
+    if request.path == "/" or request.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+        response.headers.pop("Expires", None)
+    return response
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
