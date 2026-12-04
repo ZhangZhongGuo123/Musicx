@@ -15,6 +15,10 @@ function roundRect(ctx, x, y, width, height, radius) {
   ctx.closePath();
 }
 
+function clampX(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
 export class Timeline {
   constructor(canvas, scrollEl, innerEl, state) {
     this.canvas = canvas;
@@ -182,6 +186,42 @@ export class Timeline {
           ctx.font = "10px ui-monospace, Consolas, monospace";
         }
       }
+    }
+
+    // 标记点：旗标 + 贯穿轨道的虚线
+    if (Array.isArray(state.markers)) {
+      ctx.font = "9px 'Inter', 'Microsoft YaHei', sans-serif";
+      state.markers.forEach((marker) => {
+        const x = Math.round(this.timeToX(marker.time)) + 0.5;
+        if (x < -80 || x > width + 80) return;
+        ctx.save();
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.35)";
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = "#fbbf24";
+        ctx.beginPath();
+        ctx.moveTo(x, 1);
+        ctx.lineTo(x + 10, 6);
+        ctx.lineTo(x, 11);
+        ctx.closePath();
+        ctx.fill();
+
+        const label = marker.name || "标记";
+        const labelWidth = ctx.measureText(label).width;
+        if (x + 14 + labelWidth < width) {
+          ctx.fillStyle = "rgba(14, 17, 19, 0.88)";
+          ctx.fillRect(x + 12, 1, labelWidth + 8, 11);
+          ctx.fillStyle = "#fbbf24";
+          ctx.textBaseline = "middle";
+          ctx.fillText(label, x + 16, 7);
+        }
+        ctx.restore();
+      });
     }
 
     // 片段
@@ -405,6 +445,25 @@ export class Timeline {
       ctx.fillStyle = "#22d3ee";
       ctx.fillRect(x0, top + 4, 3, height - 8);
       ctx.fillRect(x1 - 3, top + 4, 3, height - 8);
+
+      // 淡入淡出把手（顶部圆点，拖动调整长度）
+      const fadeIn = Math.min(clip.fade_in || 0, length);
+      const fadeOut = Math.min(clip.fade_out || 0, length);
+      const handleY = top + 6;
+      const handles = [
+        clampX(x0 + fadeIn * pxPerSec, x0 + 4, x1 - 4),
+        clampX(x1 - fadeOut * pxPerSec, x0 + 4, x1 - 4),
+      ];
+      handles.forEach((hx) => {
+        ctx.beginPath();
+        ctx.arc(hx, handleY, 3.6, 0, Math.PI * 2);
+        ctx.fillStyle = "#fbbf24";
+        ctx.fill();
+        ctx.strokeStyle = "#0e1113";
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      });
+      ctx.lineWidth = 1;
     }
 
     // 片段左上角的轨道色块
@@ -418,11 +477,23 @@ export class Timeline {
 
   hitTest(x, y) {
     if (y < RULER_H) {
-      return { type: "ruler", time: this.xToTime(x) };
+      const time = this.xToTime(x);
+      let nearest = null;
+      let best = 6;
+      for (const marker of this.state.markers || []) {
+        const distance = Math.abs(this.timeToX(marker.time) - x);
+        if (distance <= best) {
+          nearest = marker;
+          best = distance;
+        }
+      }
+      if (nearest) return { type: "marker", marker: nearest, time };
+      return { type: "ruler", time };
     }
     const trackIndex = this.trackIndexAt(y);
     if (trackIndex === null) return null;
     const track = this.state.tracks[trackIndex];
+    const top = RULER_H + trackIndex * TRACK_H + 8;
 
     for (let index = track.clips.length - 1; index >= 0; index -= 1) {
       const clip = track.clips[index];
@@ -430,6 +501,19 @@ export class Timeline {
       const x0 = this.timeToX(clip.start);
       const x1 = this.timeToX(clip.start + length);
       if (x >= x0 - 4 && x <= x1 + 4) {
+        if (this.state.selectedIds.has(clip.id)) {
+          const fadeIn = Math.min(clip.fade_in || 0, length);
+          const fadeOut = Math.min(clip.fade_out || 0, length);
+          const hIn = clampX(x0 + fadeIn * this.state.pxPerSec, x0 + 4, x1 - 4);
+          const hOut = clampX(x1 - fadeOut * this.state.pxPerSec, x0 + 4, x1 - 4);
+          const nearHandle = Math.abs(y - (top + 6)) <= 8;
+          if (nearHandle && Math.abs(x - hIn) <= 6) {
+            return { type: "clip", clip, track, trackIndex, fade: "in", time: this.xToTime(x) };
+          }
+          if (nearHandle && Math.abs(x - hOut) <= 6) {
+            return { type: "clip", clip, track, trackIndex, fade: "out", time: this.xToTime(x) };
+          }
+        }
         let edge = null;
         if (Math.abs(x - x0) <= 6) edge = "left";
         else if (Math.abs(x - x1) <= 6) edge = "right";

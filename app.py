@@ -147,6 +147,16 @@ CREATE TABLE IF NOT EXISTS remixes (
 
 CREATE INDEX IF NOT EXISTS idx_remixes_clip ON remixes(clip_id);
 
+CREATE TABLE IF NOT EXISTS markers (
+    id TEXT PRIMARY KEY,
+    project_id INTEGER NOT NULL,
+    time REAL NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_markers_project ON markers(project_id);
+
 CREATE TABLE IF NOT EXISTS app_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -558,7 +568,13 @@ def capture_snapshot(project_id: int) -> dict:
                     tuple(clip["id"] for clip in clips),
                 )
             ]
-    return {"tracks": tracks, "clips": clips, "remixes": remixes}
+    markers = [
+        dict(row)
+        for row in query_all(
+            "SELECT * FROM markers WHERE project_id = ? ORDER BY time", (project_id,)
+        )
+    ]
+    return {"tracks": tracks, "clips": clips, "remixes": remixes, "markers": markers}
 
 
 def restore_snapshot(project_id: int, snapshot: dict) -> None:
@@ -611,6 +627,19 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
                     clip["fade_out"],
                 ),
             )
+        conn.execute("DELETE FROM markers WHERE project_id = ?", (project_id,))
+        for marker in snapshot.get("markers", []):
+            conn.execute(
+                "INSERT INTO markers(id, project_id, time, name, created_at) "
+                "VALUES(?, ?, ?, ?, ?)",
+                (
+                    marker["id"],
+                    project_id,
+                    marker["time"],
+                    marker["name"],
+                    marker["created_at"],
+                ),
+            )
         for remix in snapshot["remixes"]:
             conn.execute(
                 "INSERT INTO remixes(id, clip_id, source_asset_id, stems, gains, "
@@ -642,8 +671,12 @@ def prepare_history():
     path = request.path
     if path in {"/api/undo", "/api/redo"}:
         return None
-    editable = path == "/api/separate" or path == "/api/clips" or (
-        path.startswith("/api/clips/") and not path.endswith("/preview")
+    editable = (
+        path == "/api/separate"
+        or path == "/api/clips"
+        or (path.startswith("/api/clips/") and not path.endswith("/preview"))
+        or path == "/api/markers"
+        or path.startswith("/api/markers/")
     )
     if not editable:
         return None
@@ -1209,6 +1242,10 @@ def project_state() -> dict:
     remix_by_clip = {
         row["clip_id"]: row for row in query_all("SELECT * FROM remixes")
     }
+    markers = query_all(
+        "SELECT * FROM markers WHERE project_id = ? ORDER BY time, created_at",
+        (project["id"],),
+    )
 
     result_tracks = []
     for track in tracks:
@@ -1248,6 +1285,10 @@ def project_state() -> dict:
         "projects": [{"id": item["id"], "name": item["name"]} for item in projects],
         "active_project_id": project["id"],
         "assets": [serialize_asset(asset) for asset in assets],
+        "markers": [
+            {"id": row["id"], "time": float(row["time"]), "name": row["name"]}
+            for row in markers
+        ],
         "tracks": result_tracks,
         "render": {
             "command": render["command"],
@@ -2083,6 +2124,7 @@ def api_delete_project(project_id: int):
         placeholders = ",".join("?" for _ in track_ids)
         execute(f"DELETE FROM clips WHERE track_id IN ({placeholders})", tuple(track_ids))
     execute("DELETE FROM remixes WHERE clip_id NOT IN (SELECT id FROM clips)")
+    execute("DELETE FROM markers WHERE project_id = ?", (project_id,))
     execute("DELETE FROM tracks WHERE project_id = ?", (project_id,))
     execute("DELETE FROM assets WHERE project_id = ?", (project_id,))
     execute("DELETE FROM projects WHERE id = ?", (project_id,))
@@ -2178,6 +2220,66 @@ def api_delete_asset(asset_id: str):
         Path(asset["play_path"]).unlink(missing_ok=True)
     (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/markers")
+def api_create_marker():
+    data = request.get_json(silent=True) or {}
+    try:
+        at = max(0.0, float(data.get("time") or 0))
+    except (TypeError, ValueError):
+        return json_error("标记位置不合法")
+    project = active_project()
+    name = str(data.get("name") or "").strip()[:120]
+    if not name:
+        count = query_one(
+            "SELECT COUNT(*) AS total FROM markers WHERE project_id = ?",
+            (project["id"],),
+        )
+        name = f"标记 {int(count['total']) + 1}"
+    marker_id = uuid.uuid4().hex
+    execute(
+        "INSERT INTO markers(id, project_id, time, name, created_at) VALUES(?, ?, ?, ?, ?)",
+        (marker_id, project["id"], at, name, now_iso()),
+    )
+    return jsonify({"id": marker_id, "time": at, "name": name}), 201
+
+
+@app.patch("/api/markers/<marker_id>")
+def api_update_marker(marker_id: str):
+    marker = query_one("SELECT * FROM markers WHERE id = ?", (marker_id,))
+    if marker is None:
+        return json_error("标记不存在", 404)
+    data = request.get_json(silent=True) or {}
+    updates: dict[str, object] = {}
+    if "time" in data:
+        try:
+            updates["time"] = max(0.0, float(data["time"]))
+        except (TypeError, ValueError):
+            return json_error("标记位置不合法")
+    if "name" in data:
+        name = str(data["name"]).strip()[:120]
+        if name:
+            updates["name"] = name
+    if updates:
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        execute(
+            f"UPDATE markers SET {assignments} WHERE id = ?",
+            (*updates.values(), marker_id),
+        )
+    row = query_one("SELECT * FROM markers WHERE id = ?", (marker_id,))
+    return jsonify(
+        {"id": row["id"], "time": float(row["time"]), "name": row["name"]}
+    )
+
+
+@app.delete("/api/markers/<marker_id>")
+def api_delete_marker(marker_id: str):
+    marker = query_one("SELECT id FROM markers WHERE id = ?", (marker_id,))
+    if marker is None:
+        return json_error("标记不存在", 404)
+    execute("DELETE FROM markers WHERE id = ?", (marker_id,))
     return jsonify({"ok": True})
 
 

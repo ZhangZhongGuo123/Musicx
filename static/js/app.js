@@ -13,6 +13,7 @@ const state = {
   activeProjectId: null,
   assets: [],
   assetMap: new Map(),
+  markers: [],
   tracks: [],
   selection: null,
   selectedIds: new Set(),
@@ -440,6 +441,7 @@ function applyProject(data, options = {}) {
   state.activeProjectId = data.active_project_id || data.project.id;
   state.assets = data.assets;
   state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
+  state.markers = data.markers || [];
   state.tracks = data.tracks;
   if (state.selectedAssetId && !state.assetMap.has(state.selectedAssetId)) {
     state.selectedAssetId = null;
@@ -1817,6 +1819,41 @@ async function duplicateSelection() {
   }
 }
 
+async function addMarker() {
+  try {
+    const marker = await api.createMarker(state.playhead);
+    await syncProject({ preserveView: true });
+    setStatus(`已添加标记：${marker.name}`);
+  } catch (error) {
+    setStatus(`添加标记失败：${error.message}`, "error");
+  }
+}
+
+async function renameMarker(marker) {
+  const input = window.prompt("标记名称", marker.name);
+  if (input === null) return;
+  const name = input.trim();
+  if (!name || name === marker.name) return;
+  try {
+    await api.updateMarker(marker.id, { name });
+    await syncProject({ preserveView: true });
+    setStatus("标记已重命名");
+  } catch (error) {
+    setStatus(`重命名失败：${error.message}`, "error");
+  }
+}
+
+async function deleteMarker(marker) {
+  if (!window.confirm(`删除标记「${marker.name}」？`)) return;
+  try {
+    await api.deleteMarker(marker.id);
+    await syncProject({ preserveView: true });
+    setStatus("标记已删除");
+  } catch (error) {
+    setStatus(`删除标记失败：${error.message}`, "error");
+  }
+}
+
 async function glueClip(clip) {
   try {
     const result = await api.glueClip(clip.id);
@@ -2126,6 +2163,11 @@ canvas.addEventListener("pointerdown", (event) => {
     return;
   }
 
+  if (hit.type === "marker") {
+    seek(hit.marker.time);
+    return;
+  }
+
   if (hit.type === "ruler") {
     scrub = { wasPlaying: player.playing };
     if (player.playing) {
@@ -2158,7 +2200,14 @@ canvas.addEventListener("pointerdown", (event) => {
     draw();
     if (!isSelected(hit.clip.id)) return;
 
-    if (hit.edge) {
+    if (hit.fade) {
+      drag = {
+        mode: hit.fade === "in" ? "fade-in" : "fade-out",
+        clip: hit.clip,
+        trackIndex: hit.trackIndex,
+        origin: { ...hit.clip },
+      };
+    } else if (hit.edge) {
       drag = {
         mode: hit.edge === "left" ? "trim-left" : "trim-right",
         clip: hit.clip,
@@ -2214,7 +2263,10 @@ canvas.addEventListener("pointermove", (event) => {
     let cursor = toolCursor();
     if (state.tool === "select") {
       if (hit && hit.type === "ruler") cursor = "ew-resize";
-      if (hit && hit.type === "clip") cursor = hit.edge ? "ew-resize" : "grab";
+      if (hit && hit.type === "marker") cursor = "pointer";
+      if (hit && hit.type === "clip") {
+        cursor = hit.edge || hit.fade ? "ew-resize" : "grab";
+      }
     }
     canvas.style.cursor = cursor;
     return;
@@ -2237,6 +2289,13 @@ canvas.addEventListener("pointermove", (event) => {
       state.activeTrackIndex = index;
       renderTrackHeaders();
     }
+  } else if (drag.mode === "fade-in") {
+    const length = origin.src_out - origin.src_in;
+    clip.fade_in = clamp(time - origin.start, 0, length);
+  } else if (drag.mode === "fade-out") {
+    const length = origin.src_out - origin.src_in;
+    const end = origin.start + length;
+    clip.fade_out = clamp(end - time, 0, length);
   } else if (drag.mode === "trim-left") {
     const maxIn = origin.src_out - MIN_CLIP;
     let nextIn = clamp(snapTime(origin.src_in + (time - origin.start)), 0, maxIn);
@@ -2333,6 +2392,8 @@ async function finishDrag(event) {
     Math.abs(clip.start - origin.start) > 1e-4 ||
     Math.abs(clip.src_in - origin.src_in) > 1e-4 ||
     Math.abs(clip.src_out - origin.src_out) > 1e-4 ||
+    Math.abs((clip.fade_in || 0) - (origin.fade_in || 0)) > 1e-4 ||
+    Math.abs((clip.fade_out || 0) - (origin.fade_out || 0)) > 1e-4 ||
     clip.track_id !== origin.track_id;
 
   if (!changed) {
@@ -2345,6 +2406,8 @@ async function finishDrag(event) {
       start: Math.round(clip.start * 1000) / 1000,
       src_in: Math.round(clip.src_in * 1000) / 1000,
       src_out: Math.round(clip.src_out * 1000) / 1000,
+      fade_in: Math.round((clip.fade_in || 0) * 1000) / 1000,
+      fade_out: Math.round((clip.fade_out || 0) * 1000) / 1000,
       track_id: clip.track_id,
     });
     await refreshAfterEdit();
@@ -2399,6 +2462,14 @@ canvas.addEventListener("contextmenu", (event) => {
   event.preventDefault();
   const point = pointOf(event);
   const hit = timeline.hitTest(point.x, point.y);
+  if (hit && hit.type === "marker") {
+    showContextMenu(event.clientX, event.clientY, [
+      { label: "跳转到标记", action: () => seek(hit.marker.time) },
+      { label: "重命名标记", action: () => renameMarker(hit.marker) },
+      { label: "删除标记", danger: true, action: () => deleteMarker(hit.marker) },
+    ]);
+    return;
+  }
   if (hit && hit.type === "clip") {
     if (!isSelected(hit.clip.id)) selectClip(hit.clip.id);
     renderInspector();
@@ -2426,6 +2497,12 @@ canvas.addEventListener("contextmenu", (event) => {
     ]);
   }
 });
+canvas.addEventListener("dblclick", (event) => {
+  const point = pointOf(event);
+  const hit = timeline.hitTest(point.x, point.y);
+  if (hit && hit.type === "marker") renameMarker(hit.marker);
+});
+
 canvas.addEventListener("auxclick", (event) => event.preventDefault());
 
 // ---------------------------------------------------------------------------
@@ -2742,6 +2819,7 @@ $("btnSnap").addEventListener("click", () => {
 });
 
 $("btnSplit").addEventListener("click", splitSelected);
+$("btnMarker").addEventListener("click", addMarker);
 $("btnDelete").addEventListener("click", deleteSelected);
 $("btnExport").addEventListener("click", exportProject);
 $("btnFit").addEventListener("click", fitView);
@@ -2832,6 +2910,11 @@ window.addEventListener("keydown", (event) => {
     }
     if (key === "z") {
       setTool("zoom");
+      return;
+    }
+    if (key === "m") {
+      event.preventDefault();
+      addMarker();
       return;
     }
   }

@@ -57,6 +57,20 @@ export const api = {
     body: JSON.stringify({ track_id: trackId, asset_id: assetId, start, ...extra }),
   }),
 
+  createMarker: (time, name) => request("/api/markers", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ time, name }),
+  }),
+
+  updateMarker: (id, patch) => request(`/api/markers/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  }),
+
+  deleteMarker: (id) => request(`/api/markers/${id}`, { method: "DELETE" }),
+
   patchClip: (id, patch) => request(`/api/clips/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
