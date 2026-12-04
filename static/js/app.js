@@ -945,7 +945,7 @@ function renderSeparatePanel() {
         分离后自动放到空轨道
       </label>` : ""}
     <button id="btnSeparate" class="primary block" ${!demucs.available || running ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
-    ${demucs.available ? "" : `<div class="task-message" style="color: var(--danger)">${escapeHtml(demucs.error || "Demucs 未就绪")}</div>`}
+    ${demucs.available ? "" : `<div class="task-message error">${escapeHtml(demucs.error || "Demucs 未就绪")}</div>`}
     <div class="task-box ${separationTask ? "" : "hidden"}" id="taskBox">
       <div class="progress-bar"><div class="progress-fill" id="taskFill"></div></div>
       <div class="task-message" id="taskMessage"></div>

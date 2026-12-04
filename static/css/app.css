@@ -681,6 +681,10 @@ main {
   line-height: 1.45;
 }
 
+.task-message.error {
+  color: var(--danger);
+}
+
 .task-log {
   flex: none;
   min-height: 42px;
