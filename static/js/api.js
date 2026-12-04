@@ -105,6 +105,12 @@ export const api = {
 
   deleteTrack: (id) => request(`/api/tracks/${id}`, { method: "DELETE" }),
 
+  moveTrack: (id, direction) => request(`/api/tracks/${id}/move`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ direction }),
+  }),
+
   detectBpm: (assetId) => request(`/api/assets/${assetId}/bpm`),
 
   getOperations: () => request("/api/operations"),

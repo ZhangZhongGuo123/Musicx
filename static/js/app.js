@@ -7,10 +7,6 @@ const MIN_CLIP = 0.05;
 const MAX_ZOOM = 300000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
-const ICON_SPEAKER = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.2h2.3L8.6 3.6v8.8L5.3 9.8H3z" fill="currentColor"/><path d="M10.6 6.1a3 3 0 010 3.8" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>`;
-const ICON_SPEAKER_OFF = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.2h2.3L8.6 3.6v8.8L5.3 9.8H3z" fill="currentColor"/><path d="M10.4 6.2l3.2 3.2m0-3.2l-3.2 3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none"/></svg>`;
-const ICON_HEADPHONE = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 9.2V8a5 5 0 0110 0v1.2" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/><rect x="2" y="8.8" width="3" height="4.4" rx="1.2" fill="currentColor"/><rect x="11" y="8.8" width="3" height="4.4" rx="1.2" fill="currentColor"/></svg>`;
-
 const TRACK_EQ_DEFAULT = [
   { type: "lowshelf", freq: 80, gain: 0, q: 0.7 },
   { type: "peaking", freq: 500, gain: 0, q: 1.0 },
@@ -648,13 +644,12 @@ function renderTrackHeaders() {
     <div class="${classes}" data-track="${track.id}" style="--track-color: ${TRACK_COLORS[index % TRACK_COLORS.length]}">
       <div class="th-head">
         <span class="th-index">${String(index + 1).padStart(2, "0")}</span>
-        <span class="th-name">${escapeHtml(track.name)}</span>
-        <button class="th-eq" data-act="eq" title="轨道均衡（e）">e</button>
-        <button class="th-del" data-act="delete" title="删除轨道">×</button>
+        <span class="th-name" title="双击重命名">${escapeHtml(track.name)}</span>
+        <button class="th-eq" data-act="eq" title="轨道均衡">e</button>
       </div>
       <div class="th-controls">
-        <button class="th-btn ${track.muted ? "on" : ""}" data-act="mute" title="${track.muted ? "取消静音" : "静音"}">${track.muted ? ICON_SPEAKER_OFF : ICON_SPEAKER}</button>
-        <button class="th-btn ${track.solo ? "on" : ""}" data-act="solo" title="${track.solo ? "取消独奏" : "独奏"}">${ICON_HEADPHONE}</button>
+        <button class="th-btn ${track.muted ? "on" : ""}" data-act="mute" title="${track.muted ? "取消静音" : "静音"}">M</button>
+        <button class="th-btn ${track.solo ? "on" : ""}" data-act="solo" title="${track.solo ? "取消独奏" : "独奏"}">S</button>
         <input class="th-vol" type="range" min="0" max="1.5" step="0.01" value="${track.volume}" data-act="volume" title="音量">
       </div>
       <div class="th-meta">${track.clips.length} 个片段</div>
@@ -3445,6 +3440,30 @@ async function removeTrackById(trackId) {
   }
 }
 
+async function renameTrack(track) {
+  const input = window.prompt("重命名轨道", track.name);
+  if (input === null) return;
+  const name = input.trim();
+  if (!name || name === track.name) return;
+  try {
+    await api.patchTrack(track.id, { name });
+    await syncProject({ preserveView: true });
+    setStatus("轨道已重命名", "ok");
+  } catch (error) {
+    setStatus(`重命名轨道失败：${error.message}`, "error");
+  }
+}
+
+async function moveTrackById(trackId, direction) {
+  try {
+    await api.moveTrack(trackId, direction);
+    await syncProject({ preserveView: true });
+    setStatus("轨道顺序已调整", "ok");
+  } catch (error) {
+    setStatus(`移动轨道失败：${error.message}`, "error");
+  }
+}
+
 let eqTrackId = null;
 let eqBands = [];
 let eqSaveTimer = null;
@@ -3773,10 +3792,6 @@ $("trackHeaders").addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-act]");
   if (!button) return;
 
-  if (button.dataset.act === "delete") {
-    await removeTrackById(track.id);
-    return;
-  }
   if (button.dataset.act === "eq") {
     openTrackEq(track.id);
     return;
@@ -3793,6 +3808,33 @@ $("trackHeaders").addEventListener("click", async (event) => {
   } catch (error) {
     setStatus(`轨道更新失败：${error.message}`, "error");
   }
+});
+
+$("trackHeaders").addEventListener("dblclick", (event) => {
+  const nameEl = event.target.closest(".th-name");
+  if (!nameEl) return;
+  const header = nameEl.closest(".track-header");
+  const track = state.tracks.find((item) => item.id === header.dataset.track);
+  if (track) renameTrack(track);
+});
+
+$("trackHeaders").addEventListener("contextmenu", (event) => {
+  const header = event.target.closest(".track-header");
+  if (!header) return;
+  event.preventDefault();
+  const track = state.tracks.find((item) => item.id === header.dataset.track);
+  if (!track) return;
+  const index = state.tracks.indexOf(track);
+  state.activeTrackIndex = index;
+  showContextMenu(event.clientX, event.clientY, [
+    { label: "重命名轨道…", action: () => renameTrack(track) },
+    { label: "轨道均衡…", action: () => openTrackEq(track.id) },
+    { separator: true },
+    index > 0 ? { label: "上移轨道", action: () => moveTrackById(track.id, "up") } : null,
+    index < state.tracks.length - 1 ? { label: "下移轨道", action: () => moveTrackById(track.id, "down") } : null,
+    { separator: true },
+    { label: "删除轨道", danger: true, action: () => removeTrackById(track.id) },
+  ].filter(Boolean));
 });
 
 let volumeTimer = null;

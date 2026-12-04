@@ -846,6 +846,7 @@ def prepare_history():
         or path.startswith("/api/markers/")
         or path == "/api/tracks"
         or (path.startswith("/api/tracks/") and request.method == "DELETE")
+        or (path.startswith("/api/tracks/") and path.endswith("/move"))
     )
     if not editable:
         return None
@@ -3661,6 +3662,35 @@ def api_create_track():
             "solo": False,
         }
     }), 201
+
+
+@app.post("/api/tracks/<track_id>/move")
+def api_move_track(track_id: str):
+    """把轨道上移或下移一位，交换排序位置。"""
+    track = query_one("SELECT * FROM tracks WHERE id = ?", (track_id,))
+    if track is None:
+        return json_error("轨道不存在", 404)
+    data = request.get_json(silent=True) or {}
+    direction = str(data.get("direction") or "")
+    if direction not in {"up", "down"}:
+        return json_error("方向参数不合法")
+
+    tracks = query_all(
+        "SELECT * FROM tracks WHERE project_id = ? ORDER BY position, rowid",
+        (track["project_id"],),
+    )
+    index = next((i for i, item in enumerate(tracks) if item["id"] == track_id), -1)
+    if index < 0:
+        return json_error("轨道不存在", 404)
+    target = index - 1 if direction == "up" else index + 1
+    if target < 0 or target >= len(tracks):
+        return json_error("已经到边界，无法继续移动", 400)
+
+    first = tracks[index]
+    second = tracks[target]
+    execute("UPDATE tracks SET position = ? WHERE id = ?", (int(second["position"]), first["id"]))
+    execute("UPDATE tracks SET position = ? WHERE id = ?", (int(first["position"]), second["id"]))
+    return jsonify({"ok": True})
 
 
 @app.delete("/api/tracks/<track_id>")

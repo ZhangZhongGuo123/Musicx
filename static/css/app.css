@@ -705,7 +705,7 @@ main {
 
 .track-header {
   height: var(--track-h);
-  padding: 9px 10px 7px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border-soft);
   display: flex;
   flex-direction: column;
@@ -721,11 +721,11 @@ main {
   content: "";
   position: absolute;
   left: 0;
-  right: 0;
   top: 0;
-  height: 3px;
+  bottom: 0;
+  width: 3px;
   background: var(--track-color, var(--border));
-  opacity: 0.9;
+  opacity: 0.8;
 }
 
 .track-header.muted,
@@ -763,21 +763,6 @@ main {
   text-overflow: ellipsis;
 }
 
-.th-del {
-  flex: none;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: none;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--muted-2);
-  font-size: 12px;
-  line-height: 1;
-  opacity: 0;
-  transition: opacity 0.12s ease;
-}
-
 .th-eq {
   flex: none;
   width: 17px;
@@ -799,15 +784,6 @@ main {
   color: var(--accent);
 }
 
-.track-header:hover .th-del {
-  opacity: 1;
-}
-
-.th-del:hover {
-  color: var(--danger);
-  background: rgba(248, 113, 113, 0.12);
-}
-
 .th-controls {
   display: flex;
   align-items: center;
@@ -827,12 +803,6 @@ main {
   border: 1px solid var(--border);
   background: var(--panel-2);
   color: var(--muted);
-}
-
-.th-btn svg {
-  width: 12px;
-  height: 12px;
-  display: block;
 }
 
 .th-btn.on {
