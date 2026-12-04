@@ -81,25 +81,48 @@ export class Player {
       const playLength = end - Math.max(from, clip.start);
       // 从片段内部开始播放时，已经消耗掉的时间
       const elapsed = Math.max(0, from - clip.start);
-      const remaining = length - elapsed;
 
       const fadeIn = Math.min(clip.fade_in || 0, length);
       const fadeOut = Math.min(clip.fade_out || 0, length);
-      if (fadeIn > 0 && elapsed < fadeIn) {
-        const startGain = base * (elapsed / fadeIn);
-        gainNode.gain.setValueAtTime(startGain, when);
-        gainNode.gain.linearRampToValueAtTime(base, when + (fadeIn - elapsed));
-      } else {
-        gainNode.gain.setValueAtTime(base, when);
-      }
-      if (fadeOut > 0 && remaining < fadeOut) {
-        const startGain = base * Math.max(0, remaining / fadeOut);
-        gainNode.gain.setValueAtTime(startGain, when);
-        gainNode.gain.linearRampToValueAtTime(0, when + Math.max(0.0001, remaining));
-      } else if (fadeOut > 0) {
-        gainNode.gain.setValueAtTime(base, when + (remaining - fadeOut));
-        gainNode.gain.linearRampToValueAtTime(0, when + remaining);
-      }
+      const envelope = Array.isArray(clip.envelope) ? clip.envelope : [];
+      const envelopeAt = (time) => {
+        if (!envelope.length) return 1;
+        if (time <= envelope[0].t) return envelope[0].gain;
+        const last = envelope[envelope.length - 1];
+        if (time >= last.t) return last.gain;
+        for (let index = 0; index < envelope.length - 1; index += 1) {
+          const left = envelope[index];
+          const right = envelope[index + 1];
+          if (time >= left.t && time <= right.t) {
+            const span = Math.max(right.t - left.t, 1e-6);
+            return left.gain + (right.gain - left.gain) * (time - left.t) / span;
+          }
+        }
+        return 1;
+      };
+      const fadeFactor = (time) => {
+        let factor = 1;
+        if (fadeIn > 0 && time < fadeIn) factor *= Math.max(0, time / fadeIn);
+        if (fadeOut > 0 && time > length - fadeOut) {
+          factor *= Math.max(0, (length - time) / fadeOut);
+        }
+        return factor;
+      };
+      const valueAt = (time) => base * envelopeAt(time) * fadeFactor(time);
+
+      const marks = new Set([0, length, elapsed]);
+      envelope.forEach((point) => marks.add(Math.min(length, Math.max(0, point.t))));
+      if (fadeIn > 0) marks.add(Math.min(length, fadeIn));
+      if (fadeOut > 0) marks.add(Math.max(0, length - fadeOut));
+      const marks2 = [...marks].filter((time) => time >= elapsed - 1e-6).sort((a, b) => a - b);
+      if (!marks2.length) marks2.push(elapsed);
+      gainNode.gain.setValueAtTime(valueAt(marks2[0]), when);
+      marks2.slice(1).forEach((time) => {
+        gainNode.gain.linearRampToValueAtTime(
+          valueAt(time),
+          when + Math.max(0.0001, time - elapsed),
+        );
+      });
 
       source.connect(gainNode);
       gainNode.connect(this.trackGains.get(track.id));

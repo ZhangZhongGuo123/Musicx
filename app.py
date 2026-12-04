@@ -130,7 +130,8 @@ CREATE TABLE IF NOT EXISTS clips (
     src_out REAL NOT NULL DEFAULT 0,
     gain REAL NOT NULL DEFAULT 1.0,
     fade_in REAL NOT NULL DEFAULT 0,
-    fade_out REAL NOT NULL DEFAULT 0
+    fade_out REAL NOT NULL DEFAULT 0,
+    envelope TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE INDEX IF NOT EXISTS idx_clips_track ON clips(track_id);
@@ -223,6 +224,12 @@ def init_db() -> None:
         }
         if "play_path" not in asset_columns:
             conn.execute("ALTER TABLE assets ADD COLUMN play_path TEXT NOT NULL DEFAULT ''")
+
+        clip_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(clips)").fetchall()
+        }
+        if "envelope" not in clip_columns:
+            conn.execute("ALTER TABLE clips ADD COLUMN envelope TEXT NOT NULL DEFAULT '[]'")
 
         remix_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(remixes)").fetchall()
@@ -430,8 +437,102 @@ def serialize_asset(row: sqlite3.Row) -> dict:
     }
 
 
+def parse_envelope(raw) -> list[dict]:
+    """解析片段音量包络，点格式 {"t": 相对秒, "gain": 0~2}。"""
+    try:
+        data = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    points: list[dict] = []
+    for item in data:
+        try:
+            t = max(0.0, float(item["t"]))
+            gain = min(2.0, max(0.0, float(item["gain"])))
+        except (KeyError, TypeError, ValueError):
+            continue
+        points.append({"t": t, "gain": gain})
+    points.sort(key=lambda point: point["t"])
+    return points
+
+
+def envelope_json(value) -> str:
+    """校验并序列化前端传来的包络点列表。"""
+    if value is None:
+        return "[]"
+    if not isinstance(value, list):
+        raise ValueError("包络格式不正确")
+    cleaned: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError("包络点不合法")
+        try:
+            t = float(item.get("t"))
+            gain = float(item.get("gain"))
+        except (TypeError, ValueError):
+            raise ValueError("包络点不合法") from None
+        if t < 0 or not 0 <= gain <= 2:
+            raise ValueError("包络点需在范围内")
+        cleaned.append({"t": round(t, 4), "gain": round(gain, 4)})
+    cleaned.sort(key=lambda point: point["t"])
+    return json.dumps(cleaned)
+
+
+def envelope_expression(points: list[dict], length: float) -> str:
+    """把包络点转成 ffmpeg volume 的分段线性表达式（t 为片段内秒数）。"""
+    usable = [point for point in points if point["t"] <= length + 1e-6]
+    if not usable:
+        return ""
+    if len(usable) == 1:
+        return f"{usable[0]['gain']:.4f}"
+    expression = f"{usable[-1]['gain']:.4f}"
+    for index in range(len(usable) - 2, -1, -1):
+        left = usable[index]
+        right = usable[index + 1]
+        span = max(right["t"] - left["t"], 1e-6)
+        slope = (right["gain"] - left["gain"]) / span
+        segment = (
+            f"{left['gain']:.4f}+({slope:.5f})*(t-{left['t']:.4f})"
+        )
+        expression = f"if(lt(t,{right['t']:.4f}),{segment},{expression})"
+    # 第一个点之前保持首点音量
+    expression = f"if(lt(t,{usable[0]['t']:.4f}),{usable[0]['gain']:.4f},{expression})"
+    return expression
+
+
+def split_envelope(raw, offset: float) -> tuple[str, str]:
+    """在片段内 offset 秒处切开包络，返回左右两段 JSON。"""
+    points = parse_envelope(raw)
+    if not points:
+        return "[]", "[]"
+
+    def value_at(t: float) -> float:
+        if t <= points[0]["t"]:
+            return points[0]["gain"]
+        if t >= points[-1]["t"]:
+            return points[-1]["gain"]
+        for left, right in zip(points, points[1:]):
+            if left["t"] <= t <= right["t"]:
+                span = max(right["t"] - left["t"], 1e-6)
+                return left["gain"] + (right["gain"] - left["gain"]) * (t - left["t"]) / span
+        return points[-1]["gain"]
+
+    cut_gain = round(value_at(offset), 4)
+    left_points = [point for point in points if point["t"] < offset - 1e-6]
+    right_points = [
+        {"t": round(point["t"] - offset, 4), "gain": point["gain"]}
+        for point in points
+        if point["t"] > offset + 1e-6
+    ]
+    left_points.append({"t": round(offset, 4), "gain": cut_gain})
+    right_points.insert(0, {"t": 0.0, "gain": cut_gain})
+    return json.dumps(left_points), json.dumps(right_points)
+
+
 def serialize_clip(row: sqlite3.Row) -> dict:
     length = max(0.0, float(row["src_out"]) - float(row["src_in"]))
+    raw_envelope = row["envelope"] if "envelope" in row.keys() else "[]"
     return {
         "id": row["id"],
         "track_id": row["track_id"],
@@ -443,6 +544,7 @@ def serialize_clip(row: sqlite3.Row) -> dict:
         "gain": float(row["gain"]),
         "fade_in": float(row["fade_in"]),
         "fade_out": float(row["fade_out"]),
+        "envelope": parse_envelope(raw_envelope),
         "length": length,
         "end": float(row["start"]) + length,
     }
@@ -613,7 +715,7 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
         for clip in snapshot["clips"]:
             conn.execute(
                 "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
-                "gain, fade_in, fade_out) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "gain, fade_in, fade_out, envelope) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     clip["id"],
                     clip["track_id"],
@@ -625,6 +727,7 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
                     clip["gain"],
                     clip["fade_in"],
                     clip["fade_out"],
+                    clip.get("envelope") or "[]",
                 ),
             )
         conn.execute("DELETE FROM markers WHERE project_id = ?", (project_id,))
@@ -823,6 +926,10 @@ def build_render(output_path: Path | None = None) -> dict:
         ]
         if abs(gain - 1.0) > 1e-4:
             chain.append(f"volume={gain:.4f}")
+        envelope_points = parse_envelope(row["envelope"] if "envelope" in row.keys() else "[]")
+        envelope_expr = envelope_expression(envelope_points, length)
+        if envelope_expr:
+            chain.append(f"volume='{envelope_expr}':eval=frame")
         if fade_in > 0:
             chain.append(f"afade=t=in:st=0:d={min(fade_in, length):.4f}")
         if fade_out > 0:
@@ -2303,13 +2410,17 @@ def api_create_clip():
         fade_out = max(0.0, float(data.get("fade_out") or 0))
     except (TypeError, ValueError):
         return json_error("片段参数不合法")
+    try:
+        envelope = envelope_json(data.get("envelope"))
+    except ValueError as error:
+        return json_error(str(error))
     name = str(data.get("name") or Path(asset["filename"]).stem)[:120]
     execute(
-        "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, gain, fade_in, fade_out) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
+        "gain, fade_in, fade_out, envelope) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             clip_id, track["id"], asset["id"], name, start,
-            src_in, src_out, gain, fade_in, fade_out,
+            src_in, src_out, gain, fade_in, fade_out, envelope,
         ),
     )
     row = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
@@ -2332,6 +2443,11 @@ def api_patch_clip(clip_id: str):
                 return json_error(f"字段 {field} 不是数字")
     if "name" in data:
         updates["name"] = str(data["name"])[:120]
+    if "envelope" in data:
+        try:
+            updates["envelope"] = envelope_json(data["envelope"])
+        except ValueError as error:
+            return json_error(str(error))
     if "track_id" in data:
         track = query_one("SELECT id FROM tracks WHERE id = ?", (str(data["track_id"]),))
         if track is None:
@@ -2672,15 +2788,18 @@ def api_split_clip(clip_id: str):
         return json_error("播放头不在片段内部")
 
     new_src_in = float(clip["src_in"]) + offset
+    left_envelope, right_envelope = split_envelope(
+        clip["envelope"] if "envelope" in clip.keys() else "[]", offset
+    )
     execute(
-        "UPDATE clips SET src_out = ?, fade_out = 0 WHERE id = ?",
-        (new_src_in, clip_id),
+        "UPDATE clips SET src_out = ?, fade_out = 0, envelope = ? WHERE id = ?",
+        (new_src_in, left_envelope, clip_id),
     )
 
     right_id = uuid.uuid4().hex
     execute(
-        "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, gain, fade_in, fade_out) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+        "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
+        "gain, fade_in, fade_out, envelope) VALUES(?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
         (
             right_id,
             clip["track_id"],
@@ -2691,6 +2810,7 @@ def api_split_clip(clip_id: str):
             clip["src_out"],
             clip["gain"],
             clip["fade_out"],
+            right_envelope,
         ),
     )
     left = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
@@ -2733,12 +2853,22 @@ def api_glue_clip(clip_id: str):
     else:
         base, tail = clip, best
 
+    base_envelope = parse_envelope(base["envelope"] if "envelope" in base.keys() else "[]")
+    tail_envelope = parse_envelope(tail["envelope"] if "envelope" in tail.keys() else "[]")
+    if tail_envelope:
+        shift = float(tail["start"]) - float(base["start"])
+        base_envelope = base_envelope + [
+            {"t": round(point["t"] + shift, 4), "gain": point["gain"]}
+            for point in tail_envelope
+        ]
+
     execute(
-        "UPDATE clips SET src_out = ?, fade_in = ?, fade_out = ? WHERE id = ?",
+        "UPDATE clips SET src_out = ?, fade_in = ?, fade_out = ?, envelope = ? WHERE id = ?",
         (
             float(tail["src_out"]),
             float(base["fade_in"]),
             float(tail["fade_out"]),
+            json.dumps(base_envelope),
             base["id"],
         ),
     )

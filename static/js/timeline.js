@@ -80,6 +80,20 @@ export class Timeline {
     return index >= 0 && index < this.state.tracks.length ? index : null;
   }
 
+  // 音量包络的纵向坐标：0 在片段底部，2（200%）在顶部
+  envelopeY(trackIndex, gain) {
+    const top = RULER_H + trackIndex * TRACK_H + 8;
+    const height = TRACK_H - 16;
+    const value = Math.max(0, Math.min(2, Number(gain) || 0));
+    return top + height - 5 - (value / 2) * (height - 10);
+  }
+
+  envelopeGain(trackIndex, y) {
+    const top = RULER_H + trackIndex * TRACK_H + 8;
+    const height = TRACK_H - 16;
+    return Math.max(0, Math.min(2, ((top + height - 5 - y) / (height - 10)) * 2));
+  }
+
   draw() {
     const ctx = this.ctx;
     const state = this.state;
@@ -442,6 +456,44 @@ export class Timeline {
 
     // 选中时显示裁剪把手
     if (selected) {
+      // 音量包络折线与控制点
+      if (Array.isArray(clip.envelope) && clip.envelope.length) {
+        const points = clip.envelope
+          .filter((point) => point.t <= length + 1e-6)
+          .sort((a, b) => a.t - b.t);
+        if (points.length) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0, top, Math.max(1, x1 - x0), height);
+          ctx.clip();
+
+          ctx.strokeStyle = "rgba(244, 114, 182, 0.9)";
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          points.forEach((point, index) => {
+            const px = x0 + point.t * pxPerSec;
+            const py = this.envelopeY(trackIndex, point.gain);
+            if (index === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          });
+          ctx.stroke();
+
+          ctx.fillStyle = "#f472b6";
+          points.forEach((point) => {
+            const px = x0 + point.t * pxPerSec;
+            const py = this.envelopeY(trackIndex, point.gain);
+            ctx.beginPath();
+            ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = "#0e1113";
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          });
+          ctx.restore();
+          ctx.lineWidth = 1;
+        }
+      }
+
       ctx.fillStyle = "#22d3ee";
       ctx.fillRect(x0, top + 4, 3, height - 8);
       ctx.fillRect(x1 - 3, top + 4, 3, height - 8);
@@ -512,6 +564,25 @@ export class Timeline {
           }
           if (nearHandle && Math.abs(x - hOut) <= 6) {
             return { type: "clip", clip, track, trackIndex, fade: "out", time: this.xToTime(x) };
+          }
+          // 包络控制点优先于片段主体，方便拖动调整
+          if (Array.isArray(clip.envelope) && clip.envelope.length) {
+            for (let envIndex = clip.envelope.length - 1; envIndex >= 0; envIndex -= 1) {
+              const point = clip.envelope[envIndex];
+              if (point.t > length + 1e-6) continue;
+              const px = x0 + point.t * this.state.pxPerSec;
+              const py = this.envelopeY(trackIndex, point.gain);
+              if (Math.abs(x - px) <= 6 && Math.abs(y - py) <= 6) {
+                return {
+                  type: "clip",
+                  clip,
+                  track,
+                  trackIndex,
+                  envelope: envIndex,
+                  time: this.xToTime(x),
+                };
+              }
+            }
           }
         }
         let edge = null;

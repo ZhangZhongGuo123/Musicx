@@ -657,6 +657,7 @@ function renderInspector() {
   }
   const asset = state.assetMap.get(clip.asset_id);
   const length = clip.src_out - clip.src_in;
+  const hasEnvelope = Array.isArray(clip.envelope) && clip.envelope.length > 0;
 
   let remixHtml = "";
   if (clip.remix) {
@@ -722,6 +723,16 @@ function renderInspector() {
         <input type="number" step="0.01" min="0" data-field="fade_out" value="${clip.fade_out.toFixed(2)}">
       </div>
     </div>
+    <div class="field-row">
+      <div class="field">
+        <label>音量包络</label>
+        <div class="static">${hasEnvelope ? `${clip.envelope.length} 个控制点` : "未启用"}</div>
+      </div>
+      <div class="field">
+        <label>&nbsp;</label>
+        <button class="mini" id="btnEnvelope">${hasEnvelope ? "清除包络" : "启用包络"}</button>
+      </div>
+    </div>
     <div class="hint">片段时长 ${formatDuration(length)} · 素材 ${asset ? formatDuration(asset.duration) : "-"}</div>
     ${remixHtml}
   `;
@@ -745,6 +756,23 @@ function renderInspector() {
       }
     });
   });
+
+  const envelopeButton = box.querySelector("#btnEnvelope");
+  if (envelopeButton) {
+    envelopeButton.addEventListener("click", async () => {
+      const previous = hasEnvelope;
+      const envelope = previous
+        ? []
+        : [{ t: 0, gain: 1 }, { t: Math.round(length * 1000) / 1000, gain: 1 }];
+      try {
+        await api.patchClip(clip.id, { envelope });
+        await syncProject({ preserveView: true });
+        setStatus(previous ? "已清除音量包络" : "已启用音量包络，双击片段添加控制点");
+      } catch (error) {
+        setStatus(`更新失败：${error.message}`, "error");
+      }
+    });
+  }
 
   if (clip.remix) {
     let busy = false;
@@ -1735,6 +1763,7 @@ function copySelection() {
     gain: clip.gain,
     fade_in: clip.fade_in,
     fade_out: clip.fade_out,
+    envelope: (clip.envelope || []).map((point) => ({ ...point })),
   }));
   setStatus(`已复制 ${clips.length} 个片段`);
   return true;
@@ -1767,6 +1796,7 @@ async function pasteClipboard() {
           gain: item.gain,
           fade_in: item.fade_in,
           fade_out: item.fade_out,
+          envelope: item.envelope || [],
         },
       );
       ids.push(created.id);
@@ -1804,6 +1834,7 @@ async function duplicateSelection() {
           gain: clip.gain,
           fade_in: clip.fade_in,
           fade_out: clip.fade_out,
+          envelope: clip.envelope || [],
         },
       );
       ids.push(created.id);
@@ -1816,6 +1847,42 @@ async function duplicateSelection() {
     setStatus(`已重复 ${ids.length} 个片段`);
   } catch (error) {
     setStatus(`重复失败：${error.message}`, "error");
+  }
+}
+
+async function addEnvelopePoint(clip, trackIndex, x, y) {
+  const length = clip.src_out - clip.src_in;
+  const time = clamp(timeline.xToTime(x) - clip.start, 0, length);
+  if (clip.envelope.some((point) => Math.abs(point.t - time) < 0.01)) return;
+  const gain = timeline.envelopeGain(trackIndex, y);
+  const envelope = [
+    ...clip.envelope.map((point) => ({ ...point })),
+    {
+      t: Math.round(time * 1000) / 1000,
+      gain: Math.round(gain * 1000) / 1000,
+    },
+  ].sort((a, b) => a.t - b.t);
+  try {
+    await api.patchClip(clip.id, { envelope });
+    await refreshAfterEdit();
+    setStatus("已添加包络控制点");
+  } catch (error) {
+    setStatus(`添加包络点失败：${error.message}`, "error");
+    await syncProject({ preserveView: true });
+  }
+}
+
+async function deleteEnvelopePoint(clip, index) {
+  const envelope = (clip.envelope || [])
+    .filter((_, pointIndex) => pointIndex !== index)
+    .map((point) => ({ ...point }));
+  try {
+    await api.patchClip(clip.id, { envelope });
+    await refreshAfterEdit();
+    setStatus("已删除包络控制点");
+  } catch (error) {
+    setStatus(`删除包络点失败：${error.message}`, "error");
+    await syncProject({ preserveView: true });
   }
 }
 
@@ -2200,7 +2267,16 @@ canvas.addEventListener("pointerdown", (event) => {
     draw();
     if (!isSelected(hit.clip.id)) return;
 
-    if (hit.fade) {
+    if (hit.envelope !== undefined) {
+      drag = {
+        mode: "envelope",
+        clip: hit.clip,
+        trackIndex: hit.trackIndex,
+        index: hit.envelope,
+        origin: { ...hit.clip },
+        originEnvelope: (hit.clip.envelope || []).map((point) => ({ ...point })),
+      };
+    } else if (hit.fade) {
       drag = {
         mode: hit.fade === "in" ? "fade-in" : "fade-out",
         clip: hit.clip,
@@ -2265,7 +2341,8 @@ canvas.addEventListener("pointermove", (event) => {
       if (hit && hit.type === "ruler") cursor = "ew-resize";
       if (hit && hit.type === "marker") cursor = "pointer";
       if (hit && hit.type === "clip") {
-        cursor = hit.edge || hit.fade ? "ew-resize" : "grab";
+        if (hit.envelope !== undefined) cursor = "ns-resize";
+        else cursor = hit.edge || hit.fade ? "ew-resize" : "grab";
       }
     }
     canvas.style.cursor = cursor;
@@ -2288,6 +2365,18 @@ canvas.addEventListener("pointermove", (event) => {
       drag.trackIndex = index;
       state.activeTrackIndex = index;
       renderTrackHeaders();
+    }
+  } else if (drag.mode === "envelope") {
+    const envelope = clip.envelope || [];
+    const envPoint = envelope[drag.index];
+    if (envPoint) {
+      const length = clip.src_out - clip.src_in;
+      const low = drag.index > 0 ? envelope[drag.index - 1].t + 0.001 : 0;
+      const high = drag.index < envelope.length - 1
+        ? envelope[drag.index + 1].t - 0.001
+        : length;
+      envPoint.t = clamp(time - clip.start, Math.min(low, high), Math.max(low, high));
+      envPoint.gain = timeline.envelopeGain(drag.trackIndex, point.y);
     }
   } else if (drag.mode === "fade-in") {
     const length = origin.src_out - origin.src_in;
@@ -2388,13 +2477,22 @@ async function finishDrag(event) {
 
   const origin = current.origin;
   const clip = current.clip;
+  const normalizeEnvelope = (points) => JSON.stringify(
+    (points || []).map((point) => [
+      Math.round(point.t * 1000) / 1000,
+      Math.round(point.gain * 1000) / 1000,
+    ]),
+  );
+  const envelopeChanged = Array.isArray(current.originEnvelope)
+    && normalizeEnvelope(clip.envelope) !== normalizeEnvelope(current.originEnvelope);
   const changed =
     Math.abs(clip.start - origin.start) > 1e-4 ||
     Math.abs(clip.src_in - origin.src_in) > 1e-4 ||
     Math.abs(clip.src_out - origin.src_out) > 1e-4 ||
     Math.abs((clip.fade_in || 0) - (origin.fade_in || 0)) > 1e-4 ||
     Math.abs((clip.fade_out || 0) - (origin.fade_out || 0)) > 1e-4 ||
-    clip.track_id !== origin.track_id;
+    clip.track_id !== origin.track_id ||
+    envelopeChanged;
 
   if (!changed) {
     canvas.style.cursor = toolCursor();
@@ -2402,14 +2500,21 @@ async function finishDrag(event) {
   }
 
   try {
-    await api.patchClip(clip.id, {
+    const patch = {
       start: Math.round(clip.start * 1000) / 1000,
       src_in: Math.round(clip.src_in * 1000) / 1000,
       src_out: Math.round(clip.src_out * 1000) / 1000,
       fade_in: Math.round((clip.fade_in || 0) * 1000) / 1000,
       fade_out: Math.round((clip.fade_out || 0) * 1000) / 1000,
       track_id: clip.track_id,
-    });
+    };
+    if (current.mode === "envelope") {
+      patch.envelope = (clip.envelope || []).map((point) => ({
+        t: Math.round(point.t * 1000) / 1000,
+        gain: Math.round(point.gain * 1000) / 1000,
+      }));
+    }
+    await api.patchClip(clip.id, patch);
     await refreshAfterEdit();
     setStatus("时间线已更新");
   } catch (error) {
@@ -2470,6 +2575,16 @@ canvas.addEventListener("contextmenu", (event) => {
     ]);
     return;
   }
+  if (hit && hit.type === "clip" && hit.envelope !== undefined) {
+    showContextMenu(event.clientX, event.clientY, [
+      {
+        label: "删除包络点",
+        danger: true,
+        action: () => deleteEnvelopePoint(hit.clip, hit.envelope),
+      },
+    ]);
+    return;
+  }
   if (hit && hit.type === "clip") {
     if (!isSelected(hit.clip.id)) selectClip(hit.clip.id);
     renderInspector();
@@ -2500,7 +2615,13 @@ canvas.addEventListener("contextmenu", (event) => {
 canvas.addEventListener("dblclick", (event) => {
   const point = pointOf(event);
   const hit = timeline.hitTest(point.x, point.y);
-  if (hit && hit.type === "marker") renameMarker(hit.marker);
+  if (hit && hit.type === "marker") {
+    renameMarker(hit.marker);
+    return;
+  }
+  if (hit && hit.type === "clip" && Array.isArray(hit.clip.envelope) && hit.clip.envelope.length) {
+    addEnvelopePoint(hit.clip, hit.trackIndex, point.x, point.y);
+  }
 });
 
 canvas.addEventListener("auxclick", (event) => event.preventDefault());
