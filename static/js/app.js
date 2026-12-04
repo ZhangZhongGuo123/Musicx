@@ -55,7 +55,7 @@ let enginesStatus = null;
 let enginesPromise = null;
 let separationTask = null;
 let separationTimer = null;
-const separationOptions = { model: null, device: "cuda", place: true, mode: "remix" };
+const separationOptions = { engine: "demucs", model: null, device: "cuda", place: true, mode: "remix" };
 let mixerMeterTimer = null;
 let mixerSaveTimer = null;
 let renderRefreshTimer = null;
@@ -1044,7 +1044,12 @@ function updateEngineList() {
   const uvrItem = document.querySelector('.engine-item[data-engine="uvr"]');
   if (uvrItem) {
     uvrItem.querySelector(".dot").classList.toggle("ok", Boolean(uvr.available));
-    uvrItem.querySelector(".engine-state").textContent = uvr.available ? "就绪" : "待接入";
+    const stateEl = uvrItem.querySelector(".engine-state");
+    stateEl.classList.toggle("ok", Boolean(uvr.available));
+    stateEl.textContent = uvr.available ? "就绪" : "可选";
+    uvrItem.querySelector(".engine-desc").textContent = uvr.available
+      ? `MDX · RoFormer${uvr.version ? ` · ${uvr.version}` : ""}`
+      : (uvr.error || "MDX · VR · RoFormer");
   }
 }
 
@@ -1065,12 +1070,14 @@ function updateTaskUI() {
   if (message) {
     message.textContent = `${labels[separationTask.status] || separationTask.status} · ${separationTask.message || ""}`;
   }
-  if (log) log.textContent = separationTask.log || "等待 Demucs 输出…";
+  if (log) log.textContent = separationTask.log || "等待分离输出…";
 
   const running = separationTask.status === "queued" || separationTask.status === "running";
   const button = $("btnSeparate");
   if (button) {
-    const ready = enginesStatus && enginesStatus.demucs && enginesStatus.demucs.available;
+    const ready = enginesStatus && enginesStatus[
+      separationOptions.engine === "uvr" ? "uvr" : "demucs"
+    ] && enginesStatus[separationOptions.engine === "uvr" ? "uvr" : "demucs"].available;
     button.disabled = running || !ready;
     button.textContent = running ? "分离中…" : "开始分离";
   }
@@ -1097,33 +1104,42 @@ function renderSeparatePanel() {
   }
 
   const demucs = enginesStatus.demucs || {};
+  const uvr = enginesStatus.uvr || {};
   const running = separationTask
     && (separationTask.status === "queued" || separationTask.status === "running");
-  const models = demucs.models || [];
+  const engineId = separationOptions.engine === "uvr" ? "uvr" : "demucs";
+  const engine = engineId === "uvr" ? uvr : demucs;
+  const models = engine.models || [];
   if (!separationOptions.model || !models.some((item) => item.id === separationOptions.model)) {
-    separationOptions.model = models.length ? models[0].id : "htdemucs";
+    separationOptions.model = models.length ? models[0].id : "";
   }
-  if (!demucs.cuda) separationOptions.device = "cpu";
+  if (engineId === "demucs" && !demucs.cuda) separationOptions.device = "cpu";
+  if (engineId === "uvr") separationOptions.device = "cpu";
 
-  const deviceOptions = demucs.cuda
-    ? [["cuda", "CUDA · GPU"], ["cpu", "CPU"]]
-    : [["cpu", "CPU"]];
+  const deviceOptions = engineId === "uvr"
+    ? [["cpu", "CPU"]]
+    : (demucs.cuda
+      ? [["cuda", "CUDA · GPU"], ["cpu", "CPU"]]
+      : [["cpu", "CPU"]]);
 
   box.innerHTML = `
     <div class="field">
       <label>分离引擎</label>
-      <div class="static">${demucs.available ? `Demucs · ${escapeHtml(demucs.device || "")}` : "不可用"}</div>
+      <select id="sepEngine" ${running ? "disabled" : ""}>
+        <option value="demucs" ${engineId === "demucs" ? "selected" : ""}>Demucs${demucs.available ? "" : "（不可用）"}</option>
+        <option value="uvr" ${engineId === "uvr" ? "selected" : ""}>UVR / MDX${uvr.available ? "" : "（不可用）"}</option>
+      </select>
     </div>
     <div class="field">
       <label>分离方式</label>
       <select id="sepMode" ${running ? "disabled" : ""}>
         <option value="remix" ${separationOptions.mode === "remix" ? "selected" : ""}>原地再平衡（保持单轨）</option>
-        <option value="tracks" ${separationOptions.mode === "tracks" ? "selected" : ""}>分轨到轨道（4 条可见轨）</option>
+        <option value="tracks" ${separationOptions.mode === "tracks" ? "selected" : ""}>分轨到轨道</option>
       </select>
     </div>
     <div class="op-desc">${separationOptions.mode === "remix"
-      ? "保持一条片段，在检查器里调节人声 / 鼓 / 贝斯 / 其他的音量。"
-      : "生成 4 条可见轨道，可在混音页统一调节各轨音量。"}</div>
+      ? "保持一条片段，在检查器里调节各分轨的音量。"
+      : "按模型输出生成可见轨道，可在混音页统一调节各轨音量。"}</div>
     <div class="field">
       <label>模型</label>
       <select id="sepModel" ${running ? "disabled" : ""}>
@@ -1132,7 +1148,7 @@ function renderSeparatePanel() {
     </div>
     <div class="field">
       <label>设备</label>
-      <select id="sepDevice" ${running ? "disabled" : ""}>
+      <select id="sepDevice" ${running || engineId === "uvr" ? "disabled" : ""}>
         ${deviceOptions.map(([value, label]) => `<option value="${value}" ${value === separationOptions.device ? "selected" : ""}>${label}</option>`).join("")}
       </select>
     </div>
@@ -1141,8 +1157,8 @@ function renderSeparatePanel() {
         <input type="checkbox" id="sepPlace" ${separationOptions.place ? "checked" : ""} ${running ? "disabled" : ""}>
         分离后自动放到空轨道
       </label>` : ""}
-    <button id="btnSeparate" class="primary block" ${!demucs.available || running ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
-    ${demucs.available ? "" : `<div class="task-message error">${escapeHtml(demucs.error || "Demucs 未就绪")}</div>`}
+    <button id="btnSeparate" class="primary block" ${!engine.available || running ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
+    ${engine.available ? "" : `<div class="task-message error">${escapeHtml(engine.error || "当前引擎未就绪")}</div>`}
     <div class="task-box ${separationTask ? "" : "hidden"}" id="taskBox">
       <div class="progress-bar"><div class="progress-fill" id="taskFill"></div></div>
       <div class="task-message" id="taskMessage"></div>
@@ -1150,6 +1166,14 @@ function renderSeparatePanel() {
     </div>
   `;
 
+  const engineSelect = $("sepEngine");
+  if (engineSelect) {
+    engineSelect.addEventListener("change", (event) => {
+      separationOptions.engine = event.target.value;
+      separationOptions.model = null;
+      renderSeparatePanel();
+    });
+  }
   const modelSelect = $("sepModel");
   if (modelSelect) {
     modelSelect.addEventListener("change", (event) => {
@@ -1184,8 +1208,10 @@ function renderSeparatePanel() {
 async function startSeparation() {
   const clip = findClip(state.selection);
   if (!clip) return;
-  if (!enginesStatus || !enginesStatus.demucs || !enginesStatus.demucs.available) {
-    setStatus("Demucs 未就绪，请检查运行环境", "warn");
+  const engineId = separationOptions.engine === "uvr" ? "uvr" : "demucs";
+  const engine = enginesStatus ? enginesStatus[engineId] : null;
+  if (!engine || !engine.available) {
+    setStatus(`${engineId === "uvr" ? "UVR" : "Demucs"} 未就绪，请检查运行环境`, "warn");
     return;
   }
 
@@ -1194,10 +1220,11 @@ async function startSeparation() {
     button.disabled = true;
     button.textContent = "分离中…";
   }
-  setStatus("正在启动 Demucs 分离任务…");
+  setStatus(`正在启动 ${engineId === "uvr" ? "UVR" : "Demucs"} 分离任务…`);
 
   try {
     const result = await api.separate(clip.id, {
+      engine: engineId,
       model: separationOptions.model,
       device: separationOptions.device,
       place: separationOptions.place,

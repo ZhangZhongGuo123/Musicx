@@ -1620,7 +1620,6 @@ def _separation_worker(
             tail = str(task.get("log", "")).strip().splitlines()
             raise RuntimeError(tail[-1] if tail else "Demucs 执行失败")
 
-        _set_task(task_id, progress=0.98, message="正在保存音轨…")
         found: list[tuple[str, str, Path]] = []
         for stem, label in STEM_LABELS.items():
             matches = sorted(output_root.rglob(f"{stem}.wav"))
@@ -1629,86 +1628,297 @@ def _separation_worker(
         if not found:
             raise RuntimeError("没有找到分离结果")
 
-        source_stem = safe_file_stem(asset["filename"])
-        new_assets = [
-            add_asset(path, f"{source_stem}_{label}.wav", asset["project_id"])
-            for _stem, label, path in found
-        ]
+        _finish_separation(task_id, clip, asset, found, mode, place)
+    except Exception as exc:  # noqa: BLE001
+        _set_task(task_id, status="error", message=str(exc)[:400])
+    finally:
+        SEPARATE_LOCK.release()
 
-        if mode == "remix":
-            created = create_remix(clip, asset, found, new_assets)
-            _set_task(
-                task_id,
-                status="done",
-                progress=1.0,
-                message="分离完成",
-                result={
-                    "assets": new_assets,
-                    "placed": 0,
-                    "mode": "remix",
-                    "remix": created["remix"],
-                    "mix_asset": created["asset"],
-                },
-            )
-            return
 
-        placed = 0
-        if place:
-            empty_tracks = query_all(
-                "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
-                "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
-                (asset["project_id"],),
-            )
-            missing = len(new_assets) - len(empty_tracks)
-            if missing > 0:
-                existing = query_all(
-                    "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
-                    (asset["project_id"],),
-                )
-                next_position = (max(int(item["position"]) for item in existing) + 1) if existing else 0
-                for offset in range(missing):
-                    execute(
-                        "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
-                        "VALUES(?, ?, ?, ?, ?, 0, 0)",
-                        (
-                            uuid.uuid4().hex,
-                            asset["project_id"],
-                            f"轨道 {next_position + 1}",
-                            next_position,
-                            1.0,
-                        ),
-                    )
-                    next_position += 1
-                empty_tracks = query_all(
-                    "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
-                    "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
-                    (asset["project_id"],),
-                )
+def _finish_separation(
+    task_id: str,
+    clip: sqlite3.Row,
+    asset: sqlite3.Row,
+    found: list[tuple[str, str, Path]],
+    mode: str,
+    place: bool,
+) -> None:
+    """Demucs / UVR 共用的落盘、建素材、建轨道与再平衡逻辑。"""
+    _set_task(task_id, progress=0.98, message="正在保存音轨…")
+    source_stem = safe_file_stem(asset["filename"])
+    new_assets = [
+        add_asset(path, f"{source_stem}_{label}.wav", asset["project_id"])
+        for _stem, label, path in found
+    ]
 
-            for index, (row, track) in enumerate(zip(new_assets, empty_tracks)):
-                label = found[index][1]
-                execute("UPDATE tracks SET name = ? WHERE id = ?", (label, track["id"]))
-                execute(
-                    "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
-                    "gain, fade_in, fade_out) VALUES(?, ?, ?, ?, ?, 0, ?, 1, 0, 0)",
-                    (
-                        uuid.uuid4().hex,
-                        track["id"],
-                        row["id"],
-                        Path(row["name"]).stem,
-                        float(clip["start"]),
-                        row["duration"],
-                    ),
-                )
-                placed += 1
-
+    if mode == "remix":
+        created = create_remix(clip, asset, found, new_assets)
         _set_task(
             task_id,
             status="done",
             progress=1.0,
             message="分离完成",
-            result={"assets": new_assets, "placed": placed, "mode": "tracks"},
+            result={
+                "assets": new_assets,
+                "placed": 0,
+                "mode": "remix",
+                "remix": created["remix"],
+                "mix_asset": created["asset"],
+            },
         )
+        return
+
+    placed = 0
+    if place:
+        empty_tracks = query_all(
+            "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
+            "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
+            (asset["project_id"],),
+        )
+        missing = len(new_assets) - len(empty_tracks)
+        if missing > 0:
+            existing = query_all(
+                "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
+                (asset["project_id"],),
+            )
+            next_position = (max(int(item["position"]) for item in existing) + 1) if existing else 0
+            for offset in range(missing):
+                execute(
+                    "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
+                    "VALUES(?, ?, ?, ?, ?, 0, 0)",
+                    (
+                        uuid.uuid4().hex,
+                        asset["project_id"],
+                        f"轨道 {next_position + 1}",
+                        next_position,
+                        1.0,
+                    ),
+                )
+                next_position += 1
+            empty_tracks = query_all(
+                "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
+                "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
+                (asset["project_id"],),
+            )
+
+        for index, (row, track) in enumerate(zip(new_assets, empty_tracks)):
+            label = found[index][1]
+            execute("UPDATE tracks SET name = ? WHERE id = ?", (label, track["id"]))
+            execute(
+                "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
+                "gain, fade_in, fade_out) VALUES(?, ?, ?, ?, ?, 0, ?, 1, 0, 0)",
+                (
+                    uuid.uuid4().hex,
+                    track["id"],
+                    row["id"],
+                    Path(row["name"]).stem,
+                    float(clip["start"]),
+                    row["duration"],
+                ),
+            )
+            placed += 1
+
+    _set_task(
+        task_id,
+        status="done",
+        progress=1.0,
+        message="分离完成",
+        result={"assets": new_assets, "placed": placed, "mode": "tracks"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# UVR（audio-separator，可选运行环境 .venv-uvr）
+# ---------------------------------------------------------------------------
+
+UVR_MODELS = [
+    {"id": "UVR-MDX-NET-Inst_HQ_3.onnx", "label": "MDX Inst HQ3 · 人声/伴奏"},
+    {"id": "UVR-MDX-NET-Voc_FT.onnx", "label": "MDX Voc FT · 人声/伴奏"},
+    {"id": "Kim_Vocal_2.onnx", "label": "Kim Vocal 2 · 人声/伴奏"},
+    {"id": "UVR-MDX-NET-Inst_HQ_4.onnx", "label": "MDX Inst HQ4 · 人声/伴奏"},
+    {"id": "model_bs_roformer_ep_317_sdr_12.9755.ckpt", "label": "BS-RoFormer · 人声/伴奏"},
+    {"id": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt", "label": "Mel-Band RoFormer · 人声/伴奏"},
+    {"id": "denoise_mel_band_roformer_aufr33_sdr_27.9959.ckpt", "label": "AI 降噪 · 干声/噪声"},
+    {"id": "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt", "label": "AI 去混响 · 干声/混响"},
+]
+
+UVR_STEM_RULES = (
+    ("vocals", "人声", ("vocal", "voice", "speech")),
+    ("instrumental", "伴奏", ("instrumental", "instrument", "accompaniment", "karaoke")),
+    ("noreverb", "干声", ("noreverb",)),
+    ("reverb", "混响", ("reverb",)),
+    ("dry", "干声", ("dry",)),
+    ("drums", "鼓", ("drum",)),
+    ("bass", "贝斯", ("bass",)),
+    ("piano", "钢琴", ("piano",)),
+    ("guitar", "吉他", ("guitar",)),
+    ("other", "其他", ("other",)),
+)
+
+UVR_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
+
+
+def uvr_paths() -> tuple[Path, Path, Path]:
+    root = BASE_DIR / ".venv-uvr"
+    python_env = os.environ.get("MUSICX_UVR_PYTHON")
+    if python_env:
+        python = Path(python_env)
+    else:
+        python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    models_env = os.environ.get("MUSICX_UVR_MODELS")
+    models = Path(models_env) if models_env else DATA_DIR / "uvr_models"
+    return python, models, BASE_DIR / "uvr_runner.py"
+
+
+def uvr_model_info(models_dir: Path) -> list[dict]:
+    return [
+        {
+            "id": spec["id"],
+            "label": spec["label"],
+            "cached": (models_dir / spec["id"]).exists(),
+        }
+        for spec in UVR_MODELS
+    ]
+
+
+def check_uvr(force: bool = False) -> dict:
+    """检测 audio-separator 运行环境，结果缓存两分钟。"""
+    now = time.time()
+    cached = UVR_CACHE["status"]
+    if not force and cached is not None and now - float(UVR_CACHE["checked_at"]) < 120:
+        return cached  # type: ignore[return-value]
+
+    python, models, runner = uvr_paths()
+    status = {
+        "available": False,
+        "python": str(python),
+        "version": "",
+        "device": "CPU",
+        "error": "",
+        "models": uvr_model_info(models),
+    }
+    if not python.exists() or not runner.exists():
+        status["error"] = (
+            "UVR 为可选引擎，未找到 .venv-uvr；"
+            "安装 audio-separator 后可启用（不影响 Demucs）"
+        )
+    else:
+        code = "import importlib.metadata as m; print(m.version('audio-separator'))"
+        try:
+            result = subprocess.run(
+                [str(python), "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                status["available"] = True
+                status["version"] = result.stdout.strip().splitlines()[-1]
+            else:
+                tail = result.stderr.strip().splitlines()
+                status["error"] = "audio-separator 未安装：" + (
+                    tail[-1] if tail else "导入失败"
+                )
+        except Exception as exc:  # noqa: BLE001
+            status["error"] = f"UVR 运行环境检测失败：{exc}"
+
+    UVR_CACHE["checked_at"] = now
+    UVR_CACHE["status"] = status
+    return status
+
+
+def uvr_stem_for(path: Path) -> tuple[str, str]:
+    name = path.stem.lower()
+    for stem, label, keywords in UVR_STEM_RULES:
+        if any(keyword in name for keyword in keywords):
+            return stem, label
+    return "other", "其他"
+
+
+def _uvr_worker(
+    task_id: str,
+    clip: sqlite3.Row,
+    asset: sqlite3.Row,
+    model: str,
+    mode: str,
+    place: bool,
+) -> None:
+    try:
+        python, models_dir, runner = uvr_paths()
+        output_root = EXPORT_DIR / "separate" / task_id
+        output_root.mkdir(parents=True, exist_ok=True)
+        models_dir.mkdir(parents=True, exist_ok=True)
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        env["TORCH_HOME"] = str(models_dir)
+
+        args = [
+            str(python), str(runner),
+            "--model", model,
+            "--input", asset["path"],
+            "--output", str(output_root),
+            "--models", str(models_dir),
+        ]
+        _set_task(task_id, status="running", message="正在加载 UVR 模型（首次会下载）…")
+
+        process = subprocess.Popen(
+            args,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        assert process.stdout is not None
+        outputs: list[str] = []
+        for raw in process.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("RESULT:"):
+                try:
+                    outputs = json.loads(line[len("RESULT:"):])
+                except json.JSONDecodeError:
+                    outputs = []
+                continue
+            match = re.search(r"(\d+)%", line)
+            if match:
+                _set_task(
+                    task_id,
+                    progress=min(0.97, int(match.group(1)) / 100.0),
+                    message="正在分离音轨…",
+                )
+            with TASK_LOCK:
+                task = TASKS.get(task_id)
+                if task is not None:
+                    task["log"] = (task["log"] + "\n" + line)[-4000:]
+
+        process.wait()
+        if process.returncode != 0:
+            with TASK_LOCK:
+                task = TASKS.get(task_id) or {}
+            tail = str(task.get("log", "")).strip().splitlines()
+            raise RuntimeError(tail[-1] if tail else "audio-separator 执行失败")
+
+        files = [Path(item) for item in outputs if Path(item).exists()]
+        if not files:
+            files = sorted(output_root.rglob("*.wav"))
+        if not files:
+            raise RuntimeError("UVR 没有生成音轨")
+
+        found: list[tuple[str, str, Path]] = []
+        used: set[str] = set()
+        for path in files:
+            stem, label = uvr_stem_for(path)
+            if stem in used:
+                stem = f"{stem}_{len(found) + 1}"
+            used.add(stem)
+            found.append((stem, label, path))
+
+        _finish_separation(task_id, clip, asset, found, mode, place)
     except Exception as exc:  # noqa: BLE001
         _set_task(task_id, status="error", message=str(exc)[:400])
     finally:
@@ -2042,7 +2252,7 @@ def api_engines():
         "ffmpeg": check_ffmpeg(),
         "demucs": check_demucs(),
         "rubberband": {"available": has_filter("rubberband")},
-        "uvr": {"available": False, "error": "UVR 模型适配将在后续接入"},
+        "uvr": check_uvr(),
     })
 
 
@@ -2056,8 +2266,13 @@ def api_separate():
     if asset is None:
         return json_error("片段引用的素材不存在", 404)
 
-    model = str(data.get("model") or "htdemucs")
-    if model not in {spec["id"] for spec in DEMUCS_MODELS}:
+    engine = "uvr" if str(data.get("engine") or "").lower() == "uvr" else "demucs"
+    default_model = UVR_MODELS[0]["id"] if engine == "uvr" and UVR_MODELS else "htdemucs"
+    model = str(data.get("model") or default_model)
+    allowed_models = {
+        spec["id"] for spec in (UVR_MODELS if engine == "uvr" else DEMUCS_MODELS)
+    }
+    if model not in allowed_models:
         return json_error("不支持的分离模型")
     device = "cuda" if str(data.get("device") or "").lower() == "cuda" else "cpu"
     mode = "remix" if str(data.get("mode") or "").lower() == "remix" else "tracks"
@@ -2065,12 +2280,18 @@ def api_separate():
     if not SEPARATE_LOCK.acquire(blocking=False):
         return json_error("已有分离任务在运行，请稍候", 409)
 
-    status = check_demucs()
-    if not status.get("available"):
-        SEPARATE_LOCK.release()
-        return json_error("Demucs 不可用：" + str(status.get("error") or "环境未就绪"), 400)
-    if device == "cuda" and not status.get("cuda"):
-        device = "cpu"
+    if engine == "uvr":
+        status = check_uvr()
+        if not status.get("available"):
+            SEPARATE_LOCK.release()
+            return json_error("UVR 不可用：" + str(status.get("error") or "环境未就绪"), 400)
+    else:
+        status = check_demucs()
+        if not status.get("available"):
+            SEPARATE_LOCK.release()
+            return json_error("Demucs 不可用：" + str(status.get("error") or "环境未就绪"), 400)
+        if device == "cuda" and not status.get("cuda"):
+            device = "cpu"
 
     task_id = uuid.uuid4().hex
     with TASK_LOCK:
@@ -2084,11 +2305,18 @@ def api_separate():
         }
 
     try:
-        thread = threading.Thread(
-            target=_separation_worker,
-            args=(task_id, clip, asset, model, device, bool(data.get("place", True)), mode),
-            daemon=True,
-        )
+        if engine == "uvr":
+            thread = threading.Thread(
+                target=_uvr_worker,
+                args=(task_id, clip, asset, model, mode, bool(data.get("place", True))),
+                daemon=True,
+            )
+        else:
+            thread = threading.Thread(
+                target=_separation_worker,
+                args=(task_id, clip, asset, model, device, bool(data.get("place", True)), mode),
+                daemon=True,
+            )
         thread.start()
     except Exception as exc:  # noqa: BLE001
         SEPARATE_LOCK.release()
