@@ -2929,6 +2929,60 @@ def api_spectral_repair(clip_id: str):
         return json_error(str(exc), 500)
 
 
+def stretch_chain(factor: float) -> list[str]:
+    """factor 为时长倍率（2 表示拉长到两倍），内部换算成 1/factor 的 atempo 串联。"""
+    steps: list[str] = []
+    remaining = 1.0 / factor
+    while remaining > 2.0:
+        steps.append("atempo=2.0")
+        remaining /= 2.0
+    while remaining < 0.5:
+        steps.append("atempo=0.5")
+        remaining /= 0.5
+    if abs(remaining - 1.0) > 0.001:
+        steps.append(f"atempo={remaining:.5f}")
+    return steps
+
+
+@app.post("/api/clips/stretch")
+def api_stretch_clips():
+    """按比例伸缩片段时长，使用 atempo 保持音高。"""
+    data = request.get_json(silent=True) or {}
+    clip_ids = data.get("clip_ids")
+    if not isinstance(clip_ids, list) or not clip_ids:
+        return json_error("请选择要伸缩的片段")
+    try:
+        factor = float(data.get("factor"))
+    except (TypeError, ValueError):
+        return json_error("伸缩比例不合法")
+    if not 0.25 <= factor <= 4.0:
+        return json_error("伸缩比例需在 25%–400% 之间")
+    chain = stretch_chain(factor)
+    if not chain:
+        return json_error("伸缩比例没有变化")
+
+    label = f"伸缩{round(factor * 100)}"
+    results: list[dict] = []
+    failures: list[dict] = []
+    for raw_id in clip_ids:
+        clip_id = str(raw_id)
+        clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+        if clip is None:
+            failures.append({"clip_id": clip_id, "error": "片段不存在"})
+            continue
+        try:
+            item = process_clip_chain(clip, chain, label)
+            item["clip_id"] = clip_id
+            results.append(item)
+        except (LookupError, RuntimeError) as exc:
+            failures.append({"clip_id": clip_id, "error": str(exc)})
+
+    if not results:
+        message = failures[0]["error"] if failures else "没有可伸缩的片段"
+        return json_error(message, 500)
+    return jsonify({"results": results, "failures": failures})
+
+
 @app.post("/api/clips/process-batch")
 def api_process_batch():
     data = request.get_json(silent=True) or {}

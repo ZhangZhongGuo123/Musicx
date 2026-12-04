@@ -123,6 +123,12 @@ export const api = {
     body: JSON.stringify(region),
   }),
 
+  stretchClips: (clipIds, factor) => request("/api/clips/stretch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clip_ids: clipIds, factor }),
+  }),
+
   getFavorites: () => request("/api/favorites"),
 
   createFavorite: (name, steps) => request("/api/favorites", {

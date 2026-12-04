@@ -2045,6 +2045,47 @@ async function duplicateSelection() {
   }
 }
 
+async function stretchSelection() {
+  const clips = selectedClips();
+  if (!clips.length) {
+    setStatus("先选中片段", "warn");
+    return;
+  }
+  const input = window.prompt(
+    `伸缩比例（%，100 为原始长度，范围 25–400，保持音高）`,
+    "100",
+  );
+  if (input === null) return;
+  const percent = Number(input);
+  if (!Number.isFinite(percent) || percent < 25 || percent > 400) {
+    setStatus("请输入 25–400 之间的伸缩比例", "warn");
+    return;
+  }
+  const factor = percent / 100;
+  if (Math.abs(factor - 1) < 0.001) {
+    setStatus("伸缩比例没有变化", "warn");
+    return;
+  }
+
+  setStatus(`正在伸缩 ${clips.length} 个片段…`);
+  try {
+    const result = await api.stretchClips(clips.map((clip) => clip.id), factor);
+    await refreshAfterEdit();
+    const okCount = result.results.length;
+    const failCount = result.failures.length;
+    if (failCount) {
+      setStatus(
+        `伸缩完成：成功 ${okCount} 个，失败 ${failCount} 个（${result.failures[0].error}）`,
+        "warn",
+      );
+    } else {
+      setStatus(`伸缩完成：${okCount} 个片段（${percent}%）`, "ok");
+    }
+  } catch (error) {
+    setStatus(`伸缩失败：${error.message}`, "error");
+  }
+}
+
 async function addEnvelopePoint(clip, trackIndex, x, y) {
   const length = clip.src_out - clip.src_in;
   const time = clamp(timeline.xToTime(x) - clip.start, 0, length);
@@ -2840,6 +2881,8 @@ canvas.addEventListener("contextmenu", (event) => {
       { label: "复制", action: copySelection },
       { label: "粘贴到播放头", action: pasteClipboard },
       { label: "重复", action: duplicateSelection },
+      { separator: true },
+      { label: "伸缩（保持音高）…", action: stretchSelection },
       { separator: true },
       {
         label: `删除${state.selectedIds.size > 1 ? `选中的 ${state.selectedIds.size} 个` : ""}片段`,
