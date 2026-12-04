@@ -22,6 +22,19 @@
         <button id="btnStop" class="icon-btn" title="停止">■</button>
         <button id="btnLoop" class="chip" title="循环播放（L）">循环</button>
         <div class="timecode" id="timecode">00:00.000 / 00:00.000</div>
+        <div class="tempo">
+          <label class="tempo-item" title="每分钟拍数">
+            <span>BPM</span>
+            <input id="bpmInput" class="tempo-input" type="number" min="20" max="300" step="1" value="120">
+          </label>
+          <select id="timeSigSelect" class="tempo-sig" title="拍号">
+            <option value="4/4">4/4</option>
+            <option value="3/4">3/4</option>
+            <option value="6/8">6/8</option>
+            <option value="5/4">5/4</option>
+          </select>
+          <button id="btnSnap" class="chip" title="吸附到节拍网格">网格</button>
+        </div>
       </div>
 
       <div class="top-actions">

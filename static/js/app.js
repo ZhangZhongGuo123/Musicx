@@ -21,6 +21,9 @@ const state = {
   viewDuration: 30,
   loop: false,
   marquee: null,
+  bpm: 120,
+  timeSig: "4/4",
+  snapGrid: false,
 };
 
 const player = new Player();
@@ -313,8 +316,16 @@ function snapStep() {
 }
 
 function snapTime(value) {
-  const step = snapStep();
-  let result = Math.round(value / step) * step;
+  let result = value;
+  if (state.snapGrid) {
+    const beat = 60 / (state.bpm || 120);
+    const beatsPerBar = parseInt(String(state.timeSig || "4/4"), 10) || 4;
+    const grid = beat * state.pxPerSec >= 18 ? beat : beat * beatsPerBar;
+    result = Math.round(value / grid) * grid;
+  } else {
+    const step = snapStep();
+    result = Math.round(value / step) * step;
+  }
   if (Math.abs((value - state.playhead) * state.pxPerSec) < 6) {
     result = state.playhead;
   }
@@ -369,6 +380,19 @@ function applyProject(data, options = {}) {
   state.assets = data.assets;
   state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
   state.tracks = data.tracks;
+
+  const project = data.project || {};
+  state.bpm = Number(project.bpm) || 120;
+  state.timeSig = project.time_sig || "4/4";
+  const bpmInput = $("bpmInput");
+  if (bpmInput && document.activeElement !== bpmInput) {
+    bpmInput.value = String(state.bpm);
+  }
+  const timeSigSelect = $("timeSigSelect");
+  if (timeSigSelect && document.activeElement !== timeSigSelect) {
+    timeSigSelect.value = state.timeSig;
+  }
+  $("btnSnap").classList.toggle("active", state.snapGrid);
 
   state.selectedIds = new Set(
     [...state.selectedIds].filter((id) => findClip(id))
@@ -826,6 +850,19 @@ function updateEngineList() {
     ffItem.querySelector(".engine-desc").textContent = ffmpeg.available
       ? (ffmpeg.version || "FFmpeg")
       : (ffmpeg.error || "请安装 FFmpeg 并加入 PATH");
+
+    const info = ffItem.querySelector(".engine-info");
+    let hint = info.querySelector(".engine-hint");
+    if (ffmpeg.available) {
+      if (hint) hint.remove();
+    } else {
+      if (!hint) {
+        hint = document.createElement("div");
+        hint.className = "engine-hint";
+        info.appendChild(hint);
+      }
+      hint.textContent = `安装：${ffmpeg.install || "ffmpeg"}`;
+    }
   }
 
   const status = enginesStatus.demucs || {};
@@ -1985,6 +2022,39 @@ $("btnLoop").addEventListener("click", () => {
   state.loop = !state.loop;
   $("btnLoop").classList.toggle("active", state.loop);
   setStatus(state.loop ? "循环播放已开启" : "循环播放已关闭");
+});
+
+async function saveProjectTempo(patch, message) {
+  try {
+    await api.updateProject(state.activeProjectId, patch);
+    await syncProject({ preserveView: true });
+    setStatus(message);
+  } catch (error) {
+    setStatus(`节拍设置失败：${error.message}`, "error");
+    await syncProject({ preserveView: true });
+  }
+}
+
+$("bpmInput").addEventListener("change", (event) => {
+  const raw = Number(event.target.value);
+  const bpm = clamp(Number.isFinite(raw) ? Math.round(raw) : 120, 20, 300);
+  event.target.value = String(bpm);
+  state.bpm = bpm;
+  draw();
+  saveProjectTempo({ bpm }, `BPM 已设为 ${bpm}`);
+});
+
+$("timeSigSelect").addEventListener("change", (event) => {
+  state.timeSig = event.target.value;
+  draw();
+  saveProjectTempo({ time_sig: state.timeSig }, `拍号已设为 ${state.timeSig}`);
+});
+
+$("btnSnap").addEventListener("click", () => {
+  state.snapGrid = !state.snapGrid;
+  $("btnSnap").classList.toggle("active", state.snapGrid);
+  draw();
+  setStatus(state.snapGrid ? "已开启节拍网格与吸附" : "已关闭节拍网格");
 });
 
 $("btnSplit").addEventListener("click", splitSelected);

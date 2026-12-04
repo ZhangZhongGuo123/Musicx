@@ -134,6 +134,65 @@ input {
   margin-left: auto;
 }
 
+/* 节拍 / 拍号 */
+.tempo {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding-left: 10px;
+  border-left: 1px solid var(--border);
+}
+
+.tempo-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 9px;
+  letter-spacing: 0.6px;
+  color: var(--muted-2);
+}
+
+.tempo-input {
+  width: 48px;
+  height: 24px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 11px;
+  text-align: center;
+  outline: none;
+  -moz-appearance: textfield;
+}
+
+.tempo-input::-webkit-outer-spin-button,
+.tempo-input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.tempo-input:focus {
+  border-color: var(--accent-line);
+}
+
+.tempo-sig {
+  height: 24px;
+  padding: 0 4px 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 10.5px;
+  outline: none;
+}
+
+.tempo-sig:focus {
+  border-color: var(--accent-line);
+}
+
 .top-actions {
   display: flex;
   align-items: center;
@@ -402,6 +461,14 @@ main {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.engine-hint {
+  margin-top: 3px;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 9.5px;
+  color: var(--warn);
+  user-select: all;
 }
 
 .engine-state {

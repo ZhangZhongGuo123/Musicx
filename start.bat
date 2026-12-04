@@ -10,6 +10,12 @@ if not exist ".venv\Scripts\python.exe" (
 echo [Musicx] 安装依赖...
 ".venv\Scripts\python.exe" -m pip install -q --disable-pip-version-check -r requirements.txt || goto :error
 
+where ffmpeg >nul 2>nul
+if errorlevel 1 (
+  echo [Musicx] 未检测到 FFmpeg，导入、波形、试听和导出都需要它。
+  echo [Musicx] 安装命令：winget install Gyan.FFmpeg
+)
+
 echo [Musicx] 启动服务...
 ".venv\Scripts\python.exe" app.py %*
 goto :eof

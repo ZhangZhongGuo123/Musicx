@@ -2,15 +2,7 @@
 export const RULER_H = 28;
 export const TRACK_H = 72;
 
-const TICK_STEPS = [0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
-
-function pickStep(pxPerSec, minPixels) {
-  for (const step of TICK_STEPS) {
-    if (step * pxPerSec >= minPixels) return step;
-  }
-  return TICK_STEPS[TICK_STEPS.length - 1];
-}
 
 function roundRect(ctx, x, y, width, height, radius) {
   const r = Math.max(0, Math.min(radius, Math.abs(width) / 2, Math.abs(height) / 2));
@@ -21,16 +13,6 @@ function roundRect(ctx, x, y, width, height, radius) {
   ctx.arcTo(x, y + height, x, y, r);
   ctx.arcTo(x, y, x + width, y, r);
   ctx.closePath();
-}
-
-function formatTick(seconds, showMillis) {
-  const safe = Math.max(0, seconds);
-  const minutes = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
-  const label = `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-  if (!showMillis) return label;
-  const millis = Math.floor((safe - Math.floor(safe)) * 1000);
-  return `${label}.${String(millis).padStart(3, "0")}`;
 }
 
 export class Timeline {
@@ -113,25 +95,46 @@ export class Timeline {
       ctx.stroke();
     });
 
-    // 网格与刻度
-    const major = pickStep(pxPerSec, 68);
-    const minor = pickStep(pxPerSec, 9);
+    // 节拍网格（按 BPM 与拍号计算小节，Cubase 风格）
+    const bpm = Math.max(20, Math.min(300, Number(state.bpm) || 120));
+    const beatsPerBar = Math.max(1, parseInt(String(state.timeSig || "4/4"), 10) || 4);
+    const secondsPerBeat = 60 / bpm;
+    const secondsPerBar = secondsPerBeat * beatsPerBar;
+    const beatPx = secondsPerBeat * pxPerSec;
+    const barPx = secondsPerBar * pxPerSec;
+    const showBeats = Boolean(state.snapGrid) && beatPx >= 12;
+    const showBeatLabels = showBeats && beatPx >= 46;
+    const gridBarStep = barPx >= 14 ? 1 : Math.ceil(14 / Math.max(barPx, 1e-6));
+    let labelBarStep = barPx >= 56 ? 1 : Math.ceil(56 / Math.max(barPx, 1e-6));
+    labelBarStep = Math.ceil(labelBarStep / gridBarStep) * gridBarStep;
+
     const startTime = this.xToTime(0);
     const endTime = this.xToTime(width);
-    const firstIndex = Math.floor(startTime / minor);
-    const lastIndex = Math.ceil(endTime / minor);
+    const firstBar = Math.max(0, Math.floor(startTime / secondsPerBar));
+    const lastBar = Math.ceil(endTime / secondsPerBar);
 
-    for (let i = firstIndex; i <= lastIndex; i += 1) {
-      const seconds = i * minor;
-      if (seconds < 0) continue;
-      const x = Math.round(this.timeToX(seconds)) + 0.5;
-      if (x < 0 || x > width) continue;
-      const isMajor = Math.abs(seconds / major - Math.round(seconds / major)) < 1e-6;
-      ctx.strokeStyle = isMajor ? "#232b30" : "#191f23";
-      ctx.beginPath();
-      ctx.moveTo(x, RULER_H);
-      ctx.lineTo(x, height);
-      ctx.stroke();
+    if (state.snapGrid) {
+      for (let bar = firstBar; bar <= lastBar; bar += gridBarStep) {
+        const barStart = bar * secondsPerBar;
+        const barX = Math.round(this.timeToX(barStart)) + 0.5;
+        if (barX >= 0 && barX <= width) {
+          ctx.strokeStyle = "#232b30";
+          ctx.beginPath();
+          ctx.moveTo(barX, RULER_H);
+          ctx.lineTo(barX, height);
+          ctx.stroke();
+        }
+        if (!showBeats) continue;
+        for (let beat = 1; beat < beatsPerBar; beat += 1) {
+          const x = Math.round(this.timeToX(barStart + beat * secondsPerBeat)) + 0.5;
+          if (x < 0 || x > width) continue;
+          ctx.strokeStyle = "#191f23";
+          ctx.beginPath();
+          ctx.moveTo(x, RULER_H);
+          ctx.lineTo(x, height);
+          ctx.stroke();
+        }
+      }
     }
 
     // 时间尺
@@ -145,20 +148,35 @@ export class Timeline {
 
     ctx.font = "10px ui-monospace, Consolas, monospace";
     ctx.textBaseline = "middle";
-    for (let i = firstIndex; i <= lastIndex; i += 1) {
-      const seconds = i * minor;
-      if (seconds < 0) continue;
-      const x = Math.round(this.timeToX(seconds)) + 0.5;
-      if (x < -50 || x > width + 50) continue;
-      const isMajor = Math.abs(seconds / major - Math.round(seconds / major)) < 1e-6;
-      ctx.strokeStyle = isMajor ? "#4a565e" : "#2c353b";
+    for (let bar = firstBar; bar <= lastBar; bar += 1) {
+      const barStart = bar * secondsPerBar;
+      const x = Math.round(this.timeToX(barStart)) + 0.5;
+      if (x < -40 || x > width + 40) continue;
+      const labeled = bar % labelBarStep === 0;
+      ctx.strokeStyle = labeled ? "#4a565e" : "#2c353b";
       ctx.beginPath();
-      ctx.moveTo(x, isMajor ? 8 : 18);
+      ctx.moveTo(x, labeled ? 6 : 14);
       ctx.lineTo(x, RULER_H - 1);
       ctx.stroke();
-      if (isMajor) {
+      if (labeled) {
         ctx.fillStyle = "#7d8a94";
-        ctx.fillText(formatTick(seconds, major < 1), x + 4, 8);
+        ctx.fillText(String(bar + 1), x + 4, 8);
+      }
+      if (!showBeats) continue;
+      for (let beat = 1; beat < beatsPerBar; beat += 1) {
+        const beatX = Math.round(this.timeToX(barStart + beat * secondsPerBeat)) + 0.5;
+        if (beatX < -20 || beatX > width + 20) continue;
+        ctx.strokeStyle = "#2c353b";
+        ctx.beginPath();
+        ctx.moveTo(beatX, 20);
+        ctx.lineTo(beatX, RULER_H - 1);
+        ctx.stroke();
+        if (showBeatLabels) {
+          ctx.fillStyle = "#55616a";
+          ctx.font = "9px ui-monospace, Consolas, monospace";
+          ctx.fillText(`${bar + 1}.${beat + 1}`, beatX + 3, 24);
+          ctx.font = "10px ui-monospace, Consolas, monospace";
+        }
       }
     }
 

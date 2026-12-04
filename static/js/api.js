@@ -31,6 +31,12 @@ export const api = {
     body: JSON.stringify({ name }),
   }),
 
+  updateProject: (id, patch) => request(`/api/projects/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  }),
+
   deleteProject: (id) => request(`/api/projects/${id}`, { method: "DELETE" }),
 
   cleanupTracks: (id) => request(`/api/projects/${id}/cleanup-tracks`, { method: "POST" }),

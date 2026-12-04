@@ -48,6 +48,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
+    bpm REAL NOT NULL DEFAULT 120,
+    time_sig TEXT NOT NULL DEFAULT '4/4',
     created_at TEXT NOT NULL
 );
 
@@ -141,6 +143,14 @@ def execute(sql: str, args: tuple = ()) -> None:
 def init_db() -> None:
     with closing(connect()) as conn, conn:
         conn.executescript(SCHEMA)
+        # 旧库迁移：补上节拍相关字段
+        columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
+        }
+        if "bpm" not in columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN bpm REAL NOT NULL DEFAULT 120")
+        if "time_sig" not in columns:
+            conn.execute("ALTER TABLE projects ADD COLUMN time_sig TEXT NOT NULL DEFAULT '4/4'")
         project = conn.execute("SELECT id FROM projects ORDER BY id LIMIT 1").fetchone()
         if project is None:
             cursor = conn.execute(
@@ -732,7 +742,12 @@ def project_state() -> dict:
     render = build_render()
     projects = query_all("SELECT id, name FROM projects ORDER BY id")
     return {
-        "project": {"id": project["id"], "name": project["name"]},
+        "project": {
+            "id": project["id"],
+            "name": project["name"],
+            "bpm": float(project["bpm"] or 120.0),
+            "time_sig": str(project["time_sig"] or "4/4"),
+        },
         "projects": [{"id": item["id"], "name": item["name"]} for item in projects],
         "active_project_id": project["id"],
         "assets": [serialize_asset(asset) for asset in assets],
@@ -796,12 +811,19 @@ def check_ffmpeg(force: bool = False) -> dict:
             + "；请安装 FFmpeg 并加入 PATH，"
             + "或用 MUSICX_FFMPEG / MUSICX_FFPROBE 指定可执行文件路径"
         )
+    if os.name == "nt":
+        install = "winget install Gyan.FFmpeg"
+    elif sys.platform == "darwin":
+        install = "brew install ffmpeg"
+    else:
+        install = "sudo apt install ffmpeg"
     status = {
         "available": available,
         "path": FFMPEG,
         "version": ffmpeg["version"],
         "ffprobe": ffprobe,
         "error": error,
+        "install": install,
     }
     FFMPEG_CACHE["checked_at"] = now
     FFMPEG_CACHE["status"] = status
@@ -1259,16 +1281,52 @@ def api_cleanup_tracks(project_id: int):
 
 
 @app.patch("/api/projects/<int:project_id>")
-def api_rename_project(project_id: int):
+def api_update_project(project_id: int):
     project = query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
     if project is None:
         return json_error("项目不存在", 404)
     data = request.get_json(silent=True) or {}
-    name = str(data.get("name") or "").strip()[:80]
-    if not name:
-        return json_error("项目名不能为空")
-    execute("UPDATE projects SET name = ? WHERE id = ?", (name, project_id))
-    return jsonify({"ok": True, "project": {"id": project_id, "name": name}})
+    updates: dict[str, object] = {}
+
+    if "name" in data:
+        name = str(data.get("name") or "").strip()[:80]
+        if not name:
+            return json_error("项目名不能为空")
+        updates["name"] = name
+
+    if "bpm" in data:
+        try:
+            bpm = float(data["bpm"])
+        except (TypeError, ValueError):
+            return json_error("BPM 格式不正确")
+        if not 20 <= bpm <= 300:
+            return json_error("BPM 需在 20 - 300 之间")
+        updates["bpm"] = round(bpm, 3)
+
+    if "time_sig" in data:
+        time_sig = str(data.get("time_sig") or "").strip()
+        if re.fullmatch(r"\d{1,2}/\d{1,2}", time_sig) is None:
+            return json_error("拍号格式应为 4/4 这样的形式")
+        updates["time_sig"] = time_sig
+
+    if not updates:
+        return json_error("没有需要更新的字段")
+
+    assignments = ", ".join(f"{key} = ?" for key in updates)
+    execute(
+        f"UPDATE projects SET {assignments} WHERE id = ?",
+        (*updates.values(), project_id),
+    )
+    row = query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    return jsonify({
+        "ok": True,
+        "project": {
+            "id": row["id"],
+            "name": row["name"],
+            "bpm": float(row["bpm"] or 120.0),
+            "time_sig": str(row["time_sig"] or "4/4"),
+        },
+    })
 
 
 @app.delete("/api/projects/<int:project_id>")
@@ -1833,6 +1891,7 @@ if __name__ == "__main__":
     status = check_ffmpeg()
     if not status["available"]:
         print(f"[Musicx] FFmpeg 不可用：{status['error']}", file=sys.stderr)
+        print(f"[Musicx] 安装命令：{status['install']}", file=sys.stderr)
         print("[Musicx] 导入、波形、试听和导出都会失败，请先安装 FFmpeg。", file=sys.stderr)
     port = int(os.environ.get("MUSICX_PORT") or os.environ.get("PORT") or 5000)
     print(f"[Musicx] 服务已启动：http://127.0.0.1:{port}")
