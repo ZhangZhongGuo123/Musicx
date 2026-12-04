@@ -7,6 +7,19 @@ const MIN_CLIP = 0.05;
 const MAX_ZOOM = 300000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
+const ICON_SPEAKER = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.2h2.3L8.6 3.6v8.8L5.3 9.8H3z" fill="currentColor"/><path d="M10.6 6.1a3 3 0 010 3.8" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>`;
+const ICON_SPEAKER_OFF = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.2h2.3L8.6 3.6v8.8L5.3 9.8H3z" fill="currentColor"/><path d="M10.4 6.2l3.2 3.2m0-3.2l-3.2 3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" fill="none"/></svg>`;
+const ICON_HEADPHONE = `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 9.2V8a5 5 0 0110 0v1.2" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/><rect x="2" y="8.8" width="3" height="4.4" rx="1.2" fill="currentColor"/><rect x="11" y="8.8" width="3" height="4.4" rx="1.2" fill="currentColor"/></svg>`;
+
+const EQ_BANDS = [
+  { key: "low", label: "60", freq: 60 },
+  { key: "lowmid", label: "250", freq: 250 },
+  { key: "mid", label: "1k", freq: 1000 },
+  { key: "highmid", label: "4k", freq: 4000 },
+  { key: "high", label: "12k", freq: 12000 },
+];
+const eqValues = { low: 0, lowmid: 0, mid: 0, highmid: 0, high: 0 };
+
 const state = {
   project: null,
   projects: [],
@@ -637,10 +650,11 @@ function renderTrackHeaders() {
       <div class="th-head">
         <span class="th-index">${String(index + 1).padStart(2, "0")}</span>
         <span class="th-name">${escapeHtml(track.name)}</span>
+        <button class="th-del" data-act="delete" title="删除轨道">×</button>
       </div>
       <div class="th-controls">
-        <button class="th-btn ${track.muted ? "on" : ""}" data-act="mute" title="静音">M</button>
-        <button class="th-btn ${track.solo ? "on" : ""}" data-act="solo" title="独奏">S</button>
+        <button class="th-btn ${track.muted ? "on" : ""}" data-act="mute" title="${track.muted ? "取消静音" : "静音"}">${track.muted ? ICON_SPEAKER_OFF : ICON_SPEAKER}</button>
+        <button class="th-btn ${track.solo ? "on" : ""}" data-act="solo" title="${track.solo ? "取消独奏" : "独奏"}">${ICON_HEADPHONE}</button>
         <input class="th-vol" type="range" min="0" max="1.5" step="0.01" value="${track.volume}" data-act="volume" title="音量">
       </div>
       <div class="th-meta">${track.clips.length} 个片段</div>
@@ -987,6 +1001,25 @@ function renderProcessor() {
   ensureRack();
   box.innerHTML = `
     <div class="fx-rack-head">
+      <span>均衡器 EQ</span>
+      <span class="diag-name">5 段</span>
+    </div>
+    <canvas id="eqCanvas" class="eq-canvas"></canvas>
+    <div class="eq-bands">
+      ${EQ_BANDS.map((band) => `
+        <div class="eq-band">
+          <span class="eq-value" data-eq-value="${band.key}">${formatDb(eqValues[band.key])}</span>
+          <input class="eq-slider" type="range" min="-12" max="12" step="0.5" value="${eqValues[band.key]}" data-eq-band="${band.key}" title="${band.label} Hz">
+          <span class="eq-label">${band.label}</span>
+        </div>
+      `).join("")}
+    </div>
+    <div class="eq-actions">
+      <button id="btnEqReset" class="mini">重置</button>
+      <button id="btnEqApply" class="primary block">应用均衡</button>
+    </div>
+    <div class="diag-divider"></div>
+    <div class="fx-rack-head">
       <span>效果机架</span>
       <div class="fx-head-actions">
         <button id="btnSaveFavorite" class="mini" title="把当前效果链保存为收藏">收藏</button>
@@ -1094,7 +1127,121 @@ function renderProcessor() {
   });
 
   $("btnApplyProcess").addEventListener("click", applyProcess);
+
+  drawEqCurve();
+  box.querySelectorAll("[data-eq-band]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const key = input.dataset.eqBand;
+      eqValues[key] = Number(input.value);
+      const valueEl = box.querySelector(`[data-eq-value="${key}"]`);
+      if (valueEl) valueEl.textContent = formatDb(eqValues[key]);
+      drawEqCurve();
+    });
+  });
+  $("btnEqReset").addEventListener("click", () => {
+    EQ_BANDS.forEach((band) => {
+      eqValues[band.key] = 0;
+    });
+    renderProcessor();
+  });
+  $("btnEqApply").addEventListener("click", applyEq);
   requestProcessPreview();
+}
+
+function formatDb(value) {
+  return `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
+}
+
+function drawEqCurve() {
+  const canvas = $("eqCanvas");
+  if (!canvas) return;
+  const dpr = window.devicePixelRatio || 1;
+  const width = canvas.clientWidth || 260;
+  const height = 90;
+  canvas.width = Math.round(width * dpr);
+  canvas.height = Math.round(height * dpr);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, width, height);
+
+  const pad = 6;
+  const fMin = 20;
+  const fMax = 20000;
+  const px = (freq) => pad + (Math.log(freq / fMin) / Math.log(fMax / fMin)) * (width - pad * 2);
+  const py = (db) => height / 2 - (db / 15) * (height / 2 - pad);
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.08)";
+  ctx.beginPath();
+  ctx.moveTo(pad, height / 2);
+  ctx.lineTo(width - pad, height / 2);
+  ctx.stroke();
+
+  ctx.beginPath();
+  const steps = 180;
+  for (let index = 0; index <= steps; index += 1) {
+    const freq = fMin * Math.pow(fMax / fMin, index / steps);
+    let gain = 0;
+    EQ_BANDS.forEach((band) => {
+      const octaves = Math.log2(freq / band.freq);
+      gain += eqValues[band.key] * Math.exp(-(octaves * octaves) / (2 * 0.75 * 0.75));
+    });
+    const x = px(freq);
+    const y = py(gain);
+    if (index === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+
+  EQ_BANDS.forEach((band) => {
+    const x = px(band.freq);
+    const y = py(eqValues[band.key]);
+    ctx.beginPath();
+    ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = "#fbbf24";
+    ctx.fill();
+  });
+}
+
+async function applyEq() {
+  const clips = selectedClips();
+  if (!clips.length) return;
+  if (!EQ_BANDS.some((band) => Math.abs(eqValues[band.key]) > 0.01)) {
+    setStatus("所有频段都是 0 dB，无需应用", "warn");
+    return;
+  }
+  const steps = [{ operation: "eq5", params: { ...eqValues } }];
+  const button = $("btnEqApply");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "处理中…";
+  }
+  setStatus(`正在应用均衡（${clips.length} 个片段）…`);
+  try {
+    if (clips.length === 1) {
+      const result = await api.processClip(clips[0].id, steps);
+      selectClip(clips[0].id);
+      await refreshAfterEdit();
+      setStatus(`均衡已应用：${result.asset.name}`, "ok");
+    } else {
+      const ids = clips.map((clip) => clip.id);
+      const result = await api.processBatch(ids, steps);
+      setSelection(ids, ids[0]);
+      await refreshAfterEdit();
+      const failed = result.failures.length;
+      setStatus(
+        failed
+          ? `均衡完成：成功 ${result.results.length} 个，失败 ${failed} 个`
+          : `均衡已应用到 ${result.results.length} 个片段`,
+        failed ? "warn" : "ok",
+      );
+    }
+    renderProcessor();
+  } catch (error) {
+    setStatus(`均衡处理失败：${error.message}`, "error");
+    renderProcessor();
+  }
 }
 
 function requestProcessPreview() {
@@ -2659,13 +2806,20 @@ async function loadDetailPeaks() {
 // 鼠标工具
 // ---------------------------------------------------------------------------
 
+function svgCursor(svg, x, y, fallback = "default") {
+  return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${x} ${y}, ${fallback}`;
+}
+
+const TOOL_CURSORS = {
+  razor: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><path d="M11 1v12" stroke="#22d3ee" stroke-width="2"/><path d="M7 13h8l-2.2 7.5h-3.6z" fill="#e6edf3" stroke="#000" stroke-width="0.8"/></svg>`, 11, 2, "crosshair"),
+  glue: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M6 9l3-3 5 5-3 3z" fill="#e6edf3" stroke="#000" stroke-width="0.8"/><path d="M10 13l3 3" stroke="#22d3ee" stroke-width="2"/><path d="M13 10l3 3" stroke="#22d3ee" stroke-width="2"/></svg>`, 10, 10, "copy"),
+  eraser: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M3 13l7-9 7 5-7 9z" fill="#e6edf3" stroke="#000" stroke-width="0.8"/><path d="M6.5 16.5h5" stroke="#f87171" stroke-width="2"/></svg>`, 4, 16, "crosshair"),
+  audition: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M2 7.5h4L12 3v14l-6-4.5H2z" fill="#22d3ee" stroke="#0e1113" stroke-width="1"/><path d="M14.5 7a4 4 0 010 6" stroke="#e6edf3" stroke-width="1.5" fill="none" stroke-linecap="round"/><path d="M16.5 5a7 7 0 010 10" stroke="#e6edf3" stroke-width="1.3" fill="none" stroke-linecap="round"/></svg>`, 3, 10, "pointer"),
+  zoom: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="#e6edf3" stroke-width="1.8"/><path d="M13 13l5 5" stroke="#e6edf3" stroke-width="2"/><path d="M6 8.5h5M8.5 6v5" stroke="#22d3ee" stroke-width="1.6"/></svg>`, 8, 8, "zoom-in"),
+};
+
 function toolCursor() {
-  if (state.tool === "razor") return "crosshair";
-  if (state.tool === "glue") return "copy";
-  if (state.tool === "eraser") return "crosshair";
-  if (state.tool === "zoom") return "zoom-in";
-  if (state.tool === "audition") return "pointer";
-  return "default";
+  return TOOL_CURSORS[state.tool] || "default";
 }
 
 function setTool(tool) {
@@ -3397,6 +3551,71 @@ $("fileInput").addEventListener("change", async (event) => {
 // 轨道头交互
 // ---------------------------------------------------------------------------
 
+async function addTrack() {
+  try {
+    await api.createTrack();
+    await syncProject({ preserveView: true });
+    setStatus("已添加轨道", "ok");
+  } catch (error) {
+    setStatus(`添加轨道失败：${error.message}`, "error");
+  }
+}
+
+async function removeTrackById(trackId) {
+  const track = state.tracks.find((item) => item.id === trackId);
+  if (!track) return;
+  const count = track.clips.length;
+  const message = count
+    ? `删除轨道「${track.name}」及其中 ${count} 个片段？`
+    : `删除轨道「${track.name}」？`;
+  if (!window.confirm(message)) return;
+  try {
+    await api.deleteTrack(trackId);
+    await syncProject({ preserveView: true });
+    setStatus(`已删除轨道「${track.name}」`, "ok");
+  } catch (error) {
+    setStatus(`删除轨道失败：${error.message}`, "error");
+  }
+}
+
+async function detectProjectBpm() {
+  let clip = findClip(state.selection);
+  if (!clip) {
+    let longest = null;
+    state.tracks.forEach((track) => {
+      track.clips.forEach((item) => {
+        const length = item.src_out - item.src_in;
+        if (!longest || length > longest.src_out - longest.src_in) longest = item;
+      });
+    });
+    clip = longest;
+  }
+  if (!clip) {
+    setStatus("时间线里没有可分析的音频", "warn");
+    return;
+  }
+  const button = $("btnDetectBpm");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "测速中…";
+  }
+  setStatus("正在检测 BPM…");
+  try {
+    const result = await api.detectBpm(clip.asset_id);
+    const bpm = Math.round(result.bpm);
+    await api.updateProject(state.activeProjectId, { bpm });
+    await syncProject({ preserveView: true });
+    setStatus(`检测完成：BPM ${result.bpm}（已应用到项目）`, "ok");
+  } catch (error) {
+    setStatus(`BPM 检测失败：${error.message}`, "error");
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "测速";
+    }
+  }
+}
+
 $("trackHeaders").addEventListener("click", async (event) => {
   const header = event.target.closest(".track-header");
   if (!header) return;
@@ -3407,6 +3626,10 @@ $("trackHeaders").addEventListener("click", async (event) => {
   const button = event.target.closest("button[data-act]");
   if (!button) return;
 
+  if (button.dataset.act === "delete") {
+    await removeTrackById(track.id);
+    return;
+  }
   if (button.dataset.act === "mute") {
     track.muted = !track.muted;
   } else if (button.dataset.act === "solo") {
@@ -3500,6 +3723,8 @@ $("btnSpectrum").addEventListener("click", () => {
 });
 
 $("btnSplit").addEventListener("click", splitSelected);
+$("btnAddTrack").addEventListener("click", addTrack);
+$("btnDetectBpm").addEventListener("click", detectProjectBpm);
 $("btnMarker").addEventListener("click", addMarker);
 $("btnDelete").addEventListener("click", deleteSelected);
 $("btnExport").addEventListener("click", exportProject);

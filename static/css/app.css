@@ -359,6 +359,20 @@ main {
 
 .sidebar.left {
   border-right: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.sidebar.left .panel:first-child {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.asset-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .sidebar.right {
@@ -738,10 +752,35 @@ main {
 }
 
 .th-name {
+  flex: 1;
   font-size: 11.5px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.th-del {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--muted-2);
+  font-size: 12px;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.track-header:hover .th-del {
+  opacity: 1;
+}
+
+.th-del:hover {
+  color: var(--danger);
+  background: rgba(248, 113, 113, 0.12);
 }
 
 .th-controls {
@@ -754,12 +793,21 @@ main {
   width: 22px;
   height: 19px;
   padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 10px;
   font-weight: 600;
   border-radius: 3px;
   border: 1px solid var(--border);
   background: var(--panel-2);
   color: var(--muted);
+}
+
+.th-btn svg {
+  width: 12px;
+  height: 12px;
+  display: block;
 }
 
 .th-btn.on {
@@ -1460,6 +1508,64 @@ main {
   border-radius: var(--radius);
   background: var(--panel-2);
   font-size: 10.5px;
+}
+
+.eq-canvas {
+  display: block;
+  width: 100%;
+  height: 90px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #0d1012;
+}
+
+.eq-bands {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.eq-band {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.eq-slider {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 18px;
+  height: 94px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.eq-value {
+  font-size: 9.5px;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+}
+
+.eq-label {
+  font-size: 9px;
+  color: var(--muted-2);
+}
+
+.eq-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.eq-actions .primary {
+  flex: 1;
 }
 
 .field-row {

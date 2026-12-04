@@ -97,6 +97,16 @@ export const api = {
     body: JSON.stringify(patch),
   }),
 
+  createTrack: (name) => request("/api/tracks", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  }),
+
+  deleteTrack: (id) => request(`/api/tracks/${id}`, { method: "DELETE" }),
+
+  detectBpm: (assetId) => request(`/api/assets/${assetId}/bpm`),
+
   getOperations: () => request("/api/operations"),
 
   previewProcess: (id, steps) => request(`/api/clips/${id}/process/preview`, {

@@ -789,6 +789,8 @@ def prepare_history():
         or (path.startswith("/api/clips/") and not path.endswith("/preview"))
         or path == "/api/markers"
         or path.startswith("/api/markers/")
+        or path == "/api/tracks"
+        or (path.startswith("/api/tracks/") and request.method == "DELETE")
     )
     if not editable:
         return None
@@ -3102,6 +3104,98 @@ def api_clip_frequency(clip_id: str):
     })
 
 
+@app.get("/api/assets/<asset_id>/bpm")
+def api_asset_bpm(asset_id: str):
+    """用能量通量自相关估计音频速度（BPM）。"""
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if asset is None:
+        return json_error("素材不存在", 404)
+
+    duration = float(asset["duration"] or 0)
+    limit = min(duration, 60.0) if duration > 0 else 30.0
+    rate = 22050
+    args = [
+        FFMPEG, "-v", "error",
+        "-t", f"{limit:.3f}",
+        "-i", asset["path"],
+        "-map", "0:a",
+        "-ac", "1", "-ar", str(rate),
+        "-f", "f32le", "-",
+    ]
+    result = subprocess.run(args, capture_output=True)
+    if result.returncode != 0 or not result.stdout:
+        return json_error("无法解码音频进行测速", 500)
+
+    samples = array("f")
+    samples.frombytes(result.stdout[: (len(result.stdout) // 4) * 4])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    if len(samples) < rate:
+        return json_error("音频太短，无法检测 BPM")
+
+    frame = 1024
+    hop = 512
+    energies: list[float] = []
+    index = 0
+    while index + frame <= len(samples):
+        total = 0.0
+        for value in samples[index: index + frame]:
+            total += value * value
+        energies.append(total / frame)
+        index += hop
+    if len(energies) < 32:
+        return json_error("音频太短，无法检测 BPM")
+
+    onset: list[float] = [0.0]
+    for position in range(1, len(energies)):
+        previous = math.log(energies[position - 1] + 1e-9)
+        current = math.log(energies[position] + 1e-9)
+        onset.append(max(0.0, current - previous))
+    smoothed = onset[:]
+    for position in range(1, len(onset) - 1):
+        smoothed[position] = (onset[position - 1] + onset[position] + onset[position + 1]) / 3.0
+
+    fps = rate / hop
+    lag_min = max(8, int(round(60.0 * fps / 190.0)))
+    lag_max = int(round(60.0 * fps / 60.0))
+    scores: dict[int, float] = {}
+    for lag in range(lag_min, lag_max + 1):
+        total = 0.0
+        for position in range(len(smoothed) - lag):
+            total += smoothed[position] * smoothed[position + lag]
+        scores[lag] = total / max(1, len(smoothed) - lag)
+
+    def score(lag: int) -> float:
+        return scores.get(lag, 0.0)
+
+    best_lag = max(scores, key=scores.get)
+    bpm = 60.0 * fps / best_lag
+    candidate = best_lag
+    # 修正常见的半速 / 倍速误判
+    if bpm < 90 and int(round(candidate / 2.0)) >= lag_min:
+        faster = int(round(candidate / 2.0))
+        if score(faster) >= 0.8 * score(candidate):
+            candidate = faster
+    elif bpm > 170 and candidate * 2 <= lag_max:
+        if score(candidate * 2) >= 0.9 * score(candidate):
+            candidate = candidate * 2
+
+    previous = score(candidate - 1)
+    current = score(candidate)
+    following = score(candidate + 1)
+    denominator = previous - 2.0 * current + following
+    refined = float(candidate)
+    if abs(denominator) > 1e-12:
+        refined += max(-0.5, min(0.5, 0.5 * (previous - following) / denominator))
+    detected = 60.0 * fps / refined
+    detected = max(40.0, min(220.0, detected))
+
+    return jsonify({
+        "bpm": round(detected, 1),
+        "analyzed_seconds": round(len(samples) / rate, 2),
+    })
+
+
 @app.get("/api/clips/<clip_id>/diagnose")
 def api_diagnose_clip(clip_id: str):
     """扫描片段范围的削波、静音、直流偏移等常见问题。"""
@@ -3477,6 +3571,46 @@ def api_patch_track(track_id: str):
         "muted": bool(row["muted"]),
         "solo": bool(row["solo"]),
     })
+
+
+@app.post("/api/tracks")
+def api_create_track():
+    """在当前项目末尾新增一条空白轨道。"""
+    project = active_project()
+    data = request.get_json(silent=True) or {}
+    rows = query_all("SELECT position FROM tracks WHERE project_id = ?", (project["id"],))
+    position = max((int(row["position"]) for row in rows), default=-1) + 1
+    name = str(data.get("name") or f"轨道 {len(rows) + 1}")[:80]
+    track_id = uuid.uuid4().hex
+    execute(
+        "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
+        "VALUES(?, ?, ?, ?, 1.0, 0, 0)",
+        (track_id, project["id"], name, position),
+    )
+    return jsonify({
+        "track": {
+            "id": track_id,
+            "name": name,
+            "position": position,
+            "volume": 1.0,
+            "muted": False,
+            "solo": False,
+        }
+    }), 201
+
+
+@app.delete("/api/tracks/<track_id>")
+def api_delete_track(track_id: str):
+    """删除轨道及其片段，素材保留在文件库中以便撤销或复用。"""
+    track = query_one("SELECT * FROM tracks WHERE id = ?", (track_id,))
+    if track is None:
+        return json_error("轨道不存在", 404)
+    clips = query_all("SELECT * FROM clips WHERE track_id = ?", (track_id,))
+    for clip in clips:
+        execute("DELETE FROM remixes WHERE clip_id = ?", (clip["id"],))
+    execute("DELETE FROM clips WHERE track_id = ?", (track_id,))
+    execute("DELETE FROM tracks WHERE id = ?", (track_id,))
+    return jsonify({"ok": True, "deleted_clips": len(clips)})
 
 
 @app.post("/api/export")
