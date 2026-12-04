@@ -900,6 +900,104 @@ main {
   font-size: 9.5px;
 }
 
+/* ---------------- 效果机架 ---------------- */
+
+.fx-rack-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.fx-item {
+  padding: 8px;
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+}
+
+.fx-item.bypassed {
+  opacity: 0.55;
+}
+
+.fx-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.fx-index {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.fx-head select {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 4px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: #0f1316;
+  color: var(--text);
+  font-size: 11px;
+  outline: none;
+}
+
+.fx-head select:focus {
+  border-color: var(--accent-line);
+}
+
+.fx-toggle,
+.fx-remove {
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.fx-toggle:hover,
+.fx-remove:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.fx-item.bypassed .fx-toggle {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.fx-remove {
+  width: 20px;
+  padding: 0;
+  border-radius: 50%;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.fx-item .op-desc {
+  margin: 0 0 6px;
+}
+
 .checkbox-row {
   display: flex;
   align-items: center;

@@ -48,8 +48,6 @@ let scrub = null;
 let tickGeneration = 0;
 let contextTarget = null;
 let operations = null;
-let currentOperation = null;
-const processParams = new Map();
 let processPreviewTimer = null;
 let enginesStatus = null;
 let enginesPromise = null;
@@ -819,6 +817,62 @@ async function ensureOperations() {
   return operations;
 }
 
+const effectRack = [];
+let fxSeq = 0;
+
+function defaultValues(operation) {
+  return Object.fromEntries(operation.params.map((param) => [param.key, param.default]));
+}
+
+function ensureRack() {
+  if (!operations || !operations.length) return;
+  if (!effectRack.length) {
+    effectRack.push({
+      id: `fx${++fxSeq}`,
+      operation: operations[0].id,
+      params: defaultValues(operations[0]),
+      bypass: false,
+    });
+  }
+  effectRack.forEach((step) => {
+    if (!operations.some((item) => item.id === step.operation)) {
+      step.operation = operations[0].id;
+      step.params = defaultValues(operations[0]);
+    }
+  });
+}
+
+function rackSteps() {
+  return effectRack.map((step) => ({
+    operation: step.operation,
+    params: step.params,
+    bypass: step.bypass,
+  }));
+}
+
+function rackOperationOptions(selectedId) {
+  const categoryOrder = ["音量", "动态", "均衡与滤波", "修复", "空间", "时间与音高"];
+  const categories = new Map();
+  operations.forEach((item) => {
+    const category = item.category || "其他";
+    if (!categories.has(category)) categories.set(category, []);
+    categories.get(category).push(item);
+  });
+  return [...categories.keys()]
+    .sort((a, b) => {
+      const ai = categoryOrder.indexOf(a);
+      const bi = categoryOrder.indexOf(b);
+      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
+    })
+    .map((category) => `
+      <optgroup label="${escapeHtml(category)}">
+        ${categories.get(category).map((item) => `
+          <option value="${item.id}" ${item.id === selectedId ? "selected" : ""}>${escapeHtml(item.label)}</option>
+        `).join("")}
+      </optgroup>
+    `).join("");
+}
+
 function renderProcessor() {
   const box = $("processor");
   const clip = findClip(state.selection);
@@ -836,67 +890,88 @@ function renderProcessor() {
     return;
   }
 
-  if (!currentOperation || !operations.some((item) => item.id === currentOperation)) {
-    currentOperation = operations[0].id;
-  }
-  const operation = operations.find((item) => item.id === currentOperation);
-  if (!processParams.has(operation.id)) {
-    processParams.set(operation.id, Object.fromEntries(
-      operation.params.map((param) => [param.key, param.default])
-    ));
-  }
-  const values = processParams.get(operation.id);
-  const categoryOrder = ["音量", "动态", "均衡与滤波", "修复", "空间", "时间与音高"];
-  const categories = new Map();
-  operations.forEach((item) => {
-    const category = item.category || "其他";
-    if (!categories.has(category)) categories.set(category, []);
-    categories.get(category).push(item);
-  });
-  const orderedCategories = [...categories.keys()].sort((a, b) => {
-    const ai = categoryOrder.indexOf(a);
-    const bi = categoryOrder.indexOf(b);
-    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
-  });
-  const operationOptions = orderedCategories.map((category) => `
-    <optgroup label="${escapeHtml(category)}">
-      ${categories.get(category).map((item) => `
-        <option value="${item.id}" ${item.id === operation.id ? "selected" : ""}>${escapeHtml(item.label)}</option>
-      `).join("")}
-    </optgroup>
-  `).join("");
-
+  ensureRack();
   box.innerHTML = `
-    <div class="field">
-      <label>处理方式</label>
-      <select id="opSelect">
-        ${operationOptions}
-      </select>
+    <div class="fx-rack-head">
+      <span>效果机架</span>
+      <button id="btnAddFx" class="mini">+ 添加效果</button>
     </div>
-    <div class="op-desc">${escapeHtml(operation.desc)}</div>
-    <div class="op-params">
-      ${operation.params.map((param) => `
-        <div class="field">
-          <label>${escapeHtml(param.label)}</label>
-          <input type="number" data-param="${param.key}" min="${param.min}" max="${param.max}" step="${param.step}" value="${values[param.key]}">
+    ${effectRack.map((step, index) => {
+      const operation = operations.find((item) => item.id === step.operation) || operations[0];
+      return `
+        <div class="fx-item ${step.bypass ? "bypassed" : ""}">
+          <div class="fx-head">
+            <span class="fx-index">${index + 1}</span>
+            <select data-fx-op="${step.id}">${rackOperationOptions(operation.id)}</select>
+            <button class="fx-toggle" data-fx-bypass="${step.id}" title="旁通此效果">${step.bypass ? "已旁通" : "旁通"}</button>
+            <button class="fx-remove" data-fx-remove="${step.id}" title="移除">×</button>
+          </div>
+          <div class="op-desc">${escapeHtml(operation.desc)}</div>
+          <div class="op-params">
+            ${operation.params.map((param) => `
+              <div class="field">
+                <label>${escapeHtml(param.label)}</label>
+                <input type="number" data-fx-param="${step.id}:${param.key}" min="${param.min}" max="${param.max}" step="${param.step}" value="${step.params[param.key]}">
+              </div>
+            `).join("")}
+          </div>
         </div>
-      `).join("")}
-    </div>
-    <button id="btnApplyProcess" class="primary block">应用处理</button>
+      `;
+    }).join("")}
+    <button id="btnApplyProcess" class="primary block">应用效果链</button>
     <pre id="processCommand" class="command mini-command">生成命令中…</pre>
   `;
 
-  $("opSelect").addEventListener("change", (event) => {
-    currentOperation = event.target.value;
+  $("btnAddFx").addEventListener("click", () => {
+    effectRack.push({
+      id: `fx${++fxSeq}`,
+      operation: operations[0].id,
+      params: defaultValues(operations[0]),
+      bypass: false,
+    });
     renderProcessor();
   });
 
-  box.querySelectorAll("input[data-param]").forEach((input) => {
+  box.querySelectorAll("[data-fx-op]").forEach((select) => {
+    select.addEventListener("change", () => {
+      const step = effectRack.find((item) => item.id === select.dataset.fxOp);
+      const operation = operations.find((item) => item.id === select.value);
+      if (!step || !operation) return;
+      step.operation = operation.id;
+      step.params = defaultValues(operation);
+      renderProcessor();
+    });
+  });
+
+  box.querySelectorAll("[data-fx-bypass]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const step = effectRack.find((item) => item.id === button.dataset.fxBypass);
+      if (!step) return;
+      step.bypass = !step.bypass;
+      renderProcessor();
+    });
+  });
+
+  box.querySelectorAll("[data-fx-remove]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const index = effectRack.findIndex((item) => item.id === button.dataset.fxRemove);
+      if (index >= 0) effectRack.splice(index, 1);
+      ensureRack();
+      renderProcessor();
+    });
+  });
+
+  box.querySelectorAll("[data-fx-param]").forEach((input) => {
     input.addEventListener("input", () => {
-      const spec = operation.params.find((param) => param.key === input.dataset.param);
+      const [stepId, key] = input.dataset.fxParam.split(":");
+      const step = effectRack.find((item) => item.id === stepId);
+      if (!step) return;
+      const operation = operations.find((item) => item.id === step.operation);
+      const spec = operation ? operation.params.find((param) => param.key === key) : null;
       let value = Number(input.value);
-      if (!Number.isFinite(value)) value = spec.default;
-      values[input.dataset.param] = clamp(value, spec.min, spec.max);
+      if (!Number.isFinite(value)) value = spec ? spec.default : 0;
+      if (spec) value = clamp(value, spec.min, spec.max);
+      step.params[key] = value;
       requestProcessPreview();
     });
   });
@@ -911,11 +986,7 @@ function requestProcessPreview() {
     const clip = findClip(state.selection);
     if (!clip) return;
     try {
-      const result = await api.previewProcess(
-        clip.id,
-        currentOperation,
-        processParams.get(currentOperation) || {}
-      );
+      const result = await api.previewProcess(clip.id, rackSteps());
       const preview = $("processCommand");
       if (preview) preview.textContent = result.command;
     } catch (error) {
@@ -927,7 +998,7 @@ function requestProcessPreview() {
 
 async function applyProcess() {
   const clip = findClip(state.selection);
-  if (!clip || !currentOperation) return;
+  if (!clip) return;
 
   const button = $("btnApplyProcess");
   if (button) {
@@ -937,7 +1008,7 @@ async function applyProcess() {
   setStatus("正在处理片段…");
 
   try {
-    const result = await api.processClip(clip.id, currentOperation, processParams.get(currentOperation) || {});
+    const result = await api.processClip(clip.id, rackSteps());
     selectClip(clip.id);
     await refreshAfterEdit();
     setStatus(`处理完成：${result.asset.name}（${result.elapsed}s）`, "ok");
@@ -1641,6 +1712,111 @@ async function deleteSelected() {
   }
 }
 
+const clipboard = { clips: [] };
+
+function copySelection() {
+  const clips = selectedClips();
+  if (!clips.length) {
+    setStatus("先选中片段", "warn");
+    return false;
+  }
+  const base = Math.min(...clips.map((clip) => clip.start));
+  clipboard.clips = clips.map((clip) => ({
+    asset_id: clip.asset_id,
+    name: clip.name,
+    trackIndex: Math.max(0, state.tracks.findIndex(
+      (track) => track.clips.some((item) => item.id === clip.id),
+    )),
+    offset: clip.start - base,
+    src_in: clip.src_in,
+    src_out: clip.src_out,
+    gain: clip.gain,
+    fade_in: clip.fade_in,
+    fade_out: clip.fade_out,
+  }));
+  setStatus(`已复制 ${clips.length} 个片段`);
+  return true;
+}
+
+async function cutSelection() {
+  if (!copySelection()) return;
+  await deleteSelected();
+  setStatus(`已剪切 ${clipboard.clips.length} 个片段`);
+}
+
+async function pasteClipboard() {
+  if (!clipboard.clips.length) {
+    setStatus("剪贴板为空", "warn");
+    return;
+  }
+  const ids = [];
+  try {
+    for (const item of clipboard.clips) {
+      const track = state.tracks[clamp(item.trackIndex, 0, state.tracks.length - 1)];
+      if (!track) continue;
+      const created = await api.createClip(
+        track.id,
+        item.asset_id,
+        state.playhead + item.offset,
+        {
+          name: item.name,
+          src_in: item.src_in,
+          src_out: item.src_out,
+          gain: item.gain,
+          fade_in: item.fade_in,
+          fade_out: item.fade_out,
+        },
+      );
+      ids.push(created.id);
+    }
+    if (!ids.length) return;
+    await refreshAfterEdit();
+    setSelection(ids, ids[0]);
+    renderInspector();
+    draw();
+    setStatus(`已粘贴 ${ids.length} 个片段`);
+  } catch (error) {
+    setStatus(`粘贴失败：${error.message}`, "error");
+  }
+}
+
+async function duplicateSelection() {
+  const clips = selectedClips();
+  if (!clips.length) {
+    setStatus("先选中片段", "warn");
+    return;
+  }
+  const ids = [];
+  try {
+    for (const clip of clips) {
+      const track = findTrackOfClip(clip.id);
+      if (!track) continue;
+      const created = await api.createClip(
+        track.id,
+        clip.asset_id,
+        clip.start + (clip.src_out - clip.src_in),
+        {
+          name: clip.name,
+          src_in: clip.src_in,
+          src_out: clip.src_out,
+          gain: clip.gain,
+          fade_in: clip.fade_in,
+          fade_out: clip.fade_out,
+        },
+      );
+      ids.push(created.id);
+    }
+    if (!ids.length) return;
+    await refreshAfterEdit();
+    setSelection(ids, ids[0]);
+    renderInspector();
+    draw();
+    setStatus(`已重复 ${ids.length} 个片段`);
+  } catch (error) {
+    setStatus(`重复失败：${error.message}`, "error");
+  }
+}
+
 async function glueClip(clip) {
   try {
     const result = await api.glueClip(clip.id);
@@ -2231,6 +2407,11 @@ canvas.addEventListener("contextmenu", (event) => {
       { label: "查看属性", action: () => document.querySelector('.tab[data-tab="inspect"]').click() },
       { label: "在播放头切割", action: splitSelected },
       { separator: true },
+      { label: "剪切", action: cutSelection },
+      { label: "复制", action: copySelection },
+      { label: "粘贴到播放头", action: pasteClipboard },
+      { label: "重复", action: duplicateSelection },
+      { separator: true },
       {
         label: `删除${state.selectedIds.size > 1 ? `选中的 ${state.selectedIds.size} 个` : ""}片段`,
         danger: true,
@@ -2240,6 +2421,7 @@ canvas.addEventListener("contextmenu", (event) => {
   } else {
     showContextMenu(event.clientX, event.clientY, [
       { label: "导入音频", action: () => $("fileInput").click() },
+      { label: "粘贴到播放头", action: pasteClipboard },
       { label: "全选片段", action: selectAllClips },
     ]);
   }
@@ -2598,6 +2780,26 @@ window.addEventListener("keydown", (event) => {
     if (combo === "y") {
       event.preventDefault();
       redoEdit();
+      return;
+    }
+    if (combo === "c") {
+      event.preventDefault();
+      copySelection();
+      return;
+    }
+    if (combo === "x") {
+      event.preventDefault();
+      cutSelection();
+      return;
+    }
+    if (combo === "v") {
+      event.preventDefault();
+      pasteClipboard();
+      return;
+    }
+    if (combo === "d") {
+      event.preventDefault();
+      duplicateSelection();
       return;
     }
   }

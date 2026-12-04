@@ -2190,11 +2190,25 @@ def api_create_clip():
         return json_error("轨道或素材不存在", 404)
 
     clip_id = uuid.uuid4().hex
-    start = max(0.0, float(data.get("start") or 0))
+    duration = float(asset["duration"])
+    try:
+        start = max(0.0, float(data.get("start") or 0))
+        src_in = max(0.0, min(float(data.get("src_in") or 0), duration))
+        src_out = min(max(src_in + 0.01, float(data.get("src_out") or duration)), duration)
+        gain_value = data.get("gain")
+        gain = min(4.0, max(0.0, float(1.0 if gain_value is None else gain_value)))
+        fade_in = max(0.0, float(data.get("fade_in") or 0))
+        fade_out = max(0.0, float(data.get("fade_out") or 0))
+    except (TypeError, ValueError):
+        return json_error("片段参数不合法")
+    name = str(data.get("name") or Path(asset["filename"]).stem)[:120]
     execute(
         "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, gain, fade_in, fade_out) "
-        "VALUES(?, ?, ?, ?, ?, 0, ?, 1, 0, 0)",
-        (clip_id, track["id"], asset["id"], Path(asset["filename"]).stem, start, asset["duration"]),
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            clip_id, track["id"], asset["id"], name, start,
+            src_in, src_out, gain, fade_in, fade_out,
+        ),
     )
     row = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
     return jsonify(serialize_clip(row)), 201
@@ -2406,6 +2420,20 @@ def api_operations():
     ])
 
 
+def build_chain(steps: list) -> list[str]:
+    """把效果机架的多步处理拼成一条 FFmpeg 滤镜链。"""
+    chain: list[str] = []
+    for step in steps:
+        if not isinstance(step, dict) or step.get("bypass"):
+            continue
+        operation = str(step.get("operation") or "")
+        if operation not in OPERATIONS:
+            raise ValueError("未知的处理方式")
+        values = resolve_params(operation, step.get("params") or {})
+        chain.extend(effect_chain(operation, values))
+    return chain
+
+
 @app.post("/api/clips/<clip_id>/process/preview")
 def api_process_preview(clip_id: str):
     clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
@@ -2413,10 +2441,13 @@ def api_process_preview(clip_id: str):
         return json_error("片段不存在", 404)
 
     data = request.get_json(silent=True) or {}
-    operation = str(data.get("operation") or "")
     try:
-        values = resolve_params(operation, data.get("params") or {})
-        chain = effect_chain(operation, values)
+        if isinstance(data.get("steps"), list):
+            chain = build_chain(data["steps"])
+        else:
+            operation = str(data.get("operation") or "")
+            values = resolve_params(operation, data.get("params") or {})
+            chain = effect_chain(operation, values)
         args = process_args(clip, chain, EXPORT_DIR / "process_preview.wav")
     except ValueError as exc:
         return json_error(str(exc))
@@ -2433,19 +2464,26 @@ def api_process_clip(clip_id: str):
         return json_error("片段引用的素材不存在", 404)
 
     data = request.get_json(silent=True) or {}
-    operation = str(data.get("operation") or "")
-    definition = OPERATIONS.get(operation)
-    if definition is None:
-        return json_error("未知的处理方式")
-
-    values = resolve_params(operation, data.get("params") or {})
-    chain = effect_chain(operation, values)
-    new_asset_id = uuid.uuid4().hex
-    output = ASSET_DIR / f"{new_asset_id}.wav"
     try:
-        args = process_args(clip, chain, output)
+        if isinstance(data.get("steps"), list):
+            if not data["steps"]:
+                return json_error("效果链是空的")
+            chain = build_chain(data["steps"])
+        else:
+            operation = str(data.get("operation") or "")
+            definition = OPERATIONS.get(operation)
+            if definition is None:
+                return json_error("未知的处理方式")
+            values = resolve_params(operation, data.get("params") or {})
+            chain = effect_chain(operation, values)
     except ValueError as exc:
         return json_error(str(exc))
+    if not chain:
+        return json_error("效果链没有可执行的处理（可能全部被旁通）")
+
+    new_asset_id = uuid.uuid4().hex
+    output = ASSET_DIR / f"{new_asset_id}.wav"
+    args = process_args(clip, chain, output)
 
     started = time.perf_counter()
     result = subprocess.run(args, capture_output=True, text=True)
@@ -2469,9 +2507,10 @@ def api_process_clip(clip_id: str):
         json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
     )
 
+    label = "效果链" if isinstance(data.get("steps"), list) else definition["label"]
     display_name = (
         f"{safe_file_stem(asset['filename'])}_"
-        f"{definition['label'].replace('/', '').replace(chr(92), '').replace(' ', '')}.wav"
+        f"{label.replace('/', '').replace(chr(92), '').replace(' ', '')}.wav"
     )
     execute(
         "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "

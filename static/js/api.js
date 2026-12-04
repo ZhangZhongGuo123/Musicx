@@ -51,10 +51,10 @@ export const api = {
     return request("/api/assets", { method: "POST", body: form });
   },
 
-  createClip: (trackId, assetId, start) => request("/api/clips", {
+  createClip: (trackId, assetId, start, extra = {}) => request("/api/clips", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ track_id: trackId, asset_id: assetId, start }),
+    body: JSON.stringify({ track_id: trackId, asset_id: assetId, start, ...extra }),
   }),
 
   patchClip: (id, patch) => request(`/api/clips/${id}`, {
@@ -85,16 +85,16 @@ export const api = {
 
   getOperations: () => request("/api/operations"),
 
-  previewProcess: (id, operation, params) => request(`/api/clips/${id}/process/preview`, {
+  previewProcess: (id, steps) => request(`/api/clips/${id}/process/preview`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ operation, params }),
+    body: JSON.stringify({ steps }),
   }),
 
-  processClip: (id, operation, params) => request(`/api/clips/${id}/process`, {
+  processClip: (id, steps) => request(`/api/clips/${id}/process`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ operation, params }),
+    body: JSON.stringify({ steps }),
   }),
 
   getEngines: () => request("/api/engines"),
