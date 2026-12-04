@@ -4,6 +4,15 @@ export const TRACK_H = 72;
 
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
+// 频谱视图：按素材缓存整段频谱图，绘制片段时按 src_in/src_out 裁切
+const spectrumCache = new Map();
+
+function spectrumWidth(asset) {
+  const duration = Number(asset && asset.duration) || 0;
+  const desired = Math.max(1024, Math.min(8192, Math.ceil(duration * 60)));
+  return Math.max(256, Math.round(desired / 256) * 256);
+}
+
 function roundRect(ctx, x, y, width, height, radius) {
   const r = Math.max(0, Math.min(radius, Math.abs(width) / 2, Math.abs(height) / 2));
   ctx.beginPath();
@@ -318,6 +327,27 @@ export class Timeline {
     }
   }
 
+  spectrumEntry(asset) {
+    if (!asset) return null;
+    const width = spectrumWidth(asset);
+    const key = `${asset.id}:${width}`;
+    let entry = spectrumCache.get(key);
+    if (!entry) {
+      const img = new Image();
+      entry = { img, loaded: false, failed: false };
+      img.onload = () => {
+        entry.loaded = true;
+        this.draw();
+      };
+      img.onerror = () => {
+        entry.failed = true;
+      };
+      img.src = `/api/assets/${asset.id}/spectrum?width=${width}&height=240`;
+      spectrumCache.set(key, entry);
+    }
+    return entry;
+  }
+
   drawClip(ctx, clip, trackTop, trackIndex, dim) {
     const state = this.state;
     const pxPerSec = state.pxPerSec;
@@ -340,12 +370,53 @@ export class Timeline {
     ctx.strokeStyle = selected ? "#22d3ee" : "#2b353b";
     ctx.stroke();
 
-    // 波形
+    // 波形 / 频谱
     const asset = state.assetMap.get(clip.asset_id);
     const detail = state.detailPeaks ? state.detailPeaks.get(clip.asset_id) : null;
     const coarse = asset && asset.peaks && asset.peaks.length;
     const fine = detail && detail.peaks && detail.peaks.length;
-    if (fine || coarse) {
+    const spectrum = state.spectralView ? this.spectrumEntry(asset) : null;
+    const spectrumReady = Boolean(spectrum && spectrum.loaded && Number(asset.duration) > 0);
+    if (spectrumReady) {
+      const duration = Number(asset.duration) || 0;
+      if (duration > 0) {
+        ctx.save();
+        roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
+        ctx.clip();
+
+        const img = spectrum.img;
+        const sx = clampX(
+          (clip.src_in / duration) * img.width,
+          0,
+          Math.max(0, img.width - 1),
+        );
+        const sw = Math.max(1, ((clip.src_out - clip.src_in) / duration) * img.width);
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(
+          img,
+          sx, 0, Math.min(sw, img.width - sx), img.height,
+          x0, top, x1 - x0, height,
+        );
+
+        // 淡入淡出示意
+        const fadeIn = Math.min(clip.fade_in || 0, length);
+        const fadeOut = Math.min(clip.fade_out || 0, length);
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
+        if (fadeIn > 0.01) {
+          ctx.beginPath();
+          ctx.moveTo(x0, top + height);
+          ctx.lineTo(x0 + fadeIn * pxPerSec, top);
+          ctx.stroke();
+        }
+        if (fadeOut > 0.01) {
+          ctx.beginPath();
+          ctx.moveTo(x1 - fadeOut * pxPerSec, top);
+          ctx.lineTo(x1, top + height);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+    } else if (fine || coarse) {
       ctx.save();
       roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
       ctx.clip();

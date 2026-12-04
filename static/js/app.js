@@ -26,6 +26,7 @@ const state = {
   bpm: 120,
   timeSig: "4/4",
   snapGrid: false,
+  spectralView: false,
   selectedAssetId: null,
   assetFilter: "",
   expandedAssets: new Set(),
@@ -3039,6 +3040,13 @@ $("btnSnap").addEventListener("click", () => {
   $("btnSnap").classList.toggle("active", state.snapGrid);
   draw();
   setStatus(state.snapGrid ? "已开启节拍网格与吸附" : "已关闭节拍网格");
+});
+
+$("btnSpectrum").addEventListener("click", () => {
+  state.spectralView = !state.spectralView;
+  $("btnSpectrum").classList.toggle("active", state.spectralView);
+  draw();
+  setStatus(state.spectralView ? "已切换到频谱视图" : "已切换到波形视图");
 });
 
 $("btnSplit").addEventListener("click", splitSelected);

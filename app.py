@@ -28,6 +28,7 @@ BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 ASSET_DIR = DATA_DIR / "assets"
 PEAK_DIR = DATA_DIR / "peaks"
+SPEC_DIR = DATA_DIR / "spectra"
 EXPORT_DIR = DATA_DIR / "derived"
 DB_PATH = DATA_DIR / "musicx.db"
 
@@ -67,7 +68,7 @@ def has_filter(name: str) -> bool:
 # 波形峰值分辨率：每秒采样多少个峰值点
 PEAKS_PER_SEC = 600
 
-for folder in (ASSET_DIR, PEAK_DIR, EXPORT_DIR):
+for folder in (ASSET_DIR, PEAK_DIR, SPEC_DIR, EXPORT_DIR):
     folder.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
@@ -619,6 +620,12 @@ def add_asset(path: Path, display_name: str, project_id: int, asset_id: str | No
     return serialize_asset(row)
 
 
+def delete_spectra(asset_id: str) -> None:
+    """清理素材对应的频谱缓存图片。"""
+    for file in SPEC_DIR.glob(f"{asset_id}_*.png"):
+        file.unlink(missing_ok=True)
+
+
 def delete_asset_if_unused(asset_id: str | None) -> None:
     """删除不再被片段或再平衡引用的中间混音素材。"""
     if not asset_id:
@@ -634,6 +641,7 @@ def delete_asset_if_unused(asset_id: str | None) -> None:
     if row["play_path"]:
         Path(row["play_path"]).unlink(missing_ok=True)
     (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
+    delete_spectra(asset_id)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
 
 
@@ -2240,6 +2248,7 @@ def api_delete_project(project_id: int):
         if asset["play_path"]:
             Path(asset["play_path"]).unlink(missing_ok=True)
         (PEAK_DIR / f"{asset['id']}.json").unlink(missing_ok=True)
+        delete_spectra(asset["id"])
     if active["id"] == project_id:
         remaining = query_one("SELECT * FROM projects ORDER BY id LIMIT 1")
         if remaining is None:
@@ -2312,6 +2321,42 @@ def api_asset_peaks(asset_id: str):
     return send_file(peak_path, mimetype="application/json")
 
 
+@app.get("/api/assets/<asset_id>/spectrum")
+def api_asset_spectrum(asset_id: str):
+    """按素材生成频谱图并缓存，供时间线切换频谱视图使用。"""
+    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    if not has_filter("showspectrumpic"):
+        return json_error("当前 FFmpeg 不支持频谱图生成", 501)
+
+    duration = float(row["duration"]) or 0.0
+    width = request.args.get("width", type=int) or int(
+        min(8192, max(1024, duration * 60))
+    )
+    width = max(256, min(8192, int(round(width / 256.0)) * 256))
+    height = request.args.get("height", type=int) or 240
+    height = max(64, min(512, int(round(height / 16.0)) * 16))
+
+    target = SPEC_DIR / f"{asset_id}_{width}x{height}.png"
+    if not target.exists():
+        command = [
+            FFMPEG, "-v", "error", "-y", "-i", row["path"],
+            "-lavfi",
+            f"showspectrumpic=s={width}x{height}:legend=0:scale=log:color=intensity",
+            "-frames:v", "1", str(target),
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+            ok = result.returncode == 0 and target.exists()
+        except subprocess.TimeoutExpired:
+            ok = False
+        if not ok:
+            target.unlink(missing_ok=True)
+            return json_error("频谱图生成失败", 500)
+    return send_file(target, mimetype="image/png", conditional=True)
+
+
 @app.delete("/api/assets/<asset_id>")
 def api_delete_asset(asset_id: str):
     asset = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
@@ -2326,6 +2371,7 @@ def api_delete_asset(asset_id: str):
     if asset["play_path"]:
         Path(asset["play_path"]).unlink(missing_ok=True)
     (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
+    delete_spectra(asset_id)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
     return jsonify({"ok": True})
 
