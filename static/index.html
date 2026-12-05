@@ -55,7 +55,7 @@
             <option value="5/4">5/4</option>
           </select>
           <button id="btnSnap" class="chip" title="吸附到节拍网格">网格</button>
-          <button id="btnDetectBpm" class="chip" title="根据选中片段或项目音频自动检测 BPM">测速</button>
+          <button id="btnDetectBpm" class="chip" title="选中片段时测选中范围；未选中时从第一条有音频的轨道自动测速">测速</button>
         </div>
       </div>
 
@@ -221,8 +221,10 @@
         </div>
         <div class="lyrics-actions">
           <button id="btnLyricsImport" class="mini">导入歌词文件</button>
-          <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc" hidden>
+          <button id="btnLyricsImportLane" class="mini">导入为新歌词轨</button>
+          <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc,.yrc" hidden>
           <button id="btnLyricsAdd" class="mini">在播放头添加一句</button>
+          <button id="btnLyricsAddLane" class="mini">＋ 歌词轨</button>
           <span class="lyrics-export">
             <select id="lyricsFormat">
               <option value="lrc">LRC</option>
@@ -232,9 +234,10 @@
             <button id="btnLyricsDownload" class="mini">下载歌词</button>
           </span>
         </div>
+        <div id="lyricsLanes" class="lyrics-lanes"></div>
         <div id="lyricsLines" class="lyrics-lines"></div>
         <div class="lyrics-footer">
-          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT，也可直接把歌词文件拖进窗口；导出按所选格式自动转换，并写入导出音频的元数据。</span>
+          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」两条歌词轨。时间线里的歌词块可直接拖动，方向键微调，Alt+↑/↓ 换轨。</span>
           <button id="btnLyricsSave" class="primary">保存歌词</button>
         </div>
       </div>

@@ -168,6 +168,7 @@ CREATE TABLE IF NOT EXISTS lyrics (
     offset_ms INTEGER NOT NULL DEFAULT 0,
     export_format TEXT NOT NULL DEFAULT 'lrc',
     lines TEXT NOT NULL DEFAULT '[]',
+    lanes TEXT NOT NULL DEFAULT '[]',
     updated_at TEXT NOT NULL
 );
 
@@ -251,6 +252,11 @@ def init_db() -> None:
             conn.execute(
                 "ALTER TABLE remixes ADD COLUMN source_asset_id TEXT NOT NULL DEFAULT ''"
             )
+        lyric_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(lyrics)").fetchall()
+        }
+        if "lanes" not in lyric_columns:
+            conn.execute("ALTER TABLE lyrics ADD COLUMN lanes TEXT NOT NULL DEFAULT '[]'")
         track_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
         }
@@ -844,7 +850,7 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
         if lyric:
             conn.execute(
                 "INSERT INTO lyrics(project_id, title, artist, album, offset_ms, "
-                "export_format, lines, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                "export_format, lines, lanes, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     project_id,
                     lyric.get("title") or "",
@@ -853,6 +859,7 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
                     int(lyric.get("offset_ms") or 0),
                     lyric.get("export_format") or "lrc",
                     lyric.get("lines") or "[]",
+                    lyric.get("lanes") or "[]",
                     lyric.get("updated_at") or now_iso(),
                 ),
             )
@@ -3366,16 +3373,33 @@ def api_sample_edit(clip_id: str):
 
 @app.get("/api/assets/<asset_id>/bpm")
 def api_asset_bpm(asset_id: str):
-    """用能量通量自相关估计音频速度（BPM）。"""
+    """多频带谱通量 + 自相关的速度估计，可指定片段分析范围。"""
     asset = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
     if asset is None:
         return json_error("素材不存在", 404)
+    try:
+        import numpy as np
+    except ImportError:  # pragma: no cover
+        return json_error("BPM 检测需要 numpy", 500)
 
     duration = float(asset["duration"] or 0)
-    limit = min(duration, 60.0) if duration > 0 else 30.0
+    try:
+        start = max(0.0, float(request.args.get("start", 0) or 0))
+        end_arg = request.args.get("end", type=float)
+    except (TypeError, ValueError):
+        return json_error("时间范围不合法")
+    end = min(duration, end_arg) if end_arg is not None else duration
+    if duration > 0:
+        start = min(start, max(0.0, duration - 0.5))
+        end = max(start, end)
+    if end - start < 2.0:
+        return json_error("选中范围太短（至少 2 秒）", 400)
+    limit = min(120.0, end - start)
+
     rate = 22050
     args = [
         FFMPEG, "-v", "error",
+        "-ss", f"{start:.3f}",
         "-t", f"{limit:.3f}",
         "-i", asset["path"],
         "-map", "0:a",
@@ -3386,73 +3410,113 @@ def api_asset_bpm(asset_id: str):
     if result.returncode != 0 or not result.stdout:
         return json_error("无法解码音频进行测速", 500)
 
-    samples = array("f")
-    samples.frombytes(result.stdout[: (len(result.stdout) // 4) * 4])
-    if sys.byteorder == "big":
-        samples.byteswap()
-    if len(samples) < rate:
+    samples = np.frombuffer(
+        result.stdout[: (len(result.stdout) // 4) * 4], dtype="<f4"
+    ).astype(np.float32)
+    if samples.size < rate:
         return json_error("音频太短，无法检测 BPM")
 
-    frame = 1024
-    hop = 512
-    energies: list[float] = []
-    index = 0
-    while index + frame <= len(samples):
-        total = 0.0
-        for value in samples[index: index + frame]:
-            total += value * value
-        energies.append(total / frame)
-        index += hop
-    if len(energies) < 32:
+    frame = 2048
+    hop = 256
+    count = 1 + (samples.size - frame) // hop
+    if count < 16:
         return json_error("音频太短，无法检测 BPM")
+    frames = np.lib.stride_tricks.sliding_window_view(samples, frame)[::hop][:count]
+    window = np.hanning(frame).astype(np.float32)
+    spectrum = np.abs(np.fft.rfft(frames * window, axis=1))
+    logspec = np.log1p(spectrum * 10.0)
+    flux = np.maximum(np.diff(logspec, axis=0), 0.0)
 
-    onset: list[float] = [0.0]
-    for position in range(1, len(energies)):
-        previous = math.log(energies[position - 1] + 1e-9)
-        current = math.log(energies[position] + 1e-9)
-        onset.append(max(0.0, current - previous))
-    smoothed = onset[:]
-    for position in range(1, len(onset) - 1):
-        smoothed[position] = (onset[position - 1] + onset[position] + onset[position + 1]) / 3.0
+    # 频带加权：突出鼓点与低频瞬态，压低持续人声和声带来的平滑能量
+    freqs = np.fft.rfftfreq(frame, 1.0 / rate)
+    weight = np.ones(freqs.shape, dtype=np.float32)
+    weight[freqs < 40] = 0.2
+    weight[(freqs >= 200) & (freqs <= 3000)] = 1.6
+    weight[freqs > 8000] = 0.6
+    envelope = (flux * weight).sum(axis=1).astype(np.float32)
+    envelope -= envelope.mean()
+    envelope = np.maximum(envelope, 0.0)
+    envelope = np.convolve(envelope, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
+
+    threshold = float(envelope.mean()) * 0.3
+    active = np.nonzero(envelope > threshold)[0]
+    if active.size > 32:
+        envelope = envelope[active[0]: active[-1] + 1]
+    if envelope.size < 32:
+        return json_error("音频太短，无法检测 BPM")
 
     fps = rate / hop
-    lag_min = max(8, int(round(60.0 * fps / 190.0)))
-    lag_max = int(round(60.0 * fps / 60.0))
-    scores: dict[int, float] = {}
-    for lag in range(lag_min, lag_max + 1):
-        total = 0.0
-        for position in range(len(smoothed) - lag):
-            total += smoothed[position] * smoothed[position + lag]
-        scores[lag] = total / max(1, len(smoothed) - lag)
+    envelope = envelope - envelope.mean()
+    max_lag = int(math.ceil(fps * 60.0 / 40.0))
+    size = 1
+    while size < envelope.size * 2:
+        size *= 2
+    ac_spectrum = np.fft.rfft(envelope, n=size)
+    autocorr = np.fft.irfft(ac_spectrum * np.conj(ac_spectrum), n=size)[: max_lag + 1]
+    autocorr = autocorr / (float(autocorr[0]) + 1e-9)
 
-    def score(lag: int) -> float:
-        return scores.get(lag, 0.0)
+    def ac_at(lag: float) -> float:
+        index = int(round(lag))
+        return float(autocorr[index]) if 0 <= index < autocorr.size else 0.0
 
-    best_lag = max(scores, key=scores.get)
-    bpm = 60.0 * fps / best_lag
-    candidate = best_lag
-    # 修正常见的半速 / 倍速误判
-    if bpm < 90 and int(round(candidate / 2.0)) >= lag_min:
-        faster = int(round(candidate / 2.0))
-        if score(faster) >= 0.8 * score(candidate):
-            candidate = faster
-    elif bpm > 170 and candidate * 2 <= lag_max:
-        if score(candidate * 2) >= 0.9 * score(candidate):
-            candidate = candidate * 2
+    def comb(lag: float) -> float:
+        return (
+            ac_at(lag)
+            + 0.6 * ac_at(lag * 2)
+            + 0.3 * ac_at(lag * 4)
+            + 0.25 * ac_at(lag / 2)
+            + 0.15 * ac_at(lag / 3)
+        )
 
-    previous = score(candidate - 1)
-    current = score(candidate)
-    following = score(candidate + 1)
+    lags = np.arange(1, max_lag + 1, dtype=np.float64)
+    bpms = 60.0 * fps / lags
+    valid = (bpms >= 45.0) & (bpms <= 220.0)
+    lags = lags[valid]
+    bpms = bpms[valid]
+    if lags.size == 0:
+        return json_error("无法估计速度", 500)
+
+    scores = np.array([
+        comb(float(lag)) * math.exp(-0.5 * (math.log2(float(bpm) / 105.0) / 0.85) ** 2)
+        for lag, bpm in zip(lags, bpms)
+    ])
+    best_index = int(np.argmax(scores))
+    best_lag = float(lags[best_index])
+    best_score = float(scores[best_index])
+    best_bpm = 60.0 * fps / best_lag
+
+    # 半速/倍速校正：优先落在 60-145 的常用音乐速度区间
+    if best_bpm > 145.0 and best_lag * 2 <= max_lag:
+        half_score = comb(best_lag * 2) * math.exp(
+            -0.5 * (math.log2((best_bpm / 2.0) / 105.0) / 0.85) ** 2
+        )
+        if half_score >= 0.45 * best_score:
+            best_lag *= 2.0
+            best_score = half_score
+            best_bpm /= 2.0
+    elif best_bpm < 60.0 and best_lag / 2 >= 1:
+        double_score = comb(best_lag / 2) * math.exp(
+            -0.5 * (math.log2((best_bpm * 2.0) / 105.0) / 0.85) ** 2
+        )
+        if double_score >= 0.45 * best_score:
+            best_lag /= 2.0
+            best_score = double_score
+            best_bpm *= 2.0
+
+    previous = ac_at(best_lag - 1)
+    current = ac_at(best_lag)
+    following = ac_at(best_lag + 1)
     denominator = previous - 2.0 * current + following
-    refined = float(candidate)
+    refined = best_lag
     if abs(denominator) > 1e-12:
         refined += max(-0.5, min(0.5, 0.5 * (previous - following) / denominator))
-    detected = 60.0 * fps / refined
-    detected = max(40.0, min(220.0, detected))
+    detected = max(40.0, min(220.0, 60.0 * fps / refined))
 
     return jsonify({
         "bpm": round(detected, 1),
-        "analyzed_seconds": round(len(samples) / rate, 2),
+        "analyzed_seconds": round(samples.size / rate, 2),
+        "confidence": round(best_score, 3),
+        "start": round(start, 3),
     })
 
 
@@ -3970,7 +4034,12 @@ def load_lyrics(project_id: int) -> dict:
             "offset_ms": 0,
             "export_format": "lrc",
             "lines": [],
+            "lanes": [],
         }
+    lines = parse_lyric_lines(row["lines"])
+    lanes = parse_lyric_lanes(row["lanes"] if "lanes" in row.keys() else "[]")
+    if not lanes and lines:
+        lanes = [default_lyric_lane(lines)]
     return {
         "project_id": project_id,
         "title": row["title"] or "",
@@ -3978,7 +4047,8 @@ def load_lyrics(project_id: int) -> dict:
         "album": row["album"] or "",
         "offset_ms": int(row["offset_ms"] or 0),
         "export_format": row["export_format"] or "lrc",
-        "lines": parse_lyric_lines(row["lines"]),
+        "lines": lanes[0]["lines"] if lanes else lines,
+        "lanes": lanes,
     }
 
 
@@ -3988,10 +4058,16 @@ def save_lyrics(project_id: int, data: dict) -> dict:
     export_format = str(data.get("export_format") or "lrc").lower()
     if export_format not in LYRIC_FORMATS:
         export_format = "lrc"
-    lines = parse_lyric_lines(json.dumps(data.get("lines") or []))
+    raw_lanes = data.get("lanes")
+    if raw_lanes is None:
+        raw_lanes = data.get("lines") or []
+        lanes = [default_lyric_lane(parse_lyric_lines(json.dumps(raw_lanes)))]
+    else:
+        lanes = parse_lyric_lanes(json.dumps(raw_lanes))
+    primary = lanes[0]["lines"] if lanes else []
     execute(
         "INSERT OR REPLACE INTO lyrics(project_id, title, artist, album, offset_ms, "
-        "export_format, lines, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        "export_format, lines, lanes, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             project_id,
             str(data.get("title") or "")[:200],
@@ -3999,11 +4075,102 @@ def save_lyrics(project_id: int, data: dict) -> dict:
             str(data.get("album") or "")[:200],
             offset_ms,
             export_format,
-            json.dumps(lines, ensure_ascii=False),
+            json.dumps(primary, ensure_ascii=False),
+            json.dumps(lanes, ensure_ascii=False),
             now_iso(),
         ),
     )
     return load_lyrics(project_id)
+
+
+LYRIC_LANE_KINDS = {"original", "translation", "transliteration", "custom"}
+LYRIC_LANE_NAMES = {
+    "original": "原文",
+    "translation": "翻译",
+    "transliteration": "音译",
+    "custom": "歌词",
+}
+
+
+def default_lyric_lane(lines: list[dict]) -> dict:
+    return {
+        "id": uuid.uuid4().hex[:8],
+        "name": "歌词",
+        "kind": "original",
+        "offset_ms": 0,
+        "lines": lines,
+    }
+
+
+def parse_lyric_lanes(raw) -> list[dict]:
+    try:
+        data = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    lanes: list[dict] = []
+    for item in data[:8]:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "custom").lower()
+        if kind not in LYRIC_LANE_KINDS:
+            kind = "custom"
+        try:
+            lane_offset = int(item.get("offset_ms") or 0)
+        except (TypeError, ValueError):
+            lane_offset = 0
+        lane_offset = max(-60000, min(60000, lane_offset))
+        lanes.append(
+            {
+                "id": str(item.get("id") or uuid.uuid4().hex[:8])[:24],
+                "name": str(item.get("name") or LYRIC_LANE_NAMES[kind])[:40],
+                "kind": kind,
+                "offset_ms": lane_offset,
+                "lines": parse_lyric_lines(json.dumps(item.get("lines") or [])),
+            }
+        )
+    return lanes
+
+
+def split_lyric_lanes(lines: list[dict]) -> list[dict]:
+    """把同一时间点的多行歌词拆成多条歌词轨（原文 / 翻译 / 音译）。"""
+    if not lines:
+        return []
+    groups: list[tuple[float | None, list[dict]]] = []
+    for item in lines:
+        value = item.get("time")
+        if value is None:
+            if groups and groups[-1][0] is None:
+                groups[-1][1].append(item)
+            else:
+                groups.append((None, [item]))
+            continue
+        if groups and groups[-1][0] is not None and abs(value - groups[-1][0]) <= 0.06:
+            groups[-1][1].append(item)
+        else:
+            groups.append((value, [item]))
+    widest = max((len(items) for _, items in groups), default=1)
+    duplicates = sum(1 for _, items in groups if len(items) > 1)
+    if widest < 2 or duplicates < max(3, len(groups) // 10):
+        return [default_lyric_lane(lines)]
+    names = ["原文", "翻译", "音译"]
+    kinds = ["original", "translation", "transliteration"]
+    lanes = []
+    for index in range(widest):
+        lanes.append(
+            {
+                "id": uuid.uuid4().hex[:8],
+                "name": names[index] if index < len(names) else f"歌词轨 {index + 1}",
+                "kind": kinds[index] if index < len(kinds) else "custom",
+                "offset_ms": 0,
+                "lines": [],
+            }
+        )
+    for _, items in groups:
+        for index, item in enumerate(items):
+            lanes[min(index, len(lanes) - 1)]["lines"].append(item)
+    return lanes
 
 
 def decode_lyric_bytes(raw: bytes) -> str:
@@ -4171,28 +4338,46 @@ def lyric_export_text(lyrics: dict, fmt: str) -> str:
     if fmt not in LYRIC_FORMATS:
         fmt = "lrc"
     offset = max(-60000, min(60000, int(lyrics.get("offset_ms") or 0))) / 1000.0
+    lanes = lyrics.get("lanes") or []
     prepared: list[dict] = []
-    fallback = 0.0
-    for item in lyrics.get("lines") or []:
-        value = item.get("time")
-        time_value = fallback if value is None else float(value)
-        time_value = max(0.0, time_value + offset)
-        prepared.append({"time": time_value, "text": str(item.get("text") or "")})
-        fallback = time_value + 4.0
+    if lanes:
+        for lane in lanes:
+            lane_offset = max(-60000, min(60000, int(lane.get("offset_ms") or 0))) / 1000.0
+            fallback = 0.0
+            for item in lane.get("lines") or []:
+                value = item.get("time")
+                time_value = fallback if value is None else float(value)
+                time_value = max(0.0, time_value + offset + lane_offset)
+                prepared.append({"time": time_value, "text": str(item.get("text") or "")})
+                fallback = time_value + 4.0
+    else:
+        fallback = 0.0
+        for item in lyrics.get("lines") or []:
+            value = item.get("time")
+            time_value = fallback if value is None else float(value)
+            time_value = max(0.0, time_value + offset)
+            prepared.append({"time": time_value, "text": str(item.get("text") or "")})
+            fallback = time_value + 4.0
     prepared.sort(key=lambda entry: entry["time"])
 
     if fmt == "txt":
         return "\n".join(item["text"] for item in prepared)
 
     if fmt == "srt":
+        # 同一时间点的多轨歌词合并到一个字幕块里，保留双行/翻译
+        cues: list[dict] = []
+        for item in prepared:
+            if cues and abs(cues[-1]["time"] - item["time"]) <= 0.05:
+                cues[-1]["texts"].append(item["text"])
+            else:
+                cues.append({"time": item["time"], "texts": [item["text"]]})
         blocks = []
-        for index, item in enumerate(prepared):
-            end = (
-                prepared[index + 1]["time"]
-                if index + 1 < len(prepared)
-                else item["time"] + 4.0
+        for index, cue in enumerate(cues):
+            end = cues[index + 1]["time"] if index + 1 < len(cues) else cue["time"] + 4.0
+            blocks.append(
+                f"{index + 1}\n{_srt_time(cue['time'])} --> {_srt_time(end)}\n"
+                + "\n".join(cue["texts"])
             )
-            blocks.append(f"{index + 1}\n{_srt_time(item['time'])} --> {_srt_time(end)}\n{item['text']}")
         return "\n\n".join(blocks)
 
     header = []
@@ -4265,15 +4450,17 @@ def api_import_lyrics():
                 title = parts[0]
             if not artist:
                 artist = parts[1]
+    lanes = split_lyric_lanes(parsed["lines"])
     saved = save_lyrics(project["id"], {
         "title": title or project["name"],
         "artist": artist,
         "album": parsed["meta"]["album"],
         "offset_ms": parsed["meta"]["offset_ms"],
         "export_format": export_format,
-        "lines": parsed["lines"],
+        "lanes": lanes,
     })
     saved["imported_lines"] = len(parsed["lines"])
+    saved["imported_lanes"] = len(lanes)
     return jsonify(saved)
 
 
@@ -4285,7 +4472,10 @@ def api_export_lyrics():
     if fmt not in LYRIC_FORMATS:
         return json_error("不支持的歌词格式")
     lyrics = load_lyrics(project["id"])
-    if not lyrics["lines"]:
+    has_lyrics = bool(lyrics["lines"]) or any(
+        lane.get("lines") for lane in lyrics.get("lanes") or []
+    )
+    if not has_lyrics:
         return json_error("还没有歌词内容")
     return jsonify({
         "filename": _lyrics_filename(lyrics, fmt),
@@ -4314,7 +4504,10 @@ def api_export():
         metadata.extend(["-metadata", f"artist={lyrics['artist']}"])
     if lyrics["album"]:
         metadata.extend(["-metadata", f"album={lyrics['album']}"])
-    lyric_text = lyric_export_text(lyrics, lyrics["export_format"]) if lyrics["lines"] else ""
+    has_lyrics = bool(lyrics["lines"]) or any(
+        lane.get("lines") for lane in lyrics.get("lanes") or []
+    )
+    lyric_text = lyric_export_text(lyrics, lyrics["export_format"]) if has_lyrics else ""
     if lyric_text:
         metadata.extend(["-metadata", f"comment={lyric_text}"])
     args = render["args"][:]

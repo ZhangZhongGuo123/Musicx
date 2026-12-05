@@ -1,11 +1,10 @@
 import { api } from "./api.js";
 import { Player } from "./player.js";
-import { Timeline, RULER_H, LYRICS_H, TRACK_H } from "./timeline.js";
+import { Timeline, RULER_H, TRACK_H, MAX_TIMELINE_WIDTH } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
 const MIN_CLIP = 0.05;
-const MAX_ZOOM = 400000;
-const MAX_CANVAS_WIDTH = 32000000;
+const MAX_ZOOM = 2000000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
 const TRACK_EQ_DEFAULT = [
@@ -56,8 +55,10 @@ const state = {
   dropPreview: null,
   detailPeaks: new Map(),
   draggingAssetId: null,
-  lyrics: { title: "", artist: "", album: "", offset_ms: 0, export_format: "lrc", lines: [] },
-  selectedLyricIndex: null,
+  lyrics: { title: "", artist: "", album: "", offset_ms: 0, export_format: "lrc", lines: [], lanes: [] },
+  selectedLyric: null,
+  activeLyricLane: 0,
+  viewOrigin: 0,
   rulerUnit: loadRulerUnit(),
   sampleOverrides: new Map(),
 };
@@ -71,6 +72,9 @@ const timeline = new Timeline(canvas, scrollEl, $("timelineInner"), state);
 
 let drag = null;
 let sampleDrag = null;
+let lyricDrag = null;
+let lyricSaveTimer = null;
+let lyricsImportMode = "replace";
 let pan = null;
 let marqueeDrag = null;
 let spectralDrag = null;
@@ -97,13 +101,38 @@ function clamp(value, min, max) {
 }
 
 function maxZoom() {
-  const seconds = Math.max(30, state.viewDuration || 30);
-  // 控制时间线总宽度，同时允许放大到单采样级
-  return clamp(Math.floor(MAX_CANVAS_WIDTH / seconds), 2000, MAX_ZOOM);
+  // 采用虚拟时间窗口后，不再受整首时长限制，可直接放大到单采样级
+  return MAX_ZOOM;
 }
 
 function viewCenterTime() {
-  return (scrollEl.scrollLeft + scrollEl.clientWidth / 2) / state.pxPerSec;
+  return timeline.xToTime(scrollEl.clientWidth / 2);
+}
+
+function projectSpan() {
+  return Math.max(
+    30,
+    state.viewDuration || 30,
+    scrollEl.clientWidth / Math.max(1, state.pxPerSec),
+  );
+}
+
+// 让某个时间点回到可见窗口内（虚拟窗口在极端放大时会移动）
+function ensureTimeVisible(time, margin = 24) {
+  const width = scrollEl.clientWidth;
+  const px = state.pxPerSec;
+  const x = timeline.timeToX(time);
+  if (x >= margin && x <= width - margin) return false;
+  const span = Math.min(projectSpan(), MAX_TIMELINE_WIDTH / Math.max(1, px));
+  state.viewOrigin = clamp(time - span / 2, 0, Math.max(0, projectSpan() - span));
+  timeline.layout();
+  scrollEl.scrollLeft = clamp(
+    (time - state.viewOrigin) * px - width / 2,
+    0,
+    Math.max(0, span * px - width),
+  );
+  scheduleDetailPeaks();
+  return true;
 }
 
 function escapeHtml(value) {
@@ -451,6 +480,7 @@ function applyProject(data, options = {}) {
   const previousAssets = state.assetMap;
   const scrollLeft = scrollEl.scrollLeft;
   const zoom = state.pxPerSec;
+  const origin = state.viewOrigin;
 
   // 复用已下载的波形峰值，避免重复请求
   for (const asset of data.assets) {
@@ -472,16 +502,10 @@ function applyProject(data, options = {}) {
   state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
   state.markers = data.markers || [];
   state.tracks = data.tracks;
-  state.lyrics = data.lyrics || {
-    title: "",
-    artist: "",
-    album: "",
-    offset_ms: 0,
-    export_format: "lrc",
-    lines: [],
-  };
+  state.lyrics = normalizeLyrics(data.lyrics);
   if (previousProjectId !== null && previousProjectId !== state.project.id) {
-    state.selectedLyricIndex = null;
+    state.selectedLyric = null;
+    state.activeLyricLane = 0;
   }
   if (state.selectedAssetId && !state.assetMap.has(state.selectedAssetId)) {
     state.selectedAssetId = null;
@@ -530,7 +554,9 @@ function applyProject(data, options = {}) {
 
   if (options.preserveView) {
     state.pxPerSec = clamp(zoom, 2, maxZoom());
+    state.viewOrigin = Number(origin) || 0;
   } else {
+    state.viewOrigin = 0;
     state.pxPerSec = clamp((scrollEl.clientWidth || 900) / Math.max(state.viewDuration, 10), 2, maxZoom());
   }
 
@@ -685,12 +711,19 @@ function renderTrackHeaders() {
     </div>
     `;
   }).join("");
+  const lanes = (state.lyrics && Array.isArray(state.lyrics.lanes)) ? state.lyrics.lanes : [];
+  const lyricRows = (lanes.length ? lanes : [newLyricLane("歌词", "original")])
+    .map((lane, laneIndex) => `
+      <div class="lyrics-head ${laneIndex === state.activeLyricLane ? "active" : ""}"
+           data-lyric-lane="${laneIndex}" title="点击编辑；双击重命名歌词轨">
+        <span class="lyrics-lane-name">${escapeHtml(lane.name || "歌词")}</span>
+        <span class="lyrics-lane-count">${(lane.lines || []).length} 句</span>
+        <button class="mini" data-lyric-head-action="open">编辑</button>
+      </div>
+    `).join("");
   wrap.innerHTML = `
     <div class="headers-spacer"></div>
-    <div class="lyrics-head" title="歌词轨">
-      <span>歌词</span>
-      <button class="mini" id="btnLyricsOpen">编辑</button>
-    </div>
+    ${lyricRows}
     ${rows}
   `;
 }
@@ -1493,7 +1526,7 @@ function showSpectralPanel(selection) {
   );
   const rect = canvas.getBoundingClientRect();
   const left = rect.left + timeline.timeToX(clip.start + selection.start);
-  const top = rect.top + RULER_H + LYRICS_H + Math.max(0, trackIndex) * TRACK_H;
+  const top = rect.top + RULER_H + timeline.lyricsHeight() + Math.max(0, trackIndex) * TRACK_H;
   panel.style.left = `${clamp(left, rect.left + 8, window.innerWidth - 300)}px`;
   panel.style.top = `${Math.max(48, top - 34)}px`;
   $("spectralInfo").textContent = (
@@ -2150,7 +2183,8 @@ function startTick() {
 }
 
 function autoScroll() {
-  const x = state.playhead * state.pxPerSec;
+  ensureTimeVisible(state.playhead);
+  const x = timeline.timeToX(state.playhead);
   const left = scrollEl.scrollLeft;
   const right = left + scrollEl.clientWidth;
   if (x > right - 24) {
@@ -2646,8 +2680,27 @@ function rulerUnitMenu() {
   }));
   items.push({ separator: true });
   items.push({
+    label: "放大到采样级",
+    action: () => {
+      const clip = findClip(state.selection);
+      const asset = clip ? state.assetMap.get(clip.asset_id) : null;
+      const rate = Number(asset && asset.sample_rate)
+        || Number(state.project && state.project.sample_rate)
+        || 48000;
+      setZoom(rate * 8, state.playhead);
+      setStatus("已放大到采样级：每个采样点约 8px", "ok");
+    },
+  });
+  items.push({
+    label: "缩放到整首",
+    action: fitView,
+  });
+  items.push({ separator: true });
+  items.push({
     label: "回到起点",
     action: () => {
+      state.viewOrigin = 0;
+      timeline.layout();
       scrollEl.scrollLeft = 0;
       draw();
     },
@@ -2661,14 +2714,24 @@ function rulerUnitMenu() {
 
 function setZoom(nextPxPerSec, anchorTime = state.playhead) {
   const anchorX = timeline.timeToX(anchorTime);
-  state.pxPerSec = clamp(nextPxPerSec, 2, maxZoom());
+  const px = clamp(nextPxPerSec, 2, maxZoom());
+  state.pxPerSec = px;
+  // 选择虚拟窗口起点，使锚点仍停在鼠标原来的屏幕位置
+  const span = Math.min(projectSpan(), MAX_TIMELINE_WIDTH / Math.max(1, px));
+  const origin = anchorTime - (scrollEl.scrollLeft + anchorX) / px;
+  state.viewOrigin = clamp(origin, 0, Math.max(0, projectSpan() - span));
   timeline.layout();
-  scrollEl.scrollLeft = Math.max(0, anchorTime * state.pxPerSec - anchorX);
+  scrollEl.scrollLeft = clamp(
+    (anchorTime - state.viewOrigin) * px - anchorX,
+    0,
+    Math.max(0, span * px - scrollEl.clientWidth),
+  );
   draw();
   scheduleDetailPeaks();
 }
 
 function fitView() {
+  state.viewOrigin = 0;
   state.pxPerSec = clamp(scrollEl.clientWidth / Math.max(state.viewDuration, 5), 2, maxZoom());
   timeline.layout();
   scrollEl.scrollLeft = 0;
@@ -2697,8 +2760,8 @@ async function loadDetailPeaks() {
     }
     return;
   }
-  const start = scrollEl.scrollLeft / px;
-  const end = (scrollEl.scrollLeft + scrollEl.clientWidth) / px;
+  const start = timeline.xToTime(0);
+  const end = timeline.xToTime(scrollEl.clientWidth);
   const pad = Math.max(0.01, (end - start) * 0.2);
   const t0 = Math.max(0, start - pad);
   const t1 = end + pad;
@@ -2778,6 +2841,7 @@ canvas.addEventListener("pointerdown", (event) => {
 
   if (!hit) {
     if (state.tool !== "select") return;
+    state.selectedLyric = null;
     // 轨道下方空白区域也能拖出选框
     marqueeDrag = {
       startX: point.x,
@@ -2812,13 +2876,28 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 
   if (hit.type === "lyric") {
-    state.selectedLyricIndex = hit.index;
-    seek(Math.max(0, timeline.lyricsTime(hit.line)));
+    if (state.tool !== "select") return;
+    state.selectedLyric = { lane: hit.lane, index: hit.index };
+    state.activeLyricLane = hit.lane;
+    lyricDrag = {
+      lane: hit.lane,
+      index: hit.index,
+      line: hit.line,
+      originTime: Number(hit.line.time) || 0,
+      startX: point.x,
+      startY: point.y,
+      moved: false,
+    };
+    canvas.setPointerCapture(event.pointerId);
+    event.preventDefault();
+    if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
     draw();
     return;
   }
   if (hit.type === "lyricLane") {
-    state.selectedLyricIndex = null;
+    state.selectedLyric = null;
+    state.activeLyricLane = clamp(hit.lane || 0, 0, state.lyrics.lanes.length - 1);
+    renderTrackHeaders();
     seek(Math.max(0, hit.time));
     draw();
     return;
@@ -2852,6 +2931,7 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 
   if (hit.type === "ruler") {
+    state.selectedLyric = null;
     scrub = { wasPlaying: player.playing };
     if (player.playing) {
       player.stop();
@@ -2864,6 +2944,7 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 
   if (hit.type === "track") {
+    state.selectedLyric = null;
     state.activeTrackIndex = hit.trackIndex;
     marqueeDrag = {
       startX: point.x,
@@ -2877,6 +2958,7 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 
   if (hit.type === "clip" && state.spectralView && state.tool === "select") {
+    state.selectedLyric = null;
     selectClip(hit.clip.id);
     state.activeTrackIndex = hit.trackIndex;
     state.spectralSelection = null;
@@ -2884,7 +2966,7 @@ canvas.addEventListener("pointerdown", (event) => {
     spectralDrag = {
       clip: hit.clip,
       trackIndex: hit.trackIndex,
-      top: RULER_H + LYRICS_H + hit.trackIndex * TRACK_H + 8,
+      top: RULER_H + timeline.lyricsHeight() + hit.trackIndex * TRACK_H + 8,
       height: TRACK_H - 16,
       startX: point.x,
       startY: point.y,
@@ -2897,6 +2979,7 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 
   if (hit.type === "clip") {
+    state.selectedLyric = null;
     selectClip(hit.clip.id, event.ctrlKey || event.metaKey);
     state.activeTrackIndex = hit.trackIndex;
     renderInspector();
@@ -2960,13 +3043,56 @@ canvas.addEventListener("pointermove", (event) => {
   }
   if (sampleDrag) {
     const point = pointOf(event);
-    const top = RULER_H + LYRICS_H + sampleDrag.trackIndex * TRACK_H + 8;
+    const top = RULER_H + timeline.lyricsHeight() + sampleDrag.trackIndex * TRACK_H + 8;
     const height = TRACK_H - 16;
     const value = clamp((top + height / 2 - point.y) / (height / 2 - 3), -1, 1);
     state.sampleOverrides.set(`${sampleDrag.asset.id}:${sampleDrag.index}`, value);
     sampleDrag.value = value;
     if (Math.abs(point.y - sampleDrag.startY) >= 2) sampleDrag.moved = true;
     draw();
+    return;
+  }
+  if (lyricDrag) {
+    const point = pointOf(event);
+    const lane = state.lyrics.lanes[lyricDrag.lane];
+    if (!lane) {
+      lyricDrag = null;
+      return;
+    }
+    if (
+      Math.abs(point.x - lyricDrag.startX) >= 3
+      || Math.abs(point.y - lyricDrag.startY) >= 8
+    ) {
+      lyricDrag.moved = true;
+    }
+    if (lyricDrag.moved) {
+      const offset = lyricLineOffset(lane);
+      const nextTime = Math.max(
+        0,
+        snapTime(lyricDrag.originTime + offset + (point.x - lyricDrag.startX) / state.pxPerSec) - offset,
+      );
+      lyricDrag.line.time = Math.round(nextTime * 1000) / 1000;
+
+      // 垂直拖动时切换到另一条歌词轨
+      const targetLane = timeline.lyricLaneAt(point.y);
+      if (targetLane !== null && targetLane !== lyricDrag.lane) {
+        const source = state.lyrics.lanes[lyricDrag.lane];
+        const target = state.lyrics.lanes[targetLane];
+        const sourceIndex = source.lines.indexOf(lyricDrag.line);
+        if (sourceIndex >= 0 && target) {
+          source.lines.splice(sourceIndex, 1);
+          target.lines.push(lyricDrag.line);
+          lyricDrag.lane = targetLane;
+          lyricDrag.index = target.lines.indexOf(lyricDrag.line);
+          state.activeLyricLane = targetLane;
+          state.selectedLyric = { lane: targetLane, index: lyricDrag.index };
+          renderTrackHeaders();
+        }
+      } else {
+        state.selectedLyric = { lane: lyricDrag.lane, index: lyricDrag.index };
+      }
+      draw();
+    }
     return;
   }
   if (marqueeDrag) {
@@ -2994,6 +3120,8 @@ canvas.addEventListener("pointermove", (event) => {
       if (hit && hit.type === "ruler") cursor = "ew-resize";
       if (hit && hit.type === "marker") cursor = "pointer";
       if (hit && hit.type === "sample") cursor = "ns-resize";
+      if (hit && hit.type === "lyric") cursor = "grab";
+      if (hit && hit.type === "lyricLane") cursor = "text";
       if (hit && hit.type === "clip") {
         if (hit.envelope !== undefined) cursor = "ns-resize";
         else cursor = hit.edge || hit.fade ? "ew-resize" : "grab";
@@ -3120,7 +3248,7 @@ async function finishDrag(event) {
     const bottom = Math.max(stateMarquee.y0, stateMarquee.y1);
     const ids = [];
     state.tracks.forEach((track, index) => {
-      const trackTop = RULER_H + LYRICS_H + index * TRACK_H + 8;
+      const trackTop = RULER_H + timeline.lyricsHeight() + index * TRACK_H + 8;
       const trackBottom = trackTop + TRACK_H - 16;
       if (trackBottom < top || trackTop > bottom) return;
       track.clips.forEach((clip) => {
@@ -3140,6 +3268,34 @@ async function finishDrag(event) {
     renderInspector();
     draw();
     setStatus(ids.length ? `已选中 ${state.selectedIds.size} 个片段` : "未选中片段");
+    return;
+  }
+  if (lyricDrag) {
+    const current = lyricDrag;
+    lyricDrag = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    canvas.style.cursor = toolCursor();
+    const lane = state.lyrics.lanes[current.lane];
+    if (!lane) return;
+    if (!current.moved) {
+      // 单击：跳到这一句
+      seek(Math.max(0, timeline.lyricsTime(lane, current.line)));
+      draw();
+      return;
+    }
+    sortLaneLines(lane);
+    const index = lane.lines.indexOf(current.line);
+    state.selectedLyric = index >= 0 ? { lane: current.lane, index } : null;
+    state.activeLyricLane = current.lane;
+    if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+    renderTrackHeaders();
+    draw();
+    persistLyrics();
+    setStatus(`歌词时间：${(Number(current.line.time) || 0).toFixed(3)}s`);
     return;
   }
   if (sampleDrag) {
@@ -3283,21 +3439,39 @@ canvas.addEventListener("contextmenu", (event) => {
     return;
   }
   if (hit && hit.type === "lyric") {
-    state.selectedLyricIndex = hit.index;
+    state.selectedLyric = { lane: hit.lane, index: hit.index };
+    state.activeLyricLane = hit.lane;
     draw();
+    const lane = state.lyrics.lanes[hit.lane];
+    const moveItems = state.lyrics.lanes
+      .map((item, index) => (
+        index === hit.lane ? null : {
+          label: `移动到「${item.name}」`,
+          action: () => moveLyricLine(hit.lane, hit.index, index),
+        }
+      ))
+      .filter(Boolean);
     showContextMenu(event.clientX, event.clientY, [
-      { label: "跳转到该句", action: () => seek(Math.max(0, timeline.lyricsTime(hit.line))) },
-      { label: "编辑这句歌词", action: () => editLyricLine(hit.index) },
+      { label: "跳转到该句", action: () => seek(Math.max(0, timeline.lyricsTime(lane, hit.line))) },
+      { label: "把时间设为播放头", action: () => { state.activeLyricLane = hit.lane; setLyricTimeToPlayhead(hit.index); } },
+      { label: "编辑这句歌词", action: () => editLyricLine(hit.lane, hit.index) },
       { separator: true },
-      { label: "删除这句歌词", danger: true, action: () => deleteLyricLine(hit.index) },
+      ...moveItems,
+      ...(moveItems.length ? [{ separator: true }] : []),
+      { label: "删除这句歌词", danger: true, action: () => deleteLyricLine(hit.lane, hit.index) },
     ]);
     return;
   }
   if (hit && hit.type === "lyricLane") {
+    state.activeLyricLane = clamp(hit.lane || 0, 0, state.lyrics.lanes.length - 1);
+    renderTrackHeaders();
     showContextMenu(event.clientX, event.clientY, [
-      { label: "导入歌词文件…", action: () => $("lyricsFileInput").click() },
+      { label: "导入歌词文件…", action: () => { lyricsImportMode = "replace"; $("lyricsFileInput").click(); } },
+      { label: "导入为新歌词轨…", action: () => { lyricsImportMode = "lane"; $("lyricsFileInput").click(); } },
       { label: "编辑歌词…", action: openLyricsDialog },
+      { separator: true },
       { label: "在此添加歌词", action: () => addLyricAt(hit.time) },
+      { label: "新增歌词轨…", action: addLyricLane },
     ]);
     return;
   }
@@ -3348,10 +3522,11 @@ canvas.addEventListener("dblclick", (event) => {
     return;
   }
   if (hit && hit.type === "lyric") {
-    editLyricLine(hit.index);
+    editLyricLine(hit.lane, hit.index);
     return;
   }
   if (hit && hit.type === "lyricLane") {
+    state.activeLyricLane = clamp(hit.lane || 0, 0, state.lyrics.lanes.length - 1);
     addLyricAt(hit.time);
     return;
   }
@@ -3533,13 +3708,23 @@ $("btnCloseProjectDialog").addEventListener("click", closeProjectDialog);
 $("btnLyrics").addEventListener("click", openLyricsDialog);
 $("btnLyricsClose").addEventListener("click", () => $("lyricsDialog").classList.add("hidden"));
 $("btnLyricsSave").addEventListener("click", saveLyricsDialog);
-$("btnLyricsImport").addEventListener("click", () => $("lyricsFileInput").click());
+$("btnLyricsImport").addEventListener("click", () => {
+  lyricsImportMode = "replace";
+  $("lyricsFileInput").click();
+});
+$("btnLyricsImportLane").addEventListener("click", () => {
+  lyricsImportMode = "lane";
+  $("lyricsFileInput").click();
+});
 $("lyricsFileInput").addEventListener("change", async (event) => {
   const file = event.target.files && event.target.files[0];
   event.target.value = "";
-  await importLyricsFile(file);
+  const mode = lyricsImportMode;
+  lyricsImportMode = "replace";
+  await importLyricsFile(file, mode);
 });
 $("btnLyricsAdd").addEventListener("click", () => addLyricAt(state.playhead));
+$("btnLyricsAddLane").addEventListener("click", addLyricLane);
 $("btnLyricsDownload").addEventListener("click", downloadLyricsFile);
 $("lyricsFormat").addEventListener("change", () => {
   state.lyrics.export_format = $("lyricsFormat").value;
@@ -3690,41 +3875,146 @@ function openLyricsDialog() {
   renderLyricsLines();
 }
 
+const LYRIC_LANE_KIND_NAMES = {
+  original: "原文",
+  translation: "翻译",
+  transliteration: "音译",
+  custom: "歌词",
+};
+
+function newLyricLane(name = "歌词", kind = "custom") {
+  return {
+    id: Math.random().toString(16).slice(2, 10),
+    name,
+    kind,
+    offset_ms: 0,
+    lines: [],
+  };
+}
+
+function normalizeLyrics(raw) {
+  const lyrics = raw && typeof raw === "object" ? raw : {};
+  let lanes = Array.isArray(lyrics.lanes) ? lyrics.lanes : [];
+  lanes = lanes.map((lane, index) => {
+    const kind = ["original", "translation", "transliteration", "custom"].includes(lane.kind)
+      ? lane.kind
+      : "custom";
+    return {
+      id: String(lane.id || `lane${index}`),
+      name: String(lane.name || LYRIC_LANE_KIND_NAMES[kind] || `歌词轨 ${index + 1}`),
+      kind,
+      offset_ms: Number(lane.offset_ms) || 0,
+      lines: Array.isArray(lane.lines)
+        ? lane.lines.map((line) => ({
+            time: line.time === null || line.time === undefined ? null : Number(line.time),
+            text: String(line.text || ""),
+          }))
+        : [],
+    };
+  });
+  if (!lanes.length && Array.isArray(lyrics.lines) && lyrics.lines.length) {
+    lanes = [{
+      id: "lane0",
+      name: "歌词",
+      kind: "original",
+      offset_ms: 0,
+      lines: lyrics.lines.map((line) => ({
+        time: line.time === null || line.time === undefined ? null : Number(line.time),
+        text: String(line.text || ""),
+      })),
+    }];
+  }
+  if (!lanes.length) lanes = [newLyricLane("原文", "original")];
+  return {
+    title: lyrics.title || "",
+    artist: lyrics.artist || "",
+    album: lyrics.album || "",
+    offset_ms: Number(lyrics.offset_ms) || 0,
+    export_format: lyrics.export_format || "lrc",
+    lanes,
+    lines: lanes[0].lines,
+  };
+}
+
+function activeLyricLane() {
+  if (!state.lyrics || !Array.isArray(state.lyrics.lanes) || !state.lyrics.lanes.length) {
+    state.lyrics = normalizeLyrics(state.lyrics);
+  }
+  const lanes = state.lyrics.lanes;
+  state.activeLyricLane = clamp(Number(state.activeLyricLane) || 0, 0, lanes.length - 1);
+  return lanes[state.activeLyricLane];
+}
+
+function lyricLineOffset(lane) {
+  return (
+    Number(state.lyrics.offset_ms || 0) + Number((lane && lane.offset_ms) || 0)
+  ) / 1000;
+}
+
+function sortLaneLines(lane) {
+  if (!lane) return;
+  lane.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+}
+
 function renderLyricsLines() {
+  const lane = activeLyricLane();
+  const tabs = $("lyricsLanes");
+  if (tabs) {
+    tabs.innerHTML = state.lyrics.lanes.map((item, index) => `
+      <button class="lyric-lane-tab ${index === state.activeLyricLane ? "active" : ""}" data-lyric-lane-tab="${index}">
+        ${escapeHtml(item.name)} · ${item.lines.length}
+      </button>
+    `).join("");
+    tabs.querySelectorAll("[data-lyric-lane-tab]").forEach((button) => {
+      button.addEventListener("click", () => {
+        state.activeLyricLane = Number(button.dataset.lyricLaneTab) || 0;
+        renderLyricsLines();
+        renderTrackHeaders();
+        draw();
+      });
+    });
+  }
+
   const box = $("lyricsLines");
-  const lines = state.lyrics.lines || [];
+  const lines = lane.lines || [];
   if (!lines.length) {
-    box.innerHTML = '<div class="empty">还没有歌词。导入歌词文件，或在播放头添加一句。</div>';
+    box.innerHTML = '<div class="empty">这条歌词轨还没有内容。导入歌词文件，或在播放头添加一句。</div>';
     return;
   }
-  box.innerHTML = lines.map((line, index) => `
-    <div class="lyric-row ${state.selectedLyricIndex === index ? "active" : ""}">
+  box.innerHTML = lines.map((line, index) => {
+    const selected = state.selectedLyric
+      && state.selectedLyric.lane === state.activeLyricLane
+      && state.selectedLyric.index === index;
+    return `
+    <div class="lyric-row ${selected ? "active" : ""}">
       <button class="lyric-seek" data-lyric-seek="${index}" title="跳到这句">▶</button>
       <button class="lyric-set" data-lyric-set="${index}" title="把开始时间设为播放头">⏱</button>
       <input class="lyric-time" type="number" min="0" step="0.01" value="${(Number(line.time) || 0).toFixed(2)}" data-lyric-time="${index}" title="开始时间（秒）">
       <input class="lyric-text" type="text" maxlength="500" value="${escapeHtml(line.text)}" data-lyric-text="${index}">
       <button class="lyric-del" data-lyric-del="${index}" title="删除这句">×</button>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   box.querySelectorAll("[data-lyric-text]").forEach((input) => {
     input.addEventListener("input", () => {
-      state.lyrics.lines[Number(input.dataset.lyricText)].text = input.value;
+      const target = activeLyricLane().lines[Number(input.dataset.lyricText)];
+      if (target) target.text = input.value;
     });
   });
   box.querySelectorAll("[data-lyric-time]").forEach((input) => {
     input.addEventListener("input", () => {
-      const index = Number(input.dataset.lyricTime);
+      const target = activeLyricLane().lines[Number(input.dataset.lyricTime)];
+      if (!target) return;
       const value = Number(input.value);
-      state.lyrics.lines[index].time = Number.isFinite(value) ? Math.max(0, value) : 0;
+      target.time = Number.isFinite(value) ? Math.max(0, value) : 0;
     });
   });
   box.querySelectorAll("[data-lyric-seek]").forEach((button) => {
     button.addEventListener("click", () => {
-      const line = state.lyrics.lines[Number(button.dataset.lyricSeek)];
-      if (!line) return;
-      const offset = Number(state.lyrics.offset_ms || 0) / 1000;
-      seek(Math.max(0, Number(line.time || 0) + offset));
+      const target = activeLyricLane().lines[Number(button.dataset.lyricSeek)];
+      if (!target) return;
+      seek(Math.max(0, Number(target.time || 0) + lyricLineOffset(activeLyricLane())));
     });
   });
   box.querySelectorAll("[data-lyric-set]").forEach((button) => {
@@ -3734,7 +4024,7 @@ function renderLyricsLines() {
   });
   box.querySelectorAll("[data-lyric-del]").forEach((button) => {
     button.addEventListener("click", () => {
-      state.lyrics.lines.splice(Number(button.dataset.lyricDel), 1);
+      activeLyricLane().lines.splice(Number(button.dataset.lyricDel), 1);
       renderLyricsLines();
       draw();
       persistLyrics();
@@ -3749,18 +4039,25 @@ function lyricsPayload() {
     album: state.lyrics.album || "",
     offset_ms: Number(state.lyrics.offset_ms || 0),
     export_format: state.lyrics.export_format || "lrc",
-    lines: state.lyrics.lines || [],
+    lanes: state.lyrics.lanes || [],
   };
 }
 
 async function persistLyrics(showStatus = false) {
   try {
-    state.lyrics = await api.saveLyrics(lyricsPayload());
+    const active = state.activeLyricLane;
+    state.lyrics = normalizeLyrics(await api.saveLyrics(lyricsPayload()));
+    state.activeLyricLane = clamp(active, 0, state.lyrics.lanes.length - 1);
     draw();
     if (showStatus) setStatus("歌词已保存", "ok");
   } catch (error) {
     setStatus(`歌词保存失败：${error.message}`, "error");
   }
+}
+
+function scheduleLyricSave() {
+  clearTimeout(lyricSaveTimer);
+  lyricSaveTimer = setTimeout(() => persistLyrics(), 500);
 }
 
 async function saveLyricsDialog() {
@@ -3771,17 +4068,49 @@ async function saveLyricsDialog() {
   state.lyrics.export_format = $("lyricsFormat").value;
   await persistLyrics(false);
   renderLyricsLines();
+  renderTrackHeaders();
   setStatus("歌词已保存", "ok");
 }
 
-async function importLyricsFile(file) {
+async function importLyricsFile(file, mode = "replace") {
   if (!file) return;
   try {
     const data = await api.importLyrics(file);
-    state.lyrics = data;
-    if (!$("lyricsDialog").classList.contains("hidden")) openLyricsDialog();
+    const imported = normalizeLyrics(data);
+    if (mode === "lane") {
+      const lane = activeLyricLane();
+      if (!lane.lines.length) {
+        // 当前轨为空时直接填充，避免多出空轨
+        state.lyrics.lanes[state.activeLyricLane] = {
+          ...imported.lanes[0],
+          id: lane.id,
+          name: lane.name,
+          kind: lane.kind,
+        };
+      } else {
+        const startIndex = state.lyrics.lanes.length;
+        imported.lanes.forEach((item) => {
+          state.lyrics.lanes.push({ ...item, id: Math.random().toString(16).slice(2, 10) });
+        });
+        state.activeLyricLane = startIndex;
+      }
+    } else {
+      state.lyrics = imported;
+      state.activeLyricLane = 0;
+    }
+    state.selectedLyric = null;
+    await persistLyrics();
+    timeline.layout();
+    renderTrackHeaders();
+    if (!$("lyricsDialog").classList.contains("hidden")) {
+      openLyricsDialog();
+    }
     draw();
-    setStatus(`已导入歌词：${data.lines.length} 句（已转换为 ${data.export_format.toUpperCase()} 优先）`, "ok");
+    const laneCount = imported.lanes.length;
+    setStatus(
+      `已导入歌词：${data.imported_lines || 0} 句，${laneCount} 条歌词轨（转换为 ${String(data.export_format || "lrc").toUpperCase()} 优先）`,
+      "ok",
+    );
   } catch (error) {
     setStatus(`导入歌词失败：${error.message}`, "error");
   }
@@ -3810,42 +4139,116 @@ async function downloadLyricsFile() {
 function addLyricAt(time) {
   const input = window.prompt("歌词内容", "");
   if (input === null || !input.trim()) return;
-  const offset = Number(state.lyrics.offset_ms || 0) / 1000;
-  state.lyrics.lines.push({ time: Math.max(0, time - offset), text: input.trim() });
-  state.lyrics.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+  const lane = activeLyricLane();
+  const item = { time: Math.max(0, time - lyricLineOffset(lane)), text: input.trim() };
+  lane.lines.push(item);
+  sortLaneLines(lane);
+  state.selectedLyric = { lane: state.activeLyricLane, index: lane.lines.indexOf(item) };
   if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
   draw();
   persistLyrics();
 }
 
-function editLyricLine(index) {
-  const line = state.lyrics.lines[index];
+function editLyricLine(laneIndex, index) {
+  const lane = state.lyrics.lanes[laneIndex];
+  const line = lane && lane.lines[index];
   if (!line) return;
   const input = window.prompt("编辑歌词", line.text);
   if (input === null || !input.trim()) return;
   line.text = input.trim();
+  state.activeLyricLane = laneIndex;
   if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
   draw();
   persistLyrics();
 }
 
-// 用播放头位置精确校准这一句的起始时间
+// 用播放头位置精确校准当前歌词轨这一句的起始时间
 function setLyricTimeToPlayhead(index) {
-  const line = state.lyrics.lines[index];
+  const lane = activeLyricLane();
+  const line = lane.lines[index];
   if (!line) return;
-  const offset = Number(state.lyrics.offset_ms || 0) / 1000;
-  line.time = Math.max(0, Math.round((state.playhead - offset) * 1000) / 1000);
+  line.time = Math.max(
+    0,
+    Math.round((state.playhead - lyricLineOffset(lane)) * 1000) / 1000,
+  );
+  sortLaneLines(lane);
+  state.selectedLyric = { lane: state.activeLyricLane, index: lane.lines.indexOf(line) };
   if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
   draw();
   persistLyrics();
-  setStatus(`已将第 ${index + 1} 句设为 ${line.time.toFixed(3)}s`, "ok");
+  setStatus(`已将「${lane.name}」这句设为 ${line.time.toFixed(3)}s`, "ok");
 }
 
-function deleteLyricLine(index) {
-  state.lyrics.lines.splice(index, 1);
-  state.selectedLyricIndex = null;
+function deleteLyricLine(laneIndex, index) {
+  const lane = state.lyrics.lanes[laneIndex];
+  if (!lane) return;
+  lane.lines.splice(index, 1);
+  state.selectedLyric = null;
   if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
   draw();
+  persistLyrics();
+}
+
+function moveLyricLine(laneIndex, index, targetLane) {
+  const lane = state.lyrics.lanes[laneIndex];
+  const target = state.lyrics.lanes[targetLane];
+  if (!lane || !target || lane === target) return;
+  const [line] = lane.lines.splice(index, 1);
+  if (!line) return;
+  target.lines.push(line);
+  sortLaneLines(target);
+  state.activeLyricLane = targetLane;
+  state.selectedLyric = { lane: targetLane, index: target.lines.indexOf(line) };
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  renderTrackHeaders();
+  draw();
+  persistLyrics();
+  setStatus(`已移动到「${target.name}」`, "ok");
+}
+
+function addLyricLane() {
+  const name = window.prompt("新歌词轨名称", "歌词");
+  if (name === null) return;
+  const kind = name.includes("翻译") ? "translation"
+    : name.includes("音译") || name.includes("罗马") ? "transliteration"
+      : "custom";
+  state.lyrics.lanes.push(newLyricLane(name.trim() || LYRIC_LANE_KIND_NAMES[kind], kind));
+  state.activeLyricLane = state.lyrics.lanes.length - 1;
+  state.selectedLyric = null;
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  renderTrackHeaders();
+  timeline.layout();
+  draw();
+  persistLyrics();
+}
+
+function deleteLyricLane(index) {
+  if (state.lyrics.lanes.length <= 1) {
+    setStatus("至少保留一条歌词轨", "warn");
+    return;
+  }
+  const lane = state.lyrics.lanes[index];
+  if (!lane) return;
+  if (!window.confirm(`删除歌词轨「${lane.name}」及其 ${lane.lines.length} 句歌词？`)) return;
+  state.lyrics.lanes.splice(index, 1);
+  state.activeLyricLane = clamp(state.activeLyricLane, 0, state.lyrics.lanes.length - 1);
+  state.selectedLyric = null;
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  renderTrackHeaders();
+  timeline.layout();
+  draw();
+  persistLyrics();
+  setStatus(`已删除歌词轨「${lane.name}」`, "ok");
+}
+
+function renameLyricLane(index) {
+  const lane = state.lyrics.lanes[index];
+  if (!lane) return;
+  const name = window.prompt("歌词轨名称", lane.name);
+  if (name === null) return;
+  lane.name = name.trim() || lane.name;
+  renderTrackHeaders();
+  renderLyricsLines();
   persistLyrics();
 }
 
@@ -4130,16 +4533,25 @@ $("trackEqCanvas").addEventListener("pointerup", (event) => {
 });
 
 async function detectProjectBpm() {
-  let clip = findClip(state.selection);
-  if (!clip) {
-    let longest = null;
-    state.tracks.forEach((track) => {
-      track.clips.forEach((item) => {
-        const length = item.src_out - item.src_in;
-        if (!longest || length > longest.src_out - longest.src_in) longest = item;
-      });
-    });
-    clip = longest;
+  const selected = selectedClips();
+  let clip = null;
+  let source = "";
+  if (selected.length) {
+    // 选中时以选中片段的实际范围为准（多个选中取最长的一段）
+    clip = selected.reduce((best, item) => (
+      !best || (item.src_out - item.src_in) > (best.src_out - best.src_in) ? item : best
+    ), null);
+    source = "选中片段";
+  } else {
+    // 未选中时，从第一条有音频的轨道开始，取该轨最长片段
+    for (const track of state.tracks) {
+      if (!track.clips.length) continue;
+      clip = track.clips.reduce((best, item) => (
+        !best || (item.src_out - item.src_in) > (best.src_out - best.src_in) ? item : best
+      ), null);
+      source = `轨道「${track.name}」`;
+      break;
+    }
   }
   if (!clip) {
     setStatus("时间线里没有可分析的音频", "warn");
@@ -4150,13 +4562,16 @@ async function detectProjectBpm() {
     button.disabled = true;
     button.textContent = "测速中…";
   }
-  setStatus("正在检测 BPM…");
+  setStatus(`正在检测 BPM（${source}）…`);
   try {
-    const result = await api.detectBpm(clip.asset_id);
+    const result = await api.detectBpm(clip.asset_id, clip.src_in, clip.src_out);
     const bpm = Math.round(result.bpm);
     await api.updateProject(state.activeProjectId, { bpm });
     await syncProject({ preserveView: true });
-    setStatus(`检测完成：BPM ${result.bpm}（已应用到项目）`, "ok");
+    setStatus(
+      `检测完成：BPM ${result.bpm}（${source} · 分析 ${result.analyzed_seconds}s，已应用到项目）`,
+      "ok",
+    );
   } catch (error) {
     setStatus(`BPM 检测失败：${error.message}`, "error");
   } finally {
@@ -4168,7 +4583,14 @@ async function detectProjectBpm() {
 }
 
 $("trackHeaders").addEventListener("click", async (event) => {
-  if (event.target.closest(".lyrics-head")) {
+  const lyricHead = event.target.closest(".lyrics-head");
+  if (lyricHead) {
+    state.activeLyricLane = clamp(
+      Number(lyricHead.dataset.lyricLane) || 0,
+      0,
+      Math.max(0, state.lyrics.lanes.length - 1),
+    );
+    renderTrackHeaders();
     openLyricsDialog();
     return;
   }
@@ -4200,6 +4622,11 @@ $("trackHeaders").addEventListener("click", async (event) => {
 });
 
 $("trackHeaders").addEventListener("dblclick", (event) => {
+  const lyricHead = event.target.closest(".lyrics-head");
+  if (lyricHead) {
+    renameLyricLane(Number(lyricHead.dataset.lyricLane) || 0);
+    return;
+  }
   const nameEl = event.target.closest(".th-name");
   if (!nameEl) return;
   const header = nameEl.closest(".track-header");
@@ -4208,6 +4635,21 @@ $("trackHeaders").addEventListener("dblclick", (event) => {
 });
 
 $("trackHeaders").addEventListener("contextmenu", (event) => {
+  const lyricHead = event.target.closest(".lyrics-head");
+  if (lyricHead) {
+    event.preventDefault();
+    const laneIndex = Number(lyricHead.dataset.lyricLane) || 0;
+    state.activeLyricLane = clamp(laneIndex, 0, Math.max(0, state.lyrics.lanes.length - 1));
+    renderTrackHeaders();
+    showContextMenu(event.clientX, event.clientY, [
+      { label: "编辑这条歌词轨…", action: openLyricsDialog },
+      { label: "重命名歌词轨…", action: () => renameLyricLane(laneIndex) },
+      { label: "新增歌词轨…", action: addLyricLane },
+      { separator: true },
+      { label: "删除这条歌词轨", danger: true, action: () => deleteLyricLane(laneIndex) },
+    ]);
+    return;
+  }
   const header = event.target.closest(".track-header");
   if (!header) return;
   event.preventDefault();
@@ -4334,6 +4776,46 @@ $("btnCopyCmd").addEventListener("click", async () => {
 window.addEventListener("keydown", (event) => {
   if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
     return;
+  }
+  if (state.selectedLyric && !event.ctrlKey && !event.metaKey) {
+    const { lane: laneIndex, index } = state.selectedLyric;
+    const lane = state.lyrics.lanes[laneIndex];
+    const line = lane && lane.lines[index];
+    if (line) {
+      const step = event.shiftKey ? 0.5 : 0.05;
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        const delta = event.key === "ArrowRight" ? step : -step;
+        line.time = Math.max(
+          0,
+          Math.round(((Number(line.time) || 0) + delta) * 1000) / 1000,
+        );
+        sortLaneLines(lane);
+        state.selectedLyric = { lane: laneIndex, index: lane.lines.indexOf(line) };
+        if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+        draw();
+        scheduleLyricSave();
+        return;
+      }
+      if (event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        event.preventDefault();
+        const target = laneIndex + (event.key === "ArrowDown" ? 1 : -1);
+        if (target >= 0 && target < state.lyrics.lanes.length) {
+          moveLyricLine(laneIndex, index, target);
+        }
+        return;
+      }
+      if (event.key === "Delete" || event.key === "Backspace") {
+        event.preventDefault();
+        deleteLyricLine(laneIndex, index);
+        return;
+      }
+      if (event.key === "Enter") {
+        event.preventDefault();
+        seek(Math.max(0, timeline.lyricsTime(lane, line)));
+        return;
+      }
+    }
   }
   if (event.ctrlKey || event.metaKey) {
     const combo = event.key.toLowerCase();

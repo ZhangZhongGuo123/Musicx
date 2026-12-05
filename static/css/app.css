@@ -1476,6 +1476,47 @@ main {
   color: var(--ok);
 }
 
+.lyrics-lanes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.lyric-lane-tab {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.lyric-lane-tab.active {
+  color: var(--warn);
+  border-color: rgba(251, 191, 36, 0.6);
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.lyrics-head.active {
+  background: #1a1c18;
+}
+
+.lyrics-lane-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.lyrics-lane-count {
+  flex: none;
+  font-size: 9px;
+  color: var(--muted-2);
+}
+
 .lyrics-panel {
   width: 600px;
 }

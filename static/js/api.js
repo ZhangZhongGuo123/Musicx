@@ -111,7 +111,13 @@ export const api = {
     body: JSON.stringify({ direction }),
   }),
 
-  detectBpm: (assetId) => request(`/api/assets/${assetId}/bpm`),
+  detectBpm: (assetId, start, end) => {
+    const query = new URLSearchParams();
+    if (Number.isFinite(start)) query.set("start", String(start));
+    if (Number.isFinite(end)) query.set("end", String(end));
+    const suffix = query.toString() ? `?${query.toString()}` : "";
+    return request(`/api/assets/${assetId}/bpm${suffix}`);
+  },
 
   saveLyrics: (data) => request("/api/lyrics", {
     method: "PUT",
