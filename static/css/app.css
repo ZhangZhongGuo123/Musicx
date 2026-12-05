@@ -1535,6 +1535,7 @@ main {
 }
 
 .lyric-seek,
+.lyric-set,
 .lyric-del {
   flex: none;
   width: 22px;
@@ -1548,6 +1549,11 @@ main {
 }
 
 .lyric-seek:hover {
+  color: var(--accent);
+  border-color: var(--accent-line);
+}
+
+.lyric-set:hover {
   color: var(--accent);
   border-color: var(--accent-line);
 }

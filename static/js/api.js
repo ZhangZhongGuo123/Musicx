@@ -161,6 +161,16 @@ export const api = {
 
   analyzeClipFrequency: (id) => request(`/api/clips/${id}/frequency`),
 
+  getSamples: (assetId, start, end) => request(
+    `/api/assets/${assetId}/samples?start=${start}&end=${end}`,
+  ),
+
+  editSample: (clipId, srcTime, value) => request(`/api/clips/${clipId}/sample-edit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ src_time: srcTime, value }),
+  }),
+
   matchLoudness: (clipIds, targetLufs) => request("/api/clips/loudness-match", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

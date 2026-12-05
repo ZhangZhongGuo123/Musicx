@@ -7,6 +7,8 @@ const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#f
 
 // 频谱视图：按素材缓存整段频谱图，绘制片段时按 src_in/src_out 裁切
 const spectrumCache = new Map();
+// 采样级视图：按素材缓存当前窗口的原始采样值
+const sampleCache = new Map();
 
 function spectrumWidth(asset) {
   const duration = Number(asset && asset.duration) || 0;
@@ -186,34 +188,81 @@ export class Timeline {
 
     ctx.font = "10px ui-monospace, Consolas, monospace";
     ctx.textBaseline = "middle";
-    for (let bar = firstBar; bar <= lastBar; bar += 1) {
-      const barStart = bar * secondsPerBar;
-      const x = Math.round(this.timeToX(barStart)) + 0.5;
-      if (x < -40 || x > width + 40) continue;
-      const labeled = bar % labelBarStep === 0;
-      ctx.strokeStyle = labeled ? "#4a565e" : "#2c353b";
-      ctx.beginPath();
-      ctx.moveTo(x, labeled ? 6 : 14);
-      ctx.lineTo(x, RULER_H - 1);
-      ctx.stroke();
-      if (labeled) {
-        ctx.fillStyle = "#7d8a94";
-        ctx.fillText(String(bar + 1), x + 4, 8);
-      }
-      if (!showBeats) continue;
-      for (let beat = 1; beat < beatsPerBar; beat += 1) {
-        const beatX = Math.round(this.timeToX(barStart + beat * secondsPerBeat)) + 0.5;
-        if (beatX < -20 || beatX > width + 20) continue;
-        ctx.strokeStyle = "#2c353b";
+    const rulerUnit = state.rulerUnit || "bars";
+    if (rulerUnit === "bars") {
+      for (let bar = firstBar; bar <= lastBar; bar += 1) {
+        const barStart = bar * secondsPerBar;
+        const x = Math.round(this.timeToX(barStart)) + 0.5;
+        if (x < -40 || x > width + 40) continue;
+        const labeled = bar % labelBarStep === 0;
+        ctx.strokeStyle = labeled ? "#4a565e" : "#2c353b";
         ctx.beginPath();
-        ctx.moveTo(beatX, 20);
-        ctx.lineTo(beatX, RULER_H - 1);
+        ctx.moveTo(x, labeled ? 6 : 14);
+        ctx.lineTo(x, RULER_H - 1);
         ctx.stroke();
-        if (showBeatLabels) {
-          ctx.fillStyle = "#55616a";
-          ctx.font = "9px ui-monospace, Consolas, monospace";
-          ctx.fillText(`${bar + 1}.${beat + 1}`, beatX + 3, 24);
-          ctx.font = "10px ui-monospace, Consolas, monospace";
+        if (labeled) {
+          ctx.fillStyle = "#7d8a94";
+          ctx.fillText(String(bar + 1), x + 4, 8);
+        }
+        if (!showBeats) continue;
+        for (let beat = 1; beat < beatsPerBar; beat += 1) {
+          const beatX = Math.round(this.timeToX(barStart + beat * secondsPerBeat)) + 0.5;
+          if (beatX < -20 || beatX > width + 20) continue;
+          ctx.strokeStyle = "#2c353b";
+          ctx.beginPath();
+          ctx.moveTo(beatX, 20);
+          ctx.lineTo(beatX, RULER_H - 1);
+          ctx.stroke();
+          if (showBeatLabels) {
+            ctx.fillStyle = "#55616a";
+            ctx.font = "9px ui-monospace, Consolas, monospace";
+            ctx.fillText(`${bar + 1}.${beat + 1}`, beatX + 3, 24);
+            ctx.font = "10px ui-monospace, Consolas, monospace";
+          }
+        }
+      }
+    } else {
+      const sampleRate = Number(state.project && state.project.sample_rate) || 48000;
+      const minPx = 78;
+      let step;
+      if (rulerUnit === "samples") {
+        const steps = [
+          1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
+          20000, 50000, 100000, 200000, 500000, 1000000, 2000000, 5000000,
+        ];
+        const samples = steps.find((value) => (value / sampleRate) * pxPerSec >= minPx)
+          || steps[steps.length - 1];
+        step = samples / sampleRate;
+      } else {
+        const steps = [
+          0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5,
+          1, 2, 5, 10, 15, 30, 60, 120, 300, 600,
+        ];
+        step = steps.find((value) => value * pxPerSec >= minPx) || 600;
+      }
+      const first = Math.floor(startTime / step) * step;
+      for (let value = first; value <= endTime + step; value += step) {
+        const x = Math.round(this.timeToX(value)) + 0.5;
+        if (x < -80 || x > width + 80) continue;
+        ctx.strokeStyle = "#4a565e";
+        ctx.beginPath();
+        ctx.moveTo(x, 6);
+        ctx.lineTo(x, RULER_H - 1);
+        ctx.stroke();
+        ctx.fillStyle = "#7d8a94";
+        ctx.font = "10px ui-monospace, Consolas, monospace";
+        const label = rulerUnit === "samples"
+          ? String(Math.round(value * sampleRate))
+          : this.formatRulerTime(value, step);
+        ctx.fillText(label, x + 4, 8);
+        for (let minor = 1; minor < 5; minor += 1) {
+          const minorX = Math.round(this.timeToX(value + (step * minor) / 5)) + 0.5;
+          if (minorX < 0 || minorX > width) continue;
+          ctx.strokeStyle = "#2c353b";
+          ctx.beginPath();
+          ctx.moveTo(minorX, 18);
+          ctx.lineTo(minorX, RULER_H - 1);
+          ctx.stroke();
         }
       }
     }
@@ -395,6 +444,115 @@ export class Timeline {
     });
   }
 
+  formatRulerTime(seconds, step) {
+    const total = Math.max(0, seconds);
+    const minutes = Math.floor(total / 60);
+    const secs = total % 60;
+    if (step < 0.1) return `${minutes}:${secs.toFixed(3).padStart(6, "0")}`;
+    if (step < 1) return `${minutes}:${secs.toFixed(2).padStart(5, "0")}`;
+    return `${minutes}:${String(Math.floor(secs)).padStart(2, "0")}`;
+  }
+
+  // 当前视口内片段对应的素材时间范围
+  visibleSrcRange(clip) {
+    const inTime = clip.src_in + (this.xToTime(0) - clip.start);
+    const outTime = clip.src_in + (this.xToTime(this.width) - clip.start);
+    return {
+      start: Math.max(clip.src_in, Math.min(inTime, outTime)),
+      end: Math.min(clip.src_out, Math.max(inTime, outTime)),
+    };
+  }
+
+  sampleEntry(asset, srcStart, srcEnd) {
+    if (!asset || srcEnd <= srcStart) return null;
+    const rate = Number(asset.sample_rate) || 48000;
+    if (this.state.pxPerSec < rate * 0.9) return null;
+    let entry = sampleCache.get(asset.id);
+    if (!entry) {
+      entry = { loaded: false, failed: false, pending: false, start: 0, rate, values: [] };
+      sampleCache.set(asset.id, entry);
+    }
+    if (entry.failed) return null;
+    const covered = entry.loaded
+      && srcStart >= entry.start - 1e-6
+      && srcEnd <= entry.start + entry.values.length / entry.rate + 1e-6;
+    if (!covered && !entry.pending) {
+      entry.pending = true;
+      const pad = 0.15;
+      const start = Math.max(0, srcStart - pad);
+      const duration = Number(asset.duration) || srcEnd + pad;
+      // 接口单次最多返回 1 秒，窗口过大时截断
+      const end = Math.min(duration, srcEnd + pad, start + 1.0);
+      fetch(`/api/assets/${asset.id}/samples?start=${start.toFixed(6)}&end=${end.toFixed(6)}`)
+        .then((response) => response.json())
+        .then((data) => {
+          entry.start = Number(data.start) || 0;
+          entry.rate = Number(data.rate) || rate;
+          entry.values = Array.isArray(data.values) ? data.values : [];
+          entry.loaded = true;
+          entry.pending = false;
+          this.draw();
+        })
+        .catch(() => {
+          entry.failed = true;
+          entry.pending = false;
+        });
+    }
+    return entry;
+  }
+
+  drawSampleCurve(ctx, clip, asset, entry, x0, x1, top, height) {
+    if (!entry.loaded || !entry.values.length) return;
+    const rate = entry.rate;
+    // 只绘制可见范围内的采样，避免深度放大时遍历整段素材
+    const visibleIn = Math.max(clip.src_in, clip.src_in + (this.xToTime(0) - clip.start));
+    const visibleOut = Math.min(clip.src_out, clip.src_in + (this.xToTime(this.width) - clip.start));
+    if (visibleOut <= visibleIn) return;
+    const first = Math.max(0, Math.floor((visibleIn - entry.start) * rate) - 1);
+    const last = Math.min(
+      entry.values.length,
+      Math.ceil((visibleOut - entry.start) * rate) + 1,
+    );
+    if (last <= first) return;
+    const spacing = this.state.pxPerSec / rate;
+    const overrides = this.state.sampleOverrides;
+    ctx.save();
+    roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
+    ctx.clip();
+    ctx.strokeStyle = "rgba(34, 211, 238, 0.92)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    let started = false;
+    for (let index = first; index < last; index += 1) {
+      const srcTime = entry.start + index / rate;
+      const key = `${asset.id}:${index}`;
+      const value = overrides && overrides.has(key) ? overrides.get(key) : entry.values[index];
+      const x = this.timeToX(clip.start + srcTime - clip.src_in);
+      const y = top + height / 2 - clampX(value, -1, 1) * (height / 2 - 3);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
+    if (spacing >= 4) {
+      for (let index = first; index < last; index += 1) {
+        const srcTime = entry.start + index / rate;
+        const key = `${asset.id}:${index}`;
+        const value = overrides && overrides.has(key) ? overrides.get(key) : entry.values[index];
+        const x = this.timeToX(clip.start + srcTime - clip.src_in);
+        const y = top + height / 2 - clampX(value, -1, 1) * (height / 2 - 3);
+        ctx.beginPath();
+        ctx.arc(x, y, 1.6, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(34, 211, 238, 0.95)";
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
   spectrumEntry(asset) {
     if (!asset) return null;
     const width = spectrumWidth(asset);
@@ -497,66 +655,42 @@ export class Timeline {
       const endX = Math.min(this.width, Math.ceil(x1));
 
       const color = selected ? "rgba(34, 211, 238, 0.78)" : "rgba(126, 160, 172, 0.55)";
-      const detailed = Boolean(fine) && pxPerSec >= 8000;
-      const sampleRate = asset && asset.sample_rate ? asset.sample_rate : 44100;
-      const pxPerSample = pxPerSec / sampleRate;
-
-      if (detailed) {
-        // 高倍缩放：画连续波形轮廓，足够放大时再标出采样点
+      // 只要拿到细节峰值就用连续轮廓绘制，避免放大时突然切换成另一种视图
+      const points = [];
+      if (fine) {
         const span = detail.end - detail.start;
         const rate = detail.peaks.length / span;
         const from = Math.max(0, Math.floor((this.xToTime(startX) - detail.start) * rate));
         const to = Math.min(detail.peaks.length, Math.ceil((this.xToTime(endX) - detail.start) * rate));
-        const points = [];
         for (let i = from; i < to; i += 1) {
           const seconds = detail.start + i / rate;
           if (seconds < clip.src_in || seconds > clip.src_in + length) continue;
           points.push([seconds, Math.max(0, detail.peaks[i]) * half]);
         }
-        if (points.length > 1) {
-          ctx.fillStyle = color;
-          ctx.beginPath();
-          for (let i = 0; i < points.length; i += 1) {
-            const x = this.timeToX(points[i][0]);
-            const y = centerY - points[i][1];
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          }
-          for (let i = points.length - 1; i >= 0; i -= 1) {
-            ctx.lineTo(this.timeToX(points[i][0]), centerY + points[i][1]);
-          }
-          ctx.closePath();
-          ctx.fill();
+      }
 
-          if (pxPerSample >= 1.8) {
-            for (let i = 0; i < points.length; i += 1) {
-              const x = this.timeToX(points[i][0]);
-              if (x < -2 || x > this.width + 2) continue;
-              ctx.fillRect(x - 0.75, centerY - points[i][1], 1.5, 1.5);
-              ctx.fillRect(x - 0.75, centerY + points[i][1] - 1.5, 1.5, 1.5);
-            }
-          }
+      if (points.length > 1) {
+        // 高倍缩放：画连续波形轮廓
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        for (let i = 0; i < points.length; i += 1) {
+          const x = this.timeToX(points[i][0]);
+          const y = centerY - points[i][1];
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
         }
+        for (let i = points.length - 1; i >= 0; i -= 1) {
+          ctx.lineTo(this.timeToX(points[i][0]), centerY + points[i][1]);
+        }
+        ctx.closePath();
+        ctx.fill();
       } else {
         ctx.fillStyle = color;
         for (let x = startX; x < endX; x += 1) {
           const seconds = clip.src_in + (x - x0) / pxPerSec;
-          let amplitude = -1;
-          if (fine) {
-            const span = detail.end - detail.start;
-            if (span > 0 && seconds >= detail.start && seconds <= detail.end) {
-              const index = Math.min(
-                detail.peaks.length - 1,
-                Math.max(0, Math.floor((seconds - detail.start) / span * detail.peaks.length))
-              );
-              amplitude = detail.peaks[index] * half;
-            }
-          }
-          if (amplitude < 0) {
-            const index = Math.floor(seconds * peaksPerSec);
-            if (index < 0 || index >= peaks.length) continue;
-            amplitude = peaks[index] * half;
-          }
+          const index = Math.floor(seconds * peaksPerSec);
+          if (index < 0 || index >= peaks.length) continue;
+          const amplitude = peaks[index] * half;
           if (amplitude <= 0.1) continue;
           ctx.fillRect(x, centerY - amplitude, 1, amplitude * 2);
         }
@@ -579,6 +713,13 @@ export class Timeline {
         ctx.stroke();
       }
       ctx.restore();
+    }
+
+    // 采样级视图：深度放大后绘制逐采样曲线并可拖动采样点
+    const sampleRange = this.visibleSrcRange(clip);
+    const sampleEntry = this.sampleEntry(asset, sampleRange.start, sampleRange.end);
+    if (sampleEntry && sampleEntry.loaded) {
+      this.drawSampleCurve(ctx, clip, asset, sampleEntry, x0, x1, top, height);
     }
 
     // 频谱修复选区
@@ -682,6 +823,44 @@ export class Timeline {
     ctx.restore();
   }
 
+  // 采样级命中：返回离鼠标最近的采样点；只有在放大到采样可分辨时才启用
+  sampleHit(clip, track, trackIndex, asset, x, y) {
+    if (!asset) return null;
+    const range = this.visibleSrcRange(clip);
+    const entry = this.sampleEntry(asset, range.start, range.end);
+    if (!entry || !entry.loaded || !entry.values.length) return null;
+    const rate = entry.rate;
+    const spacing = this.state.pxPerSec / rate;
+    if (spacing < 1.0) return null;
+    const srcTime = clip.src_in + (this.xToTime(x) - clip.start);
+    if (srcTime < clip.src_in - 1e-6 || srcTime > clip.src_out + 1e-6) return null;
+    const index = Math.round((srcTime - entry.start) * rate);
+    if (index < 0 || index >= entry.values.length) return null;
+    const sampleTime = entry.start + index / rate;
+    const top = RULER_H + LYRICS_H + trackIndex * TRACK_H + 8;
+    const height = TRACK_H - 16;
+    const overrides = this.state.sampleOverrides;
+    const key = `${asset.id}:${index}`;
+    const value = overrides && overrides.has(key) ? overrides.get(key) : entry.values[index];
+    const px = this.timeToX(clip.start + sampleTime - clip.src_in);
+    const py = top + height / 2 - clampX(value, -1, 1) * (height / 2 - 3);
+    const radius = Math.max(4, spacing / 2);
+    if (Math.abs(x - px) <= radius && Math.abs(y - py) <= 9) {
+      return {
+        type: "sample",
+        clip,
+        track,
+        trackIndex,
+        asset,
+        entry,
+        index,
+        srcTime: sampleTime,
+        value,
+      };
+    }
+    return null;
+  }
+
   hitTest(x, y) {
     if (y < RULER_H) {
       const time = this.xToTime(x);
@@ -730,6 +909,10 @@ export class Timeline {
       const x0 = this.timeToX(clip.start);
       const x1 = this.timeToX(clip.start + length);
       if (x >= x0 - 4 && x <= x1 + 4) {
+        // 采样级视图：优先命中波形曲线上的单个采样点，便于上下拖动改值
+        const asset = this.state.assetMap ? this.state.assetMap.get(clip.asset_id) : null;
+        const sample = this.sampleHit(clip, track, trackIndex, asset, x, y);
+        if (sample) return sample;
         if (this.state.selectedIds.has(clip.id)) {
           const fadeIn = Math.min(clip.fade_in || 0, length);
           const fadeOut = Math.min(clip.fade_out || 0, length);

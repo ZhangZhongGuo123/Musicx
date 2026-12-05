@@ -3205,6 +3205,165 @@ def api_clip_frequency(clip_id: str):
     })
 
 
+@app.get("/api/assets/<asset_id>/samples")
+def api_asset_samples(asset_id: str):
+    """返回素材指定时间窗口的原始采样值，供采样级波形显示。"""
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if asset is None:
+        return json_error("素材不存在", 404)
+    rate = int(asset["sample_rate"] or 48000) or 48000
+    duration = float(asset["duration"] or 0)
+    try:
+        start = float(request.args.get("start", 0))
+        end = float(request.args.get("end", start + 0.1))
+    except (TypeError, ValueError):
+        return json_error("时间参数不合法")
+    start = max(0.0, start)
+    end = min(duration if duration > 0 else end, end)
+    if end <= start:
+        return json_error("时间范围不合法")
+    if end - start > 1.0:
+        return json_error("采样窗口过大", 400)
+
+    # 保留原始声道数再自行混音，避免 ffmpeg 的 -ac 1 立体声降混带来 +3dB 增益
+    channels = max(1, int(asset["channels"] or 1))
+    args = [
+        FFMPEG, "-v", "error",
+        "-ss", f"{start:.6f}",
+        "-t", f"{end - start:.6f}",
+        "-i", asset["path"],
+        "-map", "0:a",
+        "-ac", str(channels), "-ar", str(rate),
+        "-f", "f32le", "-",
+    ]
+    result = subprocess.run(args, capture_output=True)
+    if result.returncode != 0 or not result.stdout:
+        return json_error("采样读取失败", 500)
+    raw = array("f")
+    raw.frombytes(result.stdout[: (len(result.stdout) // 4) * 4])
+    if sys.byteorder == "big":
+        raw.byteswap()
+    frame_count = len(raw) // channels
+    values = [
+        round(sum(raw[frame * channels + channel] for channel in range(channels)) / channels, 5)
+        for frame in range(frame_count)
+    ]
+    return jsonify({
+        "asset_id": asset_id,
+        "rate": rate,
+        "start": round(start, 6),
+        "values": values,
+    })
+
+
+@app.post("/api/clips/<clip_id>/sample-edit")
+def api_sample_edit(clip_id: str):
+    """把片段某个采样点的值改为指定幅度（破坏性，生成新素材）。"""
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if asset is None:
+        return json_error("片段引用的素材不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    try:
+        src_time = float(data.get("src_time"))
+        value = float(data.get("value"))
+    except (TypeError, ValueError):
+        return json_error("采样参数不合法")
+    rate = int(asset["sample_rate"] or 48000) or 48000
+    channels = int(asset["channels"] or 1) or 1
+    value = max(-1.0, min(1.0, value))
+
+    raw_path = EXPORT_DIR / f"sample_{uuid.uuid4().hex}.f32"
+    decode_args = [
+        FFMPEG, "-v", "error", "-y",
+        "-i", asset["path"],
+        "-map", "0:a",
+        "-ac", str(channels), "-ar", str(rate),
+        "-f", "f32le", str(raw_path),
+    ]
+    decoded = subprocess.run(decode_args, capture_output=True, text=True)
+    if decoded.returncode != 0 or not raw_path.exists():
+        raw_path.unlink(missing_ok=True)
+        return json_error("采样读取失败", 500)
+
+    try:
+        samples = array("f")
+        samples.frombytes(raw_path.read_bytes())
+        if sys.byteorder == "big":
+            samples.byteswap()
+        frame_count = len(samples) // channels
+        if frame_count <= 0:
+            return json_error("素材没有可编辑的采样", 400)
+        index = max(0, min(frame_count - 1, int(round(src_time * rate))))
+        for channel in range(channels):
+            samples[index * channels + channel] = value
+        with raw_path.open("wb") as handle:
+            samples.tofile(handle)
+
+        new_asset_id = uuid.uuid4().hex
+        output = ASSET_DIR / f"{new_asset_id}.wav"
+        encode_args = [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "f32le", "-ar", str(rate), "-ac", str(channels),
+            "-i", str(raw_path),
+            "-c:a", "pcm_s16le", str(output),
+        ]
+        encoded = subprocess.run(encode_args, capture_output=True, text=True)
+        if encoded.returncode != 0 or not output.exists():
+            output.unlink(missing_ok=True)
+            return json_error("采样写回失败", 500)
+
+        try:
+            meta = probe_audio(output)
+        except Exception as exc:  # noqa: BLE001
+            output.unlink(missing_ok=True)
+            return json_error(f"采样结果无法读取：{exc}", 500)
+        try:
+            peaks = compute_peaks(output, meta["duration"])
+        except Exception:  # noqa: BLE001
+            peaks = []
+        (PEAK_DIR / f"{new_asset_id}.json").write_text(
+            json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
+        )
+        display_name = f"{safe_file_stem(asset['filename'])}_样本编辑.wav"
+        execute(
+            "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
+            "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_asset_id,
+                asset["project_id"],
+                display_name,
+                str(output),
+                meta["duration"],
+                meta["sample_rate"],
+                meta["channels"],
+                meta["bitrate"],
+                meta["codec"],
+                meta["size"],
+                now_iso(),
+            ),
+        )
+        execute(
+            "UPDATE clips SET asset_id = ? WHERE id = ?",
+            (new_asset_id, clip_id),
+        )
+    finally:
+        raw_path.unlink(missing_ok=True)
+
+    new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    new_asset = query_one("SELECT * FROM assets WHERE id = ?", (new_asset_id,))
+    return jsonify({
+        "clip": serialize_clip(new_clip),
+        "asset": serialize_asset(new_asset),
+        "src_time": src_time,
+        "value": value,
+        "sample_index": index,
+    })
+
+
 @app.get("/api/assets/<asset_id>/bpm")
 def api_asset_bpm(asset_id: str):
     """用能量通量自相关估计音频速度（BPM）。"""

@@ -4,7 +4,8 @@ import { Timeline, RULER_H, LYRICS_H, TRACK_H } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
 const MIN_CLIP = 0.05;
-const MAX_ZOOM = 300000;
+const MAX_ZOOM = 400000;
+const MAX_CANVAS_WIDTH = 32000000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
 const TRACK_EQ_DEFAULT = [
@@ -14,6 +15,18 @@ const TRACK_EQ_DEFAULT = [
   { type: "highshelf", freq: 12000, gain: 0, q: 0.7 },
 ];
 const TRACK_EQ_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24"];
+
+const RULER_UNITS = ["bars", "seconds", "samples"];
+const RULER_UNIT_LABELS = { bars: "小节 / 拍", seconds: "秒", samples: "采样点" };
+
+function loadRulerUnit() {
+  try {
+    const saved = localStorage.getItem("musicx.rulerUnit");
+    return RULER_UNITS.includes(saved) ? saved : "bars";
+  } catch (error) {
+    return "bars";
+  }
+}
 
 const state = {
   project: null,
@@ -45,6 +58,8 @@ const state = {
   draggingAssetId: null,
   lyrics: { title: "", artist: "", album: "", offset_ms: 0, export_format: "lrc", lines: [] },
   selectedLyricIndex: null,
+  rulerUnit: loadRulerUnit(),
+  sampleOverrides: new Map(),
 };
 
 const player = new Player();
@@ -55,6 +70,7 @@ const canvas = $("timelineCanvas");
 const timeline = new Timeline(canvas, scrollEl, $("timelineInner"), state);
 
 let drag = null;
+let sampleDrag = null;
 let pan = null;
 let marqueeDrag = null;
 let spectralDrag = null;
@@ -82,8 +98,8 @@ function clamp(value, min, max) {
 
 function maxZoom() {
   const seconds = Math.max(30, state.viewDuration || 30);
-  // 控制时间线总宽度，避免浏览器布局宽度上限导致无法滚动
-  return clamp(Math.floor(20000000 / seconds), 2000, MAX_ZOOM);
+  // 控制时间线总宽度，同时允许放大到单采样级
+  return clamp(Math.floor(MAX_CANVAS_WIDTH / seconds), 2000, MAX_ZOOM);
 }
 
 function viewCenterTime() {
@@ -2608,6 +2624,38 @@ async function exportProject() {
 }
 
 // ---------------------------------------------------------------------------
+// 时间轴单位
+// ---------------------------------------------------------------------------
+
+function setRulerUnit(unit) {
+  if (!RULER_UNITS.includes(unit)) return;
+  state.rulerUnit = unit;
+  try {
+    localStorage.setItem("musicx.rulerUnit", unit);
+  } catch (error) {
+    // 隐私模式等场景下忽略持久化失败
+  }
+  draw();
+  setStatus(`时间轴单位：${RULER_UNIT_LABELS[unit]}`);
+}
+
+function rulerUnitMenu() {
+  const items = RULER_UNITS.map((unit) => ({
+    label: `${state.rulerUnit === unit ? "✓ " : "　"}${RULER_UNIT_LABELS[unit]}`,
+    action: () => setRulerUnit(unit),
+  }));
+  items.push({ separator: true });
+  items.push({
+    label: "回到起点",
+    action: () => {
+      scrollEl.scrollLeft = 0;
+      draw();
+    },
+  });
+  return items;
+}
+
+// ---------------------------------------------------------------------------
 // 缩放
 // ---------------------------------------------------------------------------
 
@@ -2738,6 +2786,27 @@ canvas.addEventListener("pointerdown", (event) => {
     };
     state.marquee = { x0: point.x, y0: point.y, x1: point.x, y1: point.y };
     canvas.setPointerCapture(event.pointerId);
+    draw();
+    return;
+  }
+
+  if (hit.type === "sample") {
+    if (state.tool !== "select") return;
+    selectClip(hit.clip.id);
+    state.activeTrackIndex = hit.trackIndex;
+    sampleDrag = {
+      clip: hit.clip,
+      asset: hit.asset,
+      index: hit.index,
+      srcTime: hit.srcTime,
+      trackIndex: hit.trackIndex,
+      value: hit.value,
+      startY: point.y,
+      moved: false,
+    };
+    canvas.setPointerCapture(event.pointerId);
+    event.preventDefault();
+    renderInspector();
     draw();
     return;
   }
@@ -2889,6 +2958,17 @@ canvas.addEventListener("pointermove", (event) => {
     }
     return;
   }
+  if (sampleDrag) {
+    const point = pointOf(event);
+    const top = RULER_H + LYRICS_H + sampleDrag.trackIndex * TRACK_H + 8;
+    const height = TRACK_H - 16;
+    const value = clamp((top + height / 2 - point.y) / (height / 2 - 3), -1, 1);
+    state.sampleOverrides.set(`${sampleDrag.asset.id}:${sampleDrag.index}`, value);
+    sampleDrag.value = value;
+    if (Math.abs(point.y - sampleDrag.startY) >= 2) sampleDrag.moved = true;
+    draw();
+    return;
+  }
   if (marqueeDrag) {
     const point = pointOf(event);
     state.marquee = {
@@ -2913,6 +2993,7 @@ canvas.addEventListener("pointermove", (event) => {
     if (state.tool === "select") {
       if (hit && hit.type === "ruler") cursor = "ew-resize";
       if (hit && hit.type === "marker") cursor = "pointer";
+      if (hit && hit.type === "sample") cursor = "ns-resize";
       if (hit && hit.type === "clip") {
         if (hit.envelope !== undefined) cursor = "ns-resize";
         else cursor = hit.edge || hit.fade ? "ew-resize" : "grab";
@@ -3061,6 +3142,33 @@ async function finishDrag(event) {
     setStatus(ids.length ? `已选中 ${state.selectedIds.size} 个片段` : "未选中片段");
     return;
   }
+  if (sampleDrag) {
+    const current = sampleDrag;
+    sampleDrag = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    canvas.style.cursor = toolCursor();
+    if (!current.moved) {
+      state.sampleOverrides.delete(`${current.asset.id}:${current.index}`);
+      draw();
+      return;
+    }
+    const key = `${current.asset.id}:${current.index}`;
+    try {
+      await api.editSample(current.clip.id, current.srcTime, current.value);
+      state.sampleOverrides.delete(key);
+      await refreshAfterEdit({ preserveView: true });
+      setStatus(`已修改采样点 ${current.srcTime.toFixed(6)}s → ${current.value.toFixed(4)}`);
+    } catch (error) {
+      state.sampleOverrides.delete(key);
+      draw();
+      setStatus(`采样编辑失败：${error.message}`, "error");
+    }
+    return;
+  }
   if (!drag) return;
   const current = drag;
   drag = null;
@@ -3168,6 +3276,10 @@ canvas.addEventListener("contextmenu", (event) => {
       { label: "重命名标记", action: () => renameMarker(hit.marker) },
       { label: "删除标记", danger: true, action: () => deleteMarker(hit.marker) },
     ]);
+    return;
+  }
+  if (hit && hit.type === "ruler") {
+    showContextMenu(event.clientX, event.clientY, rulerUnitMenu());
     return;
   }
   if (hit && hit.type === "lyric") {
@@ -3588,6 +3700,7 @@ function renderLyricsLines() {
   box.innerHTML = lines.map((line, index) => `
     <div class="lyric-row ${state.selectedLyricIndex === index ? "active" : ""}">
       <button class="lyric-seek" data-lyric-seek="${index}" title="跳到这句">▶</button>
+      <button class="lyric-set" data-lyric-set="${index}" title="把开始时间设为播放头">⏱</button>
       <input class="lyric-time" type="number" min="0" step="0.01" value="${(Number(line.time) || 0).toFixed(2)}" data-lyric-time="${index}" title="开始时间（秒）">
       <input class="lyric-text" type="text" maxlength="500" value="${escapeHtml(line.text)}" data-lyric-text="${index}">
       <button class="lyric-del" data-lyric-del="${index}" title="删除这句">×</button>
@@ -3612,6 +3725,11 @@ function renderLyricsLines() {
       if (!line) return;
       const offset = Number(state.lyrics.offset_ms || 0) / 1000;
       seek(Math.max(0, Number(line.time || 0) + offset));
+    });
+  });
+  box.querySelectorAll("[data-lyric-set]").forEach((button) => {
+    button.addEventListener("click", () => {
+      setLyricTimeToPlayhead(Number(button.dataset.lyricSet));
     });
   });
   box.querySelectorAll("[data-lyric-del]").forEach((button) => {
@@ -3709,6 +3827,18 @@ function editLyricLine(index) {
   if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
   draw();
   persistLyrics();
+}
+
+// 用播放头位置精确校准这一句的起始时间
+function setLyricTimeToPlayhead(index) {
+  const line = state.lyrics.lines[index];
+  if (!line) return;
+  const offset = Number(state.lyrics.offset_ms || 0) / 1000;
+  line.time = Math.max(0, Math.round((state.playhead - offset) * 1000) / 1000);
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  draw();
+  persistLyrics();
+  setStatus(`已将第 ${index + 1} 句设为 ${line.time.toFixed(3)}s`, "ok");
 }
 
 function deleteLyricLine(index) {
