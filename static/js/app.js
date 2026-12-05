@@ -3317,7 +3317,7 @@ canvas.addEventListener("drop", (event) => {
   const files = [...(event.dataTransfer.files || [])];
   if (files.length) {
     draw();
-    uploadFiles(files);
+    handleDroppedFiles(files);
     return;
   }
 
@@ -3351,9 +3351,28 @@ window.addEventListener("drop", (event) => {
   draw();
   if (event.dataTransfer && event.dataTransfer.files && event.dataTransfer.files.length) {
     event.preventDefault();
-    uploadFiles(event.dataTransfer.files);
+    handleDroppedFiles([...event.dataTransfer.files]);
   }
 });
+
+const LYRIC_EXTENSIONS = new Set(["lrc", "srt", "txt", "krc", "qrc", "yrc"]);
+
+function isLyricFile(file) {
+  const extension = String(file.name || "").split(".").pop().toLowerCase();
+  return LYRIC_EXTENSIONS.has(extension);
+}
+
+function handleDroppedFiles(files) {
+  const lyricFiles = files.filter(isLyricFile);
+  const audioFiles = files.filter((file) => !isLyricFile(file));
+  if (lyricFiles.length) {
+    importLyricsFile(lyricFiles[0]);
+    if (lyricFiles.length > 1) {
+      setStatus("一次导入一个歌词文件，已导入第一个", "warn");
+    }
+  }
+  if (audioFiles.length) uploadFiles(audioFiles);
+}
 
 $("btnUpload").addEventListener("click", () => $("fileInput").click());
 $("btnImport").addEventListener("click", () => $("fileInput").click());
