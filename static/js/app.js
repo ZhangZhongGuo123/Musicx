@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { Player } from "./player.js";
-import { Timeline, RULER_H, TRACK_H } from "./timeline.js";
+import { Timeline, RULER_H, LYRICS_H, TRACK_H } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
 const MIN_CLIP = 0.05;
@@ -43,6 +43,8 @@ const state = {
   dropPreview: null,
   detailPeaks: new Map(),
   draggingAssetId: null,
+  lyrics: { title: "", artist: "", album: "", offset_ms: 0, export_format: "lrc", lines: [] },
+  selectedLyricIndex: null,
 };
 
 const player = new Player();
@@ -454,6 +456,17 @@ function applyProject(data, options = {}) {
   state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
   state.markers = data.markers || [];
   state.tracks = data.tracks;
+  state.lyrics = data.lyrics || {
+    title: "",
+    artist: "",
+    album: "",
+    offset_ms: 0,
+    export_format: "lrc",
+    lines: [],
+  };
+  if (previousProjectId !== null && previousProjectId !== state.project.id) {
+    state.selectedLyricIndex = null;
+  }
   if (state.selectedAssetId && !state.assetMap.has(state.selectedAssetId)) {
     state.selectedAssetId = null;
   }
@@ -656,7 +669,14 @@ function renderTrackHeaders() {
     </div>
     `;
   }).join("");
-  wrap.innerHTML = '<div class="headers-spacer"></div>' + rows;
+  wrap.innerHTML = `
+    <div class="headers-spacer"></div>
+    <div class="lyrics-head" title="歌词轨">
+      <span>歌词</span>
+      <button class="mini" id="btnLyricsOpen">编辑</button>
+    </div>
+    ${rows}
+  `;
 }
 
 function renderInspector() {
@@ -1457,7 +1477,7 @@ function showSpectralPanel(selection) {
   );
   const rect = canvas.getBoundingClientRect();
   const left = rect.left + timeline.timeToX(clip.start + selection.start);
-  const top = rect.top + RULER_H + Math.max(0, trackIndex) * TRACK_H;
+  const top = rect.top + RULER_H + LYRICS_H + Math.max(0, trackIndex) * TRACK_H;
   panel.style.left = `${clamp(left, rect.left + 8, window.innerWidth - 300)}px`;
   panel.style.top = `${Math.max(48, top - 34)}px`;
   $("spectralInfo").textContent = (
@@ -2722,6 +2742,19 @@ canvas.addEventListener("pointerdown", (event) => {
     return;
   }
 
+  if (hit.type === "lyric") {
+    state.selectedLyricIndex = hit.index;
+    seek(Math.max(0, timeline.lyricsTime(hit.line)));
+    draw();
+    return;
+  }
+  if (hit.type === "lyricLane") {
+    state.selectedLyricIndex = null;
+    seek(Math.max(0, hit.time));
+    draw();
+    return;
+  }
+
   if (state.tool === "razor") {
     if (hit.type === "clip") splitClipAt(hit.clip, hit.time);
     return;
@@ -2782,7 +2815,7 @@ canvas.addEventListener("pointerdown", (event) => {
     spectralDrag = {
       clip: hit.clip,
       trackIndex: hit.trackIndex,
-      top: RULER_H + hit.trackIndex * TRACK_H + 8,
+      top: RULER_H + LYRICS_H + hit.trackIndex * TRACK_H + 8,
       height: TRACK_H - 16,
       startX: point.x,
       startY: point.y,
@@ -3006,7 +3039,7 @@ async function finishDrag(event) {
     const bottom = Math.max(stateMarquee.y0, stateMarquee.y1);
     const ids = [];
     state.tracks.forEach((track, index) => {
-      const trackTop = RULER_H + index * TRACK_H + 8;
+      const trackTop = RULER_H + LYRICS_H + index * TRACK_H + 8;
       const trackBottom = trackTop + TRACK_H - 16;
       if (trackBottom < top || trackTop > bottom) return;
       track.clips.forEach((clip) => {
@@ -3137,6 +3170,25 @@ canvas.addEventListener("contextmenu", (event) => {
     ]);
     return;
   }
+  if (hit && hit.type === "lyric") {
+    state.selectedLyricIndex = hit.index;
+    draw();
+    showContextMenu(event.clientX, event.clientY, [
+      { label: "跳转到该句", action: () => seek(Math.max(0, timeline.lyricsTime(hit.line))) },
+      { label: "编辑这句歌词", action: () => editLyricLine(hit.index) },
+      { separator: true },
+      { label: "删除这句歌词", danger: true, action: () => deleteLyricLine(hit.index) },
+    ]);
+    return;
+  }
+  if (hit && hit.type === "lyricLane") {
+    showContextMenu(event.clientX, event.clientY, [
+      { label: "导入歌词文件…", action: () => $("lyricsFileInput").click() },
+      { label: "编辑歌词…", action: openLyricsDialog },
+      { label: "在此添加歌词", action: () => addLyricAt(hit.time) },
+    ]);
+    return;
+  }
   if (hit && hit.type === "clip" && hit.envelope !== undefined) {
     showContextMenu(event.clientX, event.clientY, [
       {
@@ -3181,6 +3233,14 @@ canvas.addEventListener("dblclick", (event) => {
   const hit = timeline.hitTest(point.x, point.y);
   if (hit && hit.type === "marker") {
     renameMarker(hit.marker);
+    return;
+  }
+  if (hit && hit.type === "lyric") {
+    editLyricLine(hit.index);
+    return;
+  }
+  if (hit && hit.type === "lyricLane") {
+    addLyricAt(hit.time);
     return;
   }
   if (hit && hit.type === "clip" && Array.isArray(hit.clip.envelope) && hit.clip.envelope.length) {
@@ -3338,6 +3398,26 @@ $("btnProjectMenu").addEventListener("click", (event) => {
 });
 
 $("btnCloseProjectDialog").addEventListener("click", closeProjectDialog);
+
+$("btnLyrics").addEventListener("click", openLyricsDialog);
+$("btnLyricsClose").addEventListener("click", () => $("lyricsDialog").classList.add("hidden"));
+$("btnLyricsSave").addEventListener("click", saveLyricsDialog);
+$("btnLyricsImport").addEventListener("click", () => $("lyricsFileInput").click());
+$("lyricsFileInput").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  event.target.value = "";
+  await importLyricsFile(file);
+});
+$("btnLyricsAdd").addEventListener("click", () => addLyricAt(state.playhead));
+$("btnLyricsDownload").addEventListener("click", downloadLyricsFile);
+$("lyricsFormat").addEventListener("change", () => {
+  state.lyrics.export_format = $("lyricsFormat").value;
+  persistLyrics();
+});
+$("lyricsOffset").addEventListener("input", () => {
+  state.lyrics.offset_ms = Number($("lyricsOffset").value) || 0;
+  draw();
+});
 $("btnCancelProject").addEventListener("click", closeProjectDialog);
 $("btnSaveProject").addEventListener("click", saveProjectDialog);
 $("projectDialog").addEventListener("click", (event) => {
@@ -3462,6 +3542,162 @@ async function moveTrackById(trackId, direction) {
   } catch (error) {
     setStatus(`移动轨道失败：${error.message}`, "error");
   }
+}
+
+// ---------------------------------------------------------------------------
+// 歌词轨
+// ---------------------------------------------------------------------------
+
+function openLyricsDialog() {
+  const lyrics = state.lyrics || {};
+  $("lyricsTitle").value = lyrics.title || "";
+  $("lyricsArtist").value = lyrics.artist || "";
+  $("lyricsAlbum").value = lyrics.album || "";
+  $("lyricsOffset").value = Number(lyrics.offset_ms || 0);
+  $("lyricsFormat").value = lyrics.export_format || "lrc";
+  $("lyricsDialog").classList.remove("hidden");
+  renderLyricsLines();
+}
+
+function renderLyricsLines() {
+  const box = $("lyricsLines");
+  const lines = state.lyrics.lines || [];
+  if (!lines.length) {
+    box.innerHTML = '<div class="empty">还没有歌词。导入歌词文件，或在播放头添加一句。</div>';
+    return;
+  }
+  box.innerHTML = lines.map((line, index) => `
+    <div class="lyric-row ${state.selectedLyricIndex === index ? "active" : ""}">
+      <button class="lyric-seek" data-lyric-seek="${index}" title="跳到这句">▶</button>
+      <input class="lyric-time" type="number" min="0" step="0.01" value="${(Number(line.time) || 0).toFixed(2)}" data-lyric-time="${index}" title="开始时间（秒）">
+      <input class="lyric-text" type="text" maxlength="500" value="${escapeHtml(line.text)}" data-lyric-text="${index}">
+      <button class="lyric-del" data-lyric-del="${index}" title="删除这句">×</button>
+    </div>
+  `).join("");
+
+  box.querySelectorAll("[data-lyric-text]").forEach((input) => {
+    input.addEventListener("input", () => {
+      state.lyrics.lines[Number(input.dataset.lyricText)].text = input.value;
+    });
+  });
+  box.querySelectorAll("[data-lyric-time]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const index = Number(input.dataset.lyricTime);
+      const value = Number(input.value);
+      state.lyrics.lines[index].time = Number.isFinite(value) ? Math.max(0, value) : 0;
+    });
+  });
+  box.querySelectorAll("[data-lyric-seek]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const line = state.lyrics.lines[Number(button.dataset.lyricSeek)];
+      if (!line) return;
+      const offset = Number(state.lyrics.offset_ms || 0) / 1000;
+      seek(Math.max(0, Number(line.time || 0) + offset));
+    });
+  });
+  box.querySelectorAll("[data-lyric-del]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.lyrics.lines.splice(Number(button.dataset.lyricDel), 1);
+      renderLyricsLines();
+      draw();
+      persistLyrics();
+    });
+  });
+}
+
+function lyricsPayload() {
+  return {
+    title: state.lyrics.title || "",
+    artist: state.lyrics.artist || "",
+    album: state.lyrics.album || "",
+    offset_ms: Number(state.lyrics.offset_ms || 0),
+    export_format: state.lyrics.export_format || "lrc",
+    lines: state.lyrics.lines || [],
+  };
+}
+
+async function persistLyrics(showStatus = false) {
+  try {
+    state.lyrics = await api.saveLyrics(lyricsPayload());
+    draw();
+    if (showStatus) setStatus("歌词已保存", "ok");
+  } catch (error) {
+    setStatus(`歌词保存失败：${error.message}`, "error");
+  }
+}
+
+async function saveLyricsDialog() {
+  state.lyrics.title = $("lyricsTitle").value.trim();
+  state.lyrics.artist = $("lyricsArtist").value.trim();
+  state.lyrics.album = $("lyricsAlbum").value.trim();
+  state.lyrics.offset_ms = Number($("lyricsOffset").value) || 0;
+  state.lyrics.export_format = $("lyricsFormat").value;
+  await persistLyrics(false);
+  renderLyricsLines();
+  setStatus("歌词已保存", "ok");
+}
+
+async function importLyricsFile(file) {
+  if (!file) return;
+  try {
+    const data = await api.importLyrics(file);
+    state.lyrics = data;
+    if (!$("lyricsDialog").classList.contains("hidden")) openLyricsDialog();
+    draw();
+    setStatus(`已导入歌词：${data.lines.length} 句（已转换为 ${data.export_format.toUpperCase()} 优先）`, "ok");
+  } catch (error) {
+    setStatus(`导入歌词失败：${error.message}`, "error");
+  }
+}
+
+async function downloadLyricsFile() {
+  state.lyrics.export_format = $("lyricsFormat").value;
+  try {
+    const result = await api.exportLyrics(state.lyrics.export_format);
+    const blob = new Blob([result.content], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = result.filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    await persistLyrics();
+    setStatus(`已导出歌词：${result.filename}`, "ok");
+  } catch (error) {
+    setStatus(`导出歌词失败：${error.message}`, "error");
+  }
+}
+
+function addLyricAt(time) {
+  const input = window.prompt("歌词内容", "");
+  if (input === null || !input.trim()) return;
+  const offset = Number(state.lyrics.offset_ms || 0) / 1000;
+  state.lyrics.lines.push({ time: Math.max(0, time - offset), text: input.trim() });
+  state.lyrics.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  draw();
+  persistLyrics();
+}
+
+function editLyricLine(index) {
+  const line = state.lyrics.lines[index];
+  if (!line) return;
+  const input = window.prompt("编辑歌词", line.text);
+  if (input === null || !input.trim()) return;
+  line.text = input.trim();
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  draw();
+  persistLyrics();
+}
+
+function deleteLyricLine(index) {
+  state.lyrics.lines.splice(index, 1);
+  state.selectedLyricIndex = null;
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  draw();
+  persistLyrics();
 }
 
 let eqTrackId = null;
@@ -3783,6 +4019,10 @@ async function detectProjectBpm() {
 }
 
 $("trackHeaders").addEventListener("click", async (event) => {
+  if (event.target.closest(".lyrics-head")) {
+    openLyricsDialog();
+    return;
+  }
   const header = event.target.closest(".track-header");
   if (!header) return;
   const track = state.tracks.find((item) => item.id === header.dataset.track);

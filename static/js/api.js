@@ -113,6 +113,24 @@ export const api = {
 
   detectBpm: (assetId) => request(`/api/assets/${assetId}/bpm`),
 
+  saveLyrics: (data) => request("/api/lyrics", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  }),
+
+  importLyrics: (file) => {
+    const form = new FormData();
+    form.append("file", file);
+    return request("/api/lyrics/import", { method: "POST", body: form });
+  },
+
+  exportLyrics: (format) => request("/api/lyrics/export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ format }),
+  }),
+
   getOperations: () => request("/api/operations"),
 
   previewProcess: (id, steps) => request(`/api/clips/${id}/process/preview`, {

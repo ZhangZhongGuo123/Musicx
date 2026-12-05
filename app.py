@@ -160,6 +160,17 @@ CREATE TABLE IF NOT EXISTS markers (
 
 CREATE INDEX IF NOT EXISTS idx_markers_project ON markers(project_id);
 
+CREATE TABLE IF NOT EXISTS lyrics (
+    project_id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL DEFAULT '',
+    artist TEXT NOT NULL DEFAULT '',
+    album TEXT NOT NULL DEFAULT '',
+    offset_ms INTEGER NOT NULL DEFAULT 0,
+    export_format TEXT NOT NULL DEFAULT 'lrc',
+    lines TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS app_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -739,7 +750,14 @@ def capture_snapshot(project_id: int) -> dict:
             "SELECT * FROM markers WHERE project_id = ? ORDER BY time", (project_id,)
         )
     ]
-    return {"tracks": tracks, "clips": clips, "remixes": remixes, "markers": markers}
+    lyric_row = query_one("SELECT * FROM lyrics WHERE project_id = ?", (project_id,))
+    return {
+        "tracks": tracks,
+        "clips": clips,
+        "remixes": remixes,
+        "markers": markers,
+        "lyrics": dict(lyric_row) if lyric_row is not None else None,
+    }
 
 
 def restore_snapshot(project_id: int, snapshot: dict) -> None:
@@ -821,6 +839,23 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
                     remix["created_at"],
                 ),
             )
+        conn.execute("DELETE FROM lyrics WHERE project_id = ?", (project_id,))
+        lyric = snapshot.get("lyrics")
+        if lyric:
+            conn.execute(
+                "INSERT INTO lyrics(project_id, title, artist, album, offset_ms, "
+                "export_format, lines, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    project_id,
+                    lyric.get("title") or "",
+                    lyric.get("artist") or "",
+                    lyric.get("album") or "",
+                    int(lyric.get("offset_ms") or 0),
+                    lyric.get("export_format") or "lrc",
+                    lyric.get("lines") or "[]",
+                    lyric.get("updated_at") or now_iso(),
+                ),
+            )
 
 
 def push_history(project_id: int, snapshot: dict) -> None:
@@ -833,7 +868,7 @@ def push_history(project_id: int, snapshot: dict) -> None:
 
 @app.before_request
 def prepare_history():
-    if request.method not in {"POST", "PATCH", "DELETE"}:
+    if request.method not in {"POST", "PATCH", "PUT", "DELETE"}:
         return None
     path = request.path
     if path in {"/api/undo", "/api/redo"}:
@@ -847,6 +882,8 @@ def prepare_history():
         or path == "/api/tracks"
         or (path.startswith("/api/tracks/") and request.method == "DELETE")
         or (path.startswith("/api/tracks/") and path.endswith("/move"))
+        or (path == "/api/lyrics" and request.method == "PUT")
+        or path == "/api/lyrics/import"
     )
     if not editable:
         return None
@@ -1470,6 +1507,7 @@ def project_state() -> dict:
             for row in markers
         ],
         "tracks": result_tracks,
+        "lyrics": load_lyrics(project["id"]),
         "render": {
             "command": render["command"],
             "duration": render["duration"],
@@ -2305,6 +2343,7 @@ def api_delete_project(project_id: int):
         execute(f"DELETE FROM clips WHERE track_id IN ({placeholders})", tuple(track_ids))
     execute("DELETE FROM remixes WHERE clip_id NOT IN (SELECT id FROM clips)")
     execute("DELETE FROM markers WHERE project_id = ?", (project_id,))
+    execute("DELETE FROM lyrics WHERE project_id = ?", (project_id,))
     execute("DELETE FROM tracks WHERE project_id = ?", (project_id,))
     execute("DELETE FROM assets WHERE project_id = ?", (project_id,))
     execute("DELETE FROM projects WHERE id = ?", (project_id,))
@@ -3707,6 +3746,317 @@ def api_delete_track(track_id: str):
     return jsonify({"ok": True, "deleted_clips": len(clips)})
 
 
+# ---------------------------------------------------------------------------
+# 歌词轨：存储、导入解析、格式转换
+# ---------------------------------------------------------------------------
+
+LYRIC_FORMATS = {"lrc", "srt", "txt"}
+
+
+def parse_lyric_lines(raw) -> list[dict]:
+    try:
+        data = json.loads(raw or "[]")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    lines = []
+    for item in data[:2000]:
+        if not isinstance(item, dict):
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        value = item.get("time")
+        time_value = None
+        if value is not None:
+            try:
+                time_value = max(0.0, min(86400.0, float(value)))
+            except (TypeError, ValueError):
+                time_value = None
+        lines.append({"time": time_value, "text": text[:500]})
+    lines.sort(key=lambda entry: (entry["time"] is None, entry["time"] or 0.0))
+    return lines
+
+
+def load_lyrics(project_id: int) -> dict:
+    row = query_one("SELECT * FROM lyrics WHERE project_id = ?", (project_id,))
+    if row is None:
+        project = query_one("SELECT name FROM projects WHERE id = ?", (project_id,))
+        return {
+            "project_id": project_id,
+            "title": project["name"] if project else "",
+            "artist": "",
+            "album": "",
+            "offset_ms": 0,
+            "export_format": "lrc",
+            "lines": [],
+        }
+    return {
+        "project_id": project_id,
+        "title": row["title"] or "",
+        "artist": row["artist"] or "",
+        "album": row["album"] or "",
+        "offset_ms": int(row["offset_ms"] or 0),
+        "export_format": row["export_format"] or "lrc",
+        "lines": parse_lyric_lines(row["lines"]),
+    }
+
+
+def save_lyrics(project_id: int, data: dict) -> dict:
+    offset_ms = int(data.get("offset_ms") or 0)
+    offset_ms = max(-60000, min(60000, offset_ms))
+    export_format = str(data.get("export_format") or "lrc").lower()
+    if export_format not in LYRIC_FORMATS:
+        export_format = "lrc"
+    lines = parse_lyric_lines(json.dumps(data.get("lines") or []))
+    execute(
+        "INSERT OR REPLACE INTO lyrics(project_id, title, artist, album, offset_ms, "
+        "export_format, lines, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            project_id,
+            str(data.get("title") or "")[:200],
+            str(data.get("artist") or "")[:200],
+            str(data.get("album") or "")[:200],
+            offset_ms,
+            export_format,
+            json.dumps(lines, ensure_ascii=False),
+            now_iso(),
+        ),
+    )
+    return load_lyrics(project_id)
+
+
+def decode_lyric_bytes(raw: bytes) -> str:
+    for encoding in ("utf-8-sig", "utf-16", "gb18030", "utf-8"):
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def parse_lyrics_text(text: str) -> dict:
+    """解析 LRC / SRT / KRC / QRC / 纯文本，统一成时间 + 文本行。"""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    raw_lines = text.split("\n")
+    meta = {"title": "", "artist": "", "album": "", "offset_ms": 0}
+    for raw in raw_lines:
+        match = re.match(r"^\s*\[(ti|ar|al|by|offset):([^\]]*)\]\s*$", raw, re.I)
+        if not match:
+            continue
+        key = match.group(1).lower()
+        value = match.group(2).strip()
+        if key == "ti":
+            meta["title"] = value
+        elif key == "ar":
+            meta["artist"] = value
+        elif key == "al":
+            meta["album"] = value
+        elif key == "offset":
+            try:
+                meta["offset_ms"] = int(float(value))
+            except ValueError:
+                pass
+
+    lines: list[dict] = []
+    srt_mode = bool(re.search(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->", text))
+    word_mode = any(re.match(r"^\[\d+,\d+\]", raw.strip()) for raw in raw_lines)
+
+    if srt_mode:
+        for block in re.split(r"\n\s*\n", text.strip()):
+            block_lines = [item for item in block.split("\n") if item.strip()]
+            timing = next((item for item in block_lines if "-->" in item), None)
+            if timing is None:
+                continue
+            match = re.search(
+                r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->", timing
+            )
+            if not match:
+                continue
+            start = (
+                int(match.group(1)) * 3600
+                + int(match.group(2)) * 60
+                + int(match.group(3))
+                + int(match.group(4).ljust(3, "0")[:3]) / 1000.0
+            )
+            content = " ".join(
+                item for item in block_lines
+                if "-->" not in item and not item.strip().isdigit()
+            ).strip()
+            if content:
+                lines.append({"time": start, "text": content})
+    elif word_mode:
+        for raw in raw_lines:
+            match = re.match(r"^\[(\d+),(\d+)\](.*)$", raw.strip())
+            if not match:
+                continue
+            content = match.group(3).strip()
+            if not content or content.startswith("{"):
+                continue
+            if "<" in content:
+                content = re.sub(r"<[^>]*>", "", content)
+            else:
+                content = re.sub(r"\(\d+,\d+\)", "", content)
+            content = content.strip()
+            if content:
+                lines.append({"time": int(match.group(1)) / 1000.0, "text": content})
+    elif re.search(r"\[\d{1,3}:\d{2}", text):
+        for raw in raw_lines:
+            matches = list(
+                re.finditer(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]", raw)
+            )
+            if not matches:
+                continue
+            content = raw[matches[-1].end():].strip()
+            if not content:
+                continue
+            for match in matches:
+                fraction = (match.group(3) or "0").ljust(3, "0")[:3]
+                seconds = (
+                    int(match.group(1)) * 60
+                    + int(match.group(2))
+                    + int(fraction) / 1000.0
+                )
+                lines.append({"time": seconds, "text": content})
+    else:
+        for raw in raw_lines:
+            content = raw.strip()
+            if not content:
+                continue
+            if content.startswith("[") and content.endswith("]"):
+                continue
+            if content.startswith("{") and content.endswith("}"):
+                continue
+            lines.append({"time": None, "text": content})
+
+    deduped: list[dict] = []
+    seen: set[tuple] = set()
+    for item in sorted(lines, key=lambda entry: (entry["time"] is None, entry["time"] or 0.0)):
+        key = (item["time"], item["text"])
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(item)
+    return {"meta": meta, "lines": deduped}
+
+
+def lyric_export_text(lyrics: dict, fmt: str) -> str:
+    fmt = fmt.lower() if fmt else "lrc"
+    if fmt not in LYRIC_FORMATS:
+        fmt = "lrc"
+    offset = max(-60000, min(60000, int(lyrics.get("offset_ms") or 0))) / 1000.0
+    prepared: list[dict] = []
+    fallback = 0.0
+    for item in lyrics.get("lines") or []:
+        value = item.get("time")
+        time_value = fallback if value is None else float(value)
+        time_value = max(0.0, time_value + offset)
+        prepared.append({"time": time_value, "text": str(item.get("text") or "")})
+        fallback = time_value + 4.0
+    prepared.sort(key=lambda entry: entry["time"])
+
+    if fmt == "txt":
+        return "\n".join(item["text"] for item in prepared)
+
+    if fmt == "srt":
+        blocks = []
+        for index, item in enumerate(prepared):
+            end = (
+                prepared[index + 1]["time"]
+                if index + 1 < len(prepared)
+                else item["time"] + 4.0
+            )
+            blocks.append(f"{index + 1}\n{_srt_time(item['time'])} --> {_srt_time(end)}\n{item['text']}")
+        return "\n\n".join(blocks)
+
+    header = []
+    if lyrics.get("title"):
+        header.append(f"[ti:{lyrics['title']}]")
+    if lyrics.get("artist"):
+        header.append(f"[ar:{lyrics['artist']}]")
+    if lyrics.get("album"):
+        header.append(f"[al:{lyrics['album']}]")
+    header.append("[by:Musicx]")
+    header.append("[offset:0]")
+    body = [
+        f"[{int(item['time'] // 60):02d}:{item['time'] % 60:05.2f}]{item['text']}"
+        for item in prepared
+    ]
+    return "\n".join(header + body)
+
+
+def _srt_time(seconds: float) -> str:
+    total = max(0.0, seconds)
+    hours = int(total // 3600)
+    minutes = int((total % 3600) // 60)
+    secs = int(total % 60)
+    millis = int(round((total - int(total)) * 1000))
+    if millis >= 1000:
+        secs += 1
+        millis -= 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _lyrics_filename(lyrics: dict, fmt: str) -> str:
+    base = re.sub(r'[\\/:*?"<>|]+', "_", lyrics.get("title") or "lyrics").strip() or "lyrics"
+    return f"{base}.{fmt}"
+
+
+@app.get("/api/lyrics")
+def api_get_lyrics():
+    project = active_project()
+    return jsonify(load_lyrics(project["id"]))
+
+
+@app.put("/api/lyrics")
+def api_put_lyrics():
+    project = active_project()
+    data = request.get_json(silent=True) or {}
+    return jsonify(save_lyrics(project["id"], data))
+
+
+@app.post("/api/lyrics/import")
+def api_import_lyrics():
+    project = active_project()
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return json_error("请选择歌词文件")
+    raw = upload.read()
+    if len(raw) > 2 * 1024 * 1024:
+        return json_error("歌词文件过大")
+    parsed = parse_lyrics_text(decode_lyric_bytes(raw))
+    extension = Path(upload.filename).suffix.lower().lstrip(".")
+    export_format = extension if extension in LYRIC_FORMATS else "lrc"
+    saved = save_lyrics(project["id"], {
+        "title": parsed["meta"]["title"] or project["name"],
+        "artist": parsed["meta"]["artist"],
+        "album": parsed["meta"]["album"],
+        "offset_ms": parsed["meta"]["offset_ms"],
+        "export_format": export_format,
+        "lines": parsed["lines"],
+    })
+    saved["imported_lines"] = len(parsed["lines"])
+    return jsonify(saved)
+
+
+@app.post("/api/lyrics/export")
+def api_export_lyrics():
+    project = active_project()
+    data = request.get_json(silent=True) or {}
+    fmt = str(data.get("format") or "lrc").lower()
+    if fmt not in LYRIC_FORMATS:
+        return json_error("不支持的歌词格式")
+    lyrics = load_lyrics(project["id"])
+    if not lyrics["lines"]:
+        return json_error("还没有歌词内容")
+    return jsonify({
+        "filename": _lyrics_filename(lyrics, fmt),
+        "format": fmt,
+        "content": lyric_export_text(lyrics, fmt),
+    })
+
+
 @app.post("/api/export")
 def api_export():
     render = build_render()
@@ -3717,8 +4067,25 @@ def api_export():
     output = EXPORT_DIR / name
     render = build_render(output)
 
+    project = active_project()
+    lyrics = load_lyrics(project["id"])
+    metadata = []
+    title = lyrics["title"] or project["name"]
+    if title:
+        metadata.extend(["-metadata", f"title={title}"])
+    if lyrics["artist"]:
+        metadata.extend(["-metadata", f"artist={lyrics['artist']}"])
+    if lyrics["album"]:
+        metadata.extend(["-metadata", f"album={lyrics['album']}"])
+    lyric_text = lyric_export_text(lyrics, lyrics["export_format"]) if lyrics["lines"] else ""
+    if lyric_text:
+        metadata.extend(["-metadata", f"comment={lyric_text}"])
+    args = render["args"][:]
+    if metadata:
+        args[-1:-1] = metadata
+
     started = time.perf_counter()
-    result = subprocess.run(render["args"], capture_output=True, text=True)
+    result = subprocess.run(args, capture_output=True, text=True)
     elapsed = time.perf_counter() - started
     if result.returncode != 0:
         tail = result.stderr.strip().splitlines()
@@ -3730,6 +4097,8 @@ def api_export():
         "elapsed": round(elapsed, 2),
         "duration": render["duration"],
         "command": render["command"],
+        "lyrics_embedded": bool(lyric_text),
+        "lyrics_format": lyrics["export_format"] if lyric_text else None,
     })
 
 

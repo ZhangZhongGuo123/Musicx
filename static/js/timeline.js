@@ -1,5 +1,6 @@
 // 时间线画布：负责坐标换算、绘制与命中测试
 export const RULER_H = 28;
+export const LYRICS_H = 34;
 export const TRACK_H = 72;
 
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
@@ -55,7 +56,7 @@ export class Timeline {
     const trackCount = Math.max(1, this.state.tracks.length);
     // 画布至少铺满工作区，轨道下方的空白区域也能接收框选
     const height = Math.max(
-      RULER_H + trackCount * TRACK_H,
+      RULER_H + LYRICS_H + trackCount * TRACK_H,
       this.scrollEl.clientHeight || 0,
     );
     const dpr = window.devicePixelRatio || 1;
@@ -90,21 +91,21 @@ export class Timeline {
   }
 
   trackIndexAt(y) {
-    if (y < RULER_H) return null;
-    const index = Math.floor((y - RULER_H) / TRACK_H);
+    if (y < RULER_H + LYRICS_H) return null;
+    const index = Math.floor((y - RULER_H - LYRICS_H) / TRACK_H);
     return index >= 0 && index < this.state.tracks.length ? index : null;
   }
 
   // 音量包络的纵向坐标：0 在片段底部，2（200%）在顶部
   envelopeY(trackIndex, gain) {
-    const top = RULER_H + trackIndex * TRACK_H + 8;
+    const top = RULER_H + LYRICS_H + trackIndex * TRACK_H + 8;
     const height = TRACK_H - 16;
     const value = Math.max(0, Math.min(2, Number(gain) || 0));
     return top + height - 5 - (value / 2) * (height - 10);
   }
 
   envelopeGain(trackIndex, y) {
-    const top = RULER_H + trackIndex * TRACK_H + 8;
+    const top = RULER_H + LYRICS_H + trackIndex * TRACK_H + 8;
     const height = TRACK_H - 16;
     return Math.max(0, Math.min(2, ((top + height - 5 - y) / (height - 10)) * 2));
   }
@@ -122,7 +123,7 @@ export class Timeline {
 
     // 轨道背景
     state.tracks.forEach((track, index) => {
-      const y = RULER_H + index * TRACK_H;
+      const y = RULER_H + LYRICS_H + index * TRACK_H;
       ctx.fillStyle = index % 2 === 0 ? "#101417" : "#12161a";
       ctx.fillRect(0, y, width, TRACK_H);
       ctx.strokeStyle = "#1c2328";
@@ -217,6 +218,9 @@ export class Timeline {
       }
     }
 
+    // 歌词轨
+    this.drawLyricsLane(ctx);
+
     // 标记点：旗标 + 贯穿轨道的虚线
     if (Array.isArray(state.markers)) {
       ctx.font = "9px 'Inter', 'Microsoft YaHei', sans-serif";
@@ -256,7 +260,7 @@ export class Timeline {
     // 片段
     const soloMode = state.tracks.some((track) => track.solo);
     state.tracks.forEach((track, index) => {
-      const top = RULER_H + index * TRACK_H;
+      const top = RULER_H + LYRICS_H + index * TRACK_H;
       const dim = track.muted || (soloMode && !track.solo);
       track.clips.forEach((clip) => {
         this.drawClip(ctx, clip, top, index, dim);
@@ -273,7 +277,7 @@ export class Timeline {
       ctx.fillText(
         "从左侧素材库拖入音频，或点击「上传」添加文件",
         width / 2,
-        RULER_H + (Math.max(1, state.tracks.length) * TRACK_H) / 2
+        RULER_H + LYRICS_H + (Math.max(1, state.tracks.length) * TRACK_H) / 2
       );
       ctx.textAlign = "left";
     }
@@ -282,7 +286,7 @@ export class Timeline {
     if (state.dropPreview) {
       const { trackIndex, start, duration } = state.dropPreview;
       if (trackIndex >= 0 && trackIndex < state.tracks.length) {
-        const top = RULER_H + trackIndex * TRACK_H;
+        const top = RULER_H + LYRICS_H + trackIndex * TRACK_H;
         ctx.fillStyle = "rgba(34, 211, 238, 0.07)";
         ctx.fillRect(0, top, width, TRACK_H);
         const x = this.timeToX(start);
@@ -331,6 +335,64 @@ export class Timeline {
       ctx.strokeStyle = "rgba(34, 211, 238, 0.75)";
       ctx.strokeRect(left + 0.5, top + 0.5, boxWidth, boxHeight);
     }
+  }
+
+  lyricsTime(line) {
+    const offset = Number((this.state.lyrics && this.state.lyrics.offset_ms) || 0) / 1000;
+    return Math.max(0, Number(line.time) + offset);
+  }
+
+  drawLyricsLane(ctx) {
+    const width = this.width;
+    const top = RULER_H;
+    const height = LYRICS_H;
+    ctx.fillStyle = "#121619";
+    ctx.fillRect(0, top, width, height);
+    ctx.strokeStyle = "#262d32";
+    ctx.beginPath();
+    ctx.moveTo(0, top + height - 0.5);
+    ctx.lineTo(width, top + height - 0.5);
+    ctx.stroke();
+
+    const lyrics = this.state.lyrics || {};
+    const lines = Array.isArray(lyrics.lines) ? lyrics.lines : [];
+    ctx.font = "10.5px 'Inter', 'Microsoft YaHei', sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    if (!lines.length) {
+      ctx.fillStyle = "#4d5a63";
+      ctx.fillText("双击此处导入或添加歌词（支持 LRC / SRT / KRC / QRC / TXT）", 10, top + height / 2);
+      return;
+    }
+
+    lines.forEach((line, index) => {
+      if (line.time === null || line.time === undefined) return;
+      const time = this.lyricsTime(line);
+      const x = this.timeToX(time);
+      if (x < -300 || x > width + 300) return;
+      let nextTime = time + 4;
+      for (let next = index + 1; next < lines.length; next += 1) {
+        const value = lines[next].time;
+        if (value !== null && value !== undefined) {
+          nextTime = this.lyricsTime(lines[next]);
+          break;
+        }
+      }
+      const span = Math.max(24, this.timeToX(nextTime) - x - 4);
+      const chipWidth = Math.min(Math.max(36, ctx.measureText(line.text).width + 12), span, 420);
+      const selected = this.state.selectedLyricIndex === index;
+      roundRect(ctx, x + 1, top + 5, chipWidth, height - 10, 3);
+      ctx.fillStyle = selected ? "rgba(251, 191, 36, 0.26)" : "rgba(251, 191, 36, 0.10)";
+      ctx.fill();
+      ctx.strokeStyle = selected ? "rgba(251, 191, 36, 0.9)" : "rgba(251, 191, 36, 0.32)";
+      ctx.stroke();
+      ctx.save();
+      roundRect(ctx, x + 1, top + 5, chipWidth, height - 10, 3);
+      ctx.clip();
+      ctx.fillStyle = selected ? "#fde68a" : "#cdbd85";
+      ctx.fillText(line.text, x + 6, top + height / 2);
+      ctx.restore();
+    });
   }
 
   spectrumEntry(asset) {
@@ -635,10 +697,32 @@ export class Timeline {
       if (nearest) return { type: "marker", marker: nearest, time };
       return { type: "ruler", time };
     }
+    if (y < RULER_H + LYRICS_H) {
+      const lyrics = this.state.lyrics || {};
+      const lines = Array.isArray(lyrics.lines) ? lyrics.lines : [];
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index];
+        if (line.time === null || line.time === undefined) continue;
+        const x0 = this.timeToX(this.lyricsTime(line));
+        let nextTime = this.lyricsTime(line) + 4;
+        for (let next = index + 1; next < lines.length; next += 1) {
+          const value = lines[next].time;
+          if (value !== null && value !== undefined) {
+            nextTime = this.lyricsTime(lines[next]);
+            break;
+          }
+        }
+        const x1 = Math.max(x0 + 36, this.timeToX(nextTime) - 4);
+        if (x >= x0 - 2 && x <= x1) {
+          return { type: "lyric", index, line, time: this.xToTime(x) };
+        }
+      }
+      return { type: "lyricLane", time: this.xToTime(x) };
+    }
     const trackIndex = this.trackIndexAt(y);
     if (trackIndex === null) return null;
     const track = this.state.tracks[trackIndex];
-    const top = RULER_H + trackIndex * TRACK_H + 8;
+    const top = RULER_H + LYRICS_H + trackIndex * TRACK_H + 8;
 
     for (let index = track.clips.length - 1; index >= 0; index -= 1) {
       const clip = track.clips[index];

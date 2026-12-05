@@ -74,6 +74,7 @@
         <span class="divider"></span>
         <button id="btnSplit" class="chip" title="在播放头处切割（S）">切割</button>
         <button id="btnMarker" class="chip" title="在播放头添加标记（M）">标记</button>
+        <button id="btnLyrics" class="chip" title="歌词轨与歌词格式转换">歌词</button>
         <button id="btnAddTrack" class="chip" title="在末尾添加一条轨道">＋轨道</button>
         <button id="btnDelete" class="chip" title="删除选中片段（Delete）">删除</button>
         <span class="divider"></span>
@@ -204,6 +205,41 @@
     <div id="trackEqBands" class="track-eq-band-list"></div>
   </div>
   <div id="dropOverlay" class="drop-overlay hidden"><div>松开以导入音频</div></div>
+
+  <div id="lyricsDialog" class="modal hidden">
+    <div class="modal-panel lyrics-panel">
+      <div class="modal-head">
+        <span>歌词轨 · 元数据与格式转换</span>
+        <button id="btnLyricsClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="lyrics-meta">
+          <label class="field"><span>标题</span><input id="lyricsTitle" type="text" maxlength="200"></label>
+          <label class="field"><span>歌手</span><input id="lyricsArtist" type="text" maxlength="200"></label>
+          <label class="field"><span>专辑</span><input id="lyricsAlbum" type="text" maxlength="200"></label>
+          <label class="field"><span>偏移 (ms)</span><input id="lyricsOffset" type="number" min="-60000" max="60000" step="10"></label>
+        </div>
+        <div class="lyrics-actions">
+          <button id="btnLyricsImport" class="mini">导入歌词文件</button>
+          <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc" hidden>
+          <button id="btnLyricsAdd" class="mini">在播放头添加一句</button>
+          <span class="lyrics-export">
+            <select id="lyricsFormat">
+              <option value="lrc">LRC</option>
+              <option value="srt">SRT</option>
+              <option value="txt">TXT</option>
+            </select>
+            <button id="btnLyricsDownload" class="mini">下载歌词</button>
+          </span>
+        </div>
+        <div id="lyricsLines" class="lyrics-lines"></div>
+        <div class="lyrics-footer">
+          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；导出按所选格式自动转换，并写入导出音频的元数据。</span>
+          <button id="btnLyricsSave" class="primary">保存歌词</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <div id="projectDialog" class="modal hidden">
     <div class="modal-panel">
