@@ -3752,6 +3752,26 @@ def api_delete_track(track_id: str):
 
 LYRIC_FORMATS = {"lrc", "srt", "txt"}
 
+# 平台歌词里的制作人员行（不是歌词正文）
+_LYRIC_CREDIT_PATTERN = re.compile(
+    r"^\s*(制作人|作词|作曲|编曲|词|曲|produce|executive\s+produce|sound\s+produce|"
+    r"recording(?:\s*(?:&|and|\+)\s*mix)?|mix(?:\s*(?:&|and|\+)\s*mastering)?|mastering|"
+    r"guitar|drum|piano|strings|arranger|composer|lyricist)"
+    r"\s*[:：]",
+    re.I,
+)
+
+
+def is_credit_lyric(text: str) -> bool:
+    return bool(_LYRIC_CREDIT_PATTERN.match(text or ""))
+
+
+def strip_lyric_markup(text: str) -> str:
+    """去掉 SRT 常见的 <i>/<b> 与 {\an8} 等标记。"""
+    cleaned = re.sub(r"<[^>]+>", "", text)
+    cleaned = re.sub(r"\{\\[^}]*\}", "", cleaned)
+    return cleaned.strip()
+
 
 def parse_lyric_lines(raw) -> list[dict]:
     try:
@@ -3860,6 +3880,30 @@ def parse_lyrics_text(text: str) -> dict:
                 pass
 
     lines: list[dict] = []
+    # 网易云等平台的 JSON 行歌词（.lrc/.krc 里混入的 {"t":..,"c":[{"tx":..}]}）
+    json_lines: list[dict] = []
+    for raw in raw_lines:
+        stripped = raw.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            continue
+        try:
+            item = json.loads(stripped)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(item, dict) or "t" not in item or "c" not in item:
+            continue
+        try:
+            time_value = float(item["t"]) / 1000.0
+        except (TypeError, ValueError):
+            continue
+        parts = []
+        for segment in item.get("c") or []:
+            if isinstance(segment, dict):
+                parts.append(str(segment.get("tx") or ""))
+        content = "".join(parts).strip()
+        if content:
+            json_lines.append({"time": time_value, "text": content})
+
     srt_mode = bool(re.search(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->", text))
     word_mode = any(re.match(r"^\[\d+,\d+\]", raw.strip()) for raw in raw_lines)
 
@@ -3930,9 +3974,31 @@ def parse_lyrics_text(text: str) -> dict:
                 continue
             lines.append({"time": None, "text": content})
 
+    lines.extend(json_lines)
+
+    cleaned: list[dict] = []
+    for item in lines:
+        content = strip_lyric_markup(str(item.get("text") or ""))
+        if not content:
+            continue
+        if is_credit_lyric(content):
+            continue
+        # 跳过平台自动加在开头的“歌名 - 歌手”标题行
+        base_title = (meta["title"] or "").split(" (")[0].strip()
+        if (
+            base_title
+            and " - " in content
+            and base_title in content
+            and (item["time"] is None or item["time"] < 5)
+        ):
+            continue
+        cleaned.append({"time": item["time"], "text": content})
+
     deduped: list[dict] = []
     seen: set[tuple] = set()
-    for item in sorted(lines, key=lambda entry: (entry["time"] is None, entry["time"] or 0.0)):
+    for item in sorted(
+        cleaned, key=lambda entry: (entry["time"] is None, entry["time"] or 0.0)
+    ):
         key = (item["time"], item["text"])
         if key in seen:
             continue
@@ -4028,9 +4094,21 @@ def api_import_lyrics():
     parsed = parse_lyrics_text(decode_lyric_bytes(raw))
     extension = Path(upload.filename).suffix.lower().lstrip(".")
     export_format = extension if extension in LYRIC_FORMATS else "lrc"
+
+    # 无内嵌标签时，从文件名「歌名 - 歌手」推断标题与歌手
+    title = parsed["meta"]["title"]
+    artist = parsed["meta"]["artist"]
+    stem = Path(upload.filename).stem
+    if not title or not artist:
+        parts = [part.strip() for part in stem.split(" - ", 1)]
+        if len(parts) == 2:
+            if not title:
+                title = parts[0]
+            if not artist:
+                artist = parts[1]
     saved = save_lyrics(project["id"], {
-        "title": parsed["meta"]["title"] or project["name"],
-        "artist": parsed["meta"]["artist"],
+        "title": title or project["name"],
+        "artist": artist,
         "album": parsed["meta"]["album"],
         "offset_ms": parsed["meta"]["offset_ms"],
         "export_format": export_format,
