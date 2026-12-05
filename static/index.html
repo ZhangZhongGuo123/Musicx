@@ -56,6 +56,7 @@
           </select>
           <button id="btnSnap" class="chip" title="吸附到节拍网格">网格</button>
           <button id="btnDetectBpm" class="chip" title="选中片段时测选中范围；未选中时从第一条有音频的轨道自动测速">测速</button>
+          <button id="btnMetronome" class="chip" title="节拍器：播放时按 BPM 与拍号发出强弱拍">节拍器</button>
         </div>
       </div>
 
@@ -244,8 +245,24 @@
     </div>
   </div>
 
-  <div id="projectDialog" class="modal hidden">
-    <div class="modal-panel">
+  <div id="tracksDialog" class="modal hidden">
+    <div class="modal-panel tracks-panel">
+      <div class="modal-head">
+        <span>轨道管理</span>
+        <button id="btnTracksClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="tracks-actions">
+          <button id="btnTracksAddAudio" class="mini">＋ 音频轨</button>
+          <button id="btnTracksAddLyrics" class="mini">＋ 歌词轨</button>
+        </div>
+        <div id="tracksManageList" class="tracks-list"></div>
+        <div class="hint tracks-hint">右键轨道区域也可以快速添加音频轨 / 歌词轨；歌词轨与音频轨一样可以重命名、上下移动。</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="projectDialog" class="modal hidden">    <div class="modal-panel">
       <div class="modal-head">
         <span>项目属性</span>
         <button id="btnCloseProjectDialog" class="icon-btn" title="关闭">×</button>

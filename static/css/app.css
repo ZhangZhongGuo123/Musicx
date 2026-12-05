@@ -1517,6 +1517,89 @@ main {
   color: var(--muted-2);
 }
 
+.tracks-panel {
+  width: 520px;
+}
+
+.tracks-actions {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.tracks-list {
+  max-height: 360px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+
+.track-manage-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-soft);
+  font-size: 11px;
+}
+
+.track-manage-row .tm-type {
+  flex: none;
+  width: 40px;
+  color: var(--muted-2);
+  font-size: 9.5px;
+}
+
+.track-manage-row .tm-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-manage-row .tm-meta {
+  flex: none;
+  color: var(--muted-2);
+  font-size: 9.5px;
+}
+
+.track-manage-row button {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.track-manage-row button:hover {
+  color: var(--accent);
+}
+
+.track-manage-row button.danger:hover {
+  color: var(--danger);
+}
+
+.tracks-hint {
+  margin-top: 8px;
+  line-height: 1.6;
+  color: var(--muted-2);
+  font-size: 9.5px;
+}
+
+.track-manage-row .tm-section {
+  flex: 1;
+  color: var(--warn);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  padding: 8px 0 2px;
+}
+
 .lyrics-panel {
   width: 600px;
 }

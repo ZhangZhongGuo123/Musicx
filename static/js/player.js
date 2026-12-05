@@ -30,6 +30,9 @@ export class Player {
     this.playing = false;
     this.startPos = 0;
     this.startTime = 0;
+    this.metronomeTimer = null;
+    this.metroNextIndex = null;
+    this.metronomeState = null;
   }
 
   ensureContext() {
@@ -172,6 +175,74 @@ export class Player {
     this.startPos = from;
     this.startTime = now;
     this.applyMix(state);
+    if (state.metronome) this.startMetronome(state);
+  }
+
+  // -------------------------------------------------------------------------
+  // 节拍器：按项目 BPM 与拍号在播放时发出强弱拍提示音
+  // -------------------------------------------------------------------------
+
+  setMetronome(enabled, state) {
+    this.metronomeState = state;
+    this.stopMetronome();
+    if (enabled && this.playing) this.startMetronome(state);
+  }
+
+  startMetronome(state) {
+    if (!this.ctx || !this.playing) return;
+    this.metronomeState = state;
+    this.metroNextIndex = null;
+    if (this.metronomeTimer) return;
+    this.metronomeTimer = setInterval(() => this.pumpMetronome(), 200);
+    this.pumpMetronome();
+  }
+
+  pumpMetronome() {
+    const ctx = this.ctx;
+    const state = this.metronomeState;
+    if (!ctx || !this.playing || !state) {
+      this.stopMetronome();
+      return;
+    }
+    const bpm = Math.max(20, Math.min(300, Number(state.bpm) || 120));
+    const beat = 60 / bpm;
+    const beatsPerBar = Math.max(1, parseInt(String(state.timeSig || "4/4"), 10) || 4);
+    if (this.metroNextIndex === null) {
+      this.metroNextIndex = Math.ceil((this.startPos - 1e-6) / beat);
+    }
+    const horizon = ctx.currentTime + 0.6;
+    for (;;) {
+      const beatIndex = this.metroNextIndex;
+      const timelineTime = beatIndex * beat;
+      const when = this.startTime + (timelineTime - this.startPos);
+      if (when > horizon) break;
+      if (when >= ctx.currentTime - 0.02) {
+        this.clickMetronome(when, beatIndex % beatsPerBar === 0);
+      }
+      this.metroNextIndex += 1;
+    }
+  }
+
+  clickMetronome(when, accent) {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const oscillator = ctx.createOscillator();
+    const gain = ctx.createGain();
+    oscillator.type = "square";
+    oscillator.frequency.value = accent ? 1760 : 1175;
+    gain.gain.setValueAtTime(0.0001, when);
+    gain.gain.exponentialRampToValueAtTime(accent ? 0.32 : 0.18, when + 0.002);
+    gain.gain.exponentialRampToValueAtTime(0.0001, when + 0.05);
+    oscillator.connect(gain);
+    gain.connect(ctx.destination);
+    oscillator.start(when);
+    oscillator.stop(when + 0.06);
+  }
+
+  stopMetronome() {
+    clearInterval(this.metronomeTimer);
+    this.metronomeTimer = null;
+    this.metroNextIndex = null;
   }
 
   applyMix(state) {
@@ -220,6 +291,7 @@ export class Player {
   }
 
   stop() {
+    this.stopMetronome();
     for (const node of this.nodes) {
       try {
         node.stop();

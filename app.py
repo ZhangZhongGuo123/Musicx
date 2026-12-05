@@ -373,6 +373,19 @@ def probe_audio(path: Path) -> dict:
     }
 
 
+def write_peak_cache(asset_id: str, peaks: list[float]) -> None:
+    (PEAK_DIR / f"{asset_id}.json").write_text(
+        json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
+    )
+    (PEAK_DIR / f"{asset_id}.v2").write_text("2", encoding="utf-8")
+
+
+def delete_peak_cache(asset_id: str) -> None:
+    (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
+    (PEAK_DIR / f"{asset_id}.v2").unlink(missing_ok=True)
+    (PEAK_DIR / f"{asset_id}.gain").unlink(missing_ok=True)
+
+
 def compute_peaks(path: Path, duration: float) -> list[float]:
     """解码为单声道 8kHz PCM，再按时间分桶取振幅峰值。"""
     command = [
@@ -397,9 +410,14 @@ def compute_peak_window(
     duration: float,
     buckets: int,
     sample_rate: int,
+    normalize: bool = True,
 ) -> list[float]:
-    """按时间窗口解码原始采样，用于高倍缩放到音频帧。"""
-    rate = max(8000, min(96000, int(sample_rate or 48000)))
+    """按时间窗口解码原始采样，用于高倍缩放到音频帧。
+
+    固定用 8kHz 解码，与整段粗略峰值保持同一套滤波与幅度基准，
+    否则高倍缩放的细节波形会和普通缩放的波形高度不一致。
+    """
+    rate = 8000
     command = [
         FFMPEG, "-v", "error",
         "-ss", f"{max(0.0, start):.6f}",
@@ -415,19 +433,59 @@ def compute_peak_window(
     samples.frombytes(result.stdout)
     if sys.byteorder == "big":
         samples.byteswap()
-    return bucket_peaks(samples, buckets)
+    return bucket_peaks(samples, buckets, normalize=normalize)
 
 
-def bucket_peaks(samples: array, buckets: int) -> list[float]:
-    """把 PCM 采样按桶取峰值并归一化。"""
+_peak_gain_cache: dict[str, float] = {}
+
+
+def asset_peak_gain(asset_id: str, path: Path) -> float:
+    """整段素材在 8kHz 下的最大绝对采样值，作为波形显示的固定基准。"""
+    if asset_id in _peak_gain_cache:
+        return _peak_gain_cache[asset_id]
+    gain_path = PEAK_DIR / f"{asset_id}.gain"
+    if gain_path.exists():
+        try:
+            gain = float(gain_path.read_text(encoding="utf-8").strip())
+            if gain > 0.001:
+                _peak_gain_cache[asset_id] = gain
+                return gain
+        except (OSError, ValueError):
+            pass
+    result = subprocess.run(
+        [
+            FFMPEG, "-v", "error", "-i", str(path),
+            "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
+        ],
+        capture_output=True,
+    )
+    samples = array("h")
+    samples.frombytes(result.stdout[: (len(result.stdout) // 2) * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()
+    peak = 0.0
+    if samples:
+        peak = max(abs(min(samples)), abs(max(samples))) / 32768.0
+    gain = peak if peak > 0.001 else 1.0
+    _peak_gain_cache[asset_id] = gain
+    try:
+        gain_path.write_text(f"{gain:.6f}", encoding="utf-8")
+    except OSError:
+        pass
+    return gain
+
+
+def bucket_peaks(samples: array, buckets: int, normalize: bool = True) -> list[float]:
+    """把 PCM 采样按桶取峰值并归一化（按比例分桶，保证覆盖完整时长）。"""
     total = len(samples)
     buckets = max(1, int(buckets))
     if total <= 0:
         return []
-    step = max(1, total // buckets)
     peaks: list[float] = []
     for index in range(buckets):
-        chunk = samples[index * step:(index + 1) * step]
+        lo = index * total // buckets
+        hi = (index + 1) * total // buckets
+        chunk = samples[lo:hi]
         if not chunk:
             peaks.append(0.0)
             continue
@@ -435,9 +493,10 @@ def bucket_peaks(samples: array, buckets: int) -> list[float]:
         peaks.append(round(amplitude, 3))
 
     # 归一化到 0~1，保证不同响度的素材在时间线上都有清晰可见的波形
-    peak_max = max(peaks) if peaks else 0.0
-    if peak_max > 0.001:
-        peaks = [round(min(1.0, value / peak_max), 3) for value in peaks]
+    if normalize:
+        peak_max = max(peaks) if peaks else 0.0
+        if peak_max > 0.001:
+            peaks = [round(min(1.0, value / peak_max), 3) for value in peaks]
     return peaks
 
 
@@ -666,9 +725,7 @@ def add_asset(path: Path, display_name: str, project_id: int, asset_id: str | No
         peaks = compute_peaks(path, meta["duration"])
     except Exception:  # noqa: BLE001
         peaks = []
-    (PEAK_DIR / f"{asset_id}.json").write_text(
-        json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
-    )
+    write_peak_cache(asset_id, peaks)
     execute(
         "INSERT INTO assets(id, project_id, filename, path, play_path, duration, sample_rate, "
         "channels, bitrate, codec, size, created_at) "
@@ -712,7 +769,7 @@ def delete_asset_if_unused(asset_id: str | None) -> None:
     Path(row["path"]).unlink(missing_ok=True)
     if row["play_path"]:
         Path(row["play_path"]).unlink(missing_ok=True)
-    (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
+    delete_peak_cache(asset_id)
     delete_spectra(asset_id)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
 
@@ -2358,7 +2415,7 @@ def api_delete_project(project_id: int):
         Path(asset["path"]).unlink(missing_ok=True)
         if asset["play_path"]:
             Path(asset["play_path"]).unlink(missing_ok=True)
-        (PEAK_DIR / f"{asset['id']}.json").unlink(missing_ok=True)
+        delete_peak_cache(asset["id"])
         delete_spectra(asset["id"])
     if active["id"] == project_id:
         remaining = query_one("SELECT * FROM projects ORDER BY id LIMIT 1")
@@ -2424,12 +2481,26 @@ def api_asset_peaks(asset_id: str):
             end - start,
             min(4000, max(64, buckets)),
             int(row["sample_rate"]),
+            normalize=False,
         )
+        # 用整段素材的固定最大峰值做归一化，播放/滚动时细节波形不会忽高忽低
+        if peaks:
+            gain = asset_peak_gain(asset_id, Path(row["path"]))
+            peaks = [round(min(1.0, value / gain), 3) for value in peaks]
         return jsonify(peaks)
     peak_path = PEAK_DIR / f"{asset_id}.json"
-    if not peak_path.exists():
+    marker = PEAK_DIR / f"{asset_id}.v2"
+    if peak_path.exists() and marker.exists():
+        return send_file(peak_path, mimetype="application/json")
+    # 旧峰值的分桶没有覆盖完整时长（长音频会横向压缩），首次请求时重建
+    try:
+        peaks = compute_peaks(Path(row["path"]), float(row["duration"]))
+        write_peak_cache(asset_id, peaks)
+        return jsonify(peaks)
+    except Exception:  # noqa: BLE001
+        if peak_path.exists():
+            return send_file(peak_path, mimetype="application/json")
         return jsonify([])
-    return send_file(peak_path, mimetype="application/json")
 
 
 @app.get("/api/assets/<asset_id>/spectrum")
@@ -2481,7 +2552,7 @@ def api_delete_asset(asset_id: str):
     Path(asset["path"]).unlink(missing_ok=True)
     if asset["play_path"]:
         Path(asset["play_path"]).unlink(missing_ok=True)
-    (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
+    delete_peak_cache(asset_id)
     delete_spectra(asset_id)
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
     return jsonify({"ok": True})
@@ -2922,9 +2993,7 @@ def process_clip_chain(clip: sqlite3.Row, chain: list[str], label: str) -> dict:
         peaks = compute_peaks(output, meta["duration"])
     except Exception:  # noqa: BLE001
         peaks = []
-    (PEAK_DIR / f"{new_asset_id}.json").write_text(
-        json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
-    )
+    write_peak_cache(new_asset_id, peaks)
 
     safe_label = label.replace("/", "").replace("\\", "").replace(" ", "")
     display_name = f"{safe_file_stem(asset['filename'])}_{safe_label}.wav"
@@ -3227,6 +3296,10 @@ def api_asset_samples(asset_id: str):
         return json_error("时间参数不合法")
     start = max(0.0, start)
     end = min(duration if duration > 0 else end, end)
+    # 对齐到采样边界，保证每次窗口解码的第一帧就是返回的 start，
+    # 连续滚动时采样曲线不会因为半采样偏移而左右抖动。
+    start = round(start * rate) / rate
+    end = round(end * rate) / rate
     if end <= start:
         return json_error("时间范围不合法")
     if end - start > 1.0:
@@ -3332,9 +3405,7 @@ def api_sample_edit(clip_id: str):
             peaks = compute_peaks(output, meta["duration"])
         except Exception:  # noqa: BLE001
             peaks = []
-        (PEAK_DIR / f"{new_asset_id}.json").write_text(
-            json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
-        )
+        write_peak_cache(new_asset_id, peaks)
         display_name = f"{safe_file_stem(asset['filename'])}_样本编辑.wav"
         execute(
             "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "

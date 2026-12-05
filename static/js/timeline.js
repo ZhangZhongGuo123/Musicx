@@ -485,9 +485,8 @@ export class Timeline {
         }
         const span = Math.max(24, this.timeToX(nextTime) - x - 4);
         const chipWidth = Math.min(Math.max(36, ctx.measureText(line.text).width + 12), span, 420);
-        const selected = this.state.selectedLyric
-          && this.state.selectedLyric.lane === laneIndex
-          && this.state.selectedLyric.index === index;
+        const selected = this.state.selectedLyrics
+          && this.state.selectedLyrics.has(`${laneIndex}:${index}`);
         roundRect(ctx, x + 1, top + 5, chipWidth, height - 10, 3);
         ctx.fillStyle = selected ? colors.active : colors.fill;
         ctx.fill();
