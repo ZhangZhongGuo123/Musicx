@@ -1,22 +1,5 @@
 // Web Audio 多轨播放引擎
-const DEFAULT_TRACK_EQ = [
-  { type: "lowshelf", freq: 80, gain: 0, q: 0.7 },
-  { type: "peaking", freq: 500, gain: 0, q: 1.0 },
-  { type: "peaking", freq: 3000, gain: 0, q: 1.0 },
-  { type: "highshelf", freq: 12000, gain: 0, q: 0.7 },
-];
-
-function trackEqBands(track) {
-  const raw = Array.isArray(track.eq) ? track.eq : [];
-  return DEFAULT_TRACK_EQ.map((fallback, index) => {
-    const band = raw[index];
-    return band ? { ...fallback, ...band } : { ...fallback };
-  });
-}
-
-function clampEq(value, min, max) {
-  return Math.max(min, Math.min(max, Number(value) || 0));
-}
+import { AUDIO_SPEC, clampValue, trackEqBands } from "./audio-spec.js";
 
 export class Player {
   constructor() {
@@ -33,6 +16,7 @@ export class Player {
     this.metronomeTimer = null;
     this.metroNextIndex = null;
     this.metronomeState = null;
+    this.playGeneration = 0;
   }
 
   ensureContext() {
@@ -56,21 +40,40 @@ export class Player {
 
   async play(from, state) {
     this.stop();
+    const generation = this.playGeneration;
     const ctx = this.ensureContext();
     if (ctx.state === "suspended") await ctx.resume();
+    if (generation !== this.playGeneration) return;
 
     const soloMode = state.tracks.some((track) => track.solo);
     const jobs = [];
     for (const track of state.tracks) {
       for (const clip of track.clips) {
-        jobs.push({ clip, track });
+        const end = clip.start + clip.src_out - clip.src_in;
+        if (end > from + 0.002) jobs.push({ clip, track });
       }
     }
     if (!jobs.length) return;
 
-    // 预解码所有用到的素材
-    const assetIds = [...new Set(jobs.map((job) => job.clip.asset_id))];
-    await Promise.all(assetIds.map((id) => this.decode(state.assetMap.get(id))));
+    const isAudible = (track) => !track.muted && (!soloMode || track.solo);
+    const audibleJobs = jobs.filter(({ track }) => isAudible(track));
+    const assetIds = [...new Set(audibleJobs.map((job) => job.clip.asset_id))];
+    const decodeResults = await Promise.all(assetIds.map(async (id) => {
+      try {
+        await this.decode(state.assetMap.get(id));
+        return [id, null];
+      } catch (error) {
+        return [id, error];
+      }
+    }));
+    if (generation !== this.playGeneration) return;
+    const decodeErrors = new Map(decodeResults);
+    const skippedClips = audibleJobs
+      .filter(({ clip }) => decodeErrors.get(clip.asset_id))
+      .map(({ clip }) => ({
+        name: clip.name || state.assetMap.get(clip.asset_id)?.name || "未命名片段",
+        reason: decodeErrors.get(clip.asset_id).message || "无法读取素材",
+      }));
 
     const now = ctx.currentTime + 0.06;
 
@@ -91,13 +94,16 @@ export class Player {
 
         // 轨道均衡：Gain -> 4 段 Biquad -> Analyser -> 输出
         const bands = trackEqBands(track);
+        const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
+        const [qMin, qMax] = AUDIO_SPEC.track_eq.q_range;
+        const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
         const filters = bands.map((band) => {
           const filter = ctx.createBiquadFilter();
           filter.type = band.type === "lowshelf" ? "lowshelf"
             : band.type === "highshelf" ? "highshelf" : "peaking";
-          filter.frequency.value = clampEq(band.freq, 20, 20000);
-          filter.Q.value = clampEq(band.q, 0.1, 10) || 0.7;
-          filter.gain.value = clampEq(band.gain, -18, 18);
+          filter.frequency.value = clampValue(band.freq, freqMin, freqMax);
+          filter.Q.value = clampValue(band.q, qMin, qMax) || 0.7;
+          filter.gain.value = clampValue(band.gain, gainMin, gainMax);
           return filter;
         });
         let node = trackGain;
@@ -176,6 +182,7 @@ export class Player {
     this.startTime = now;
     this.applyMix(state);
     if (state.metronome) this.startMetronome(state);
+    return { skippedClips };
   }
 
   // -------------------------------------------------------------------------
@@ -260,13 +267,22 @@ export class Player {
       const filters = this.trackEq.get(track.id);
       if (filters) {
         const bands = trackEqBands(track);
+        const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
+        const [qMin, qMax] = AUDIO_SPEC.track_eq.q_range;
+        const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
         filters.forEach((filter, index) => {
           const band = bands[index];
           filter.type = band.type === "lowshelf" ? "lowshelf"
             : band.type === "highshelf" ? "highshelf" : "peaking";
-          filter.frequency.setTargetAtTime(clampEq(band.freq, 20, 20000), now, 0.02);
-          filter.Q.setTargetAtTime(clampEq(band.q, 0.1, 10) || 0.7, now, 0.02);
-          filter.gain.setTargetAtTime(clampEq(band.gain, -18, 18), now, 0.02);
+          filter.frequency.setTargetAtTime(
+            clampValue(band.freq, freqMin, freqMax), now, 0.02,
+          );
+          filter.Q.setTargetAtTime(
+            clampValue(band.q, qMin, qMax) || 0.7, now, 0.02,
+          );
+          filter.gain.setTargetAtTime(
+            clampValue(band.gain, gainMin, gainMax), now, 0.02,
+          );
         });
       }
     }
@@ -291,6 +307,7 @@ export class Player {
   }
 
   stop() {
+    this.playGeneration += 1;
     this.stopMetronome();
     for (const node of this.nodes) {
       try {
@@ -298,8 +315,39 @@ export class Player {
       } catch (error) {
         // 已经停止的节点会抛错，忽略
       }
+      try {
+        node.disconnect();
+      } catch (error) {
+        // 已断开过的节点再 disconnect 会抛错，忽略
+      }
     }
     this.nodes = [];
+    // 轨道链（Gain -> 4 段 Biquad -> Analyser -> destination）也必须断开。
+    // 只清 Map 的话这些节点还挂在 destination 上，每次 play 都会新建一条，
+    // 长时间反复播放会把 AudioContext 里堆满不再发声的分析器。
+    for (const gain of this.trackGains.values()) {
+      try {
+        gain.disconnect();
+      } catch (error) {
+        // 忽略
+      }
+    }
+    for (const filters of this.trackEq.values()) {
+      for (const filter of filters) {
+        try {
+          filter.disconnect();
+        } catch (error) {
+          // 忽略
+        }
+      }
+    }
+    for (const analyser of this.meters.values()) {
+      try {
+        analyser.disconnect();
+      } catch (error) {
+        // 忽略
+      }
+    }
     this.trackGains.clear();
     this.trackEq.clear();
     this.meters.clear();

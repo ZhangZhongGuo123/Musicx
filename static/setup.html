@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>首次配置 · Musicx</title>
+  <link rel="icon" href="/static/assets/MusicxLogo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/setup.css">
+</head>
+<body>
+  <canvas id="waveCanvas" aria-hidden="true"></canvas>
+
+  <div class="setup-top">
+    <div class="brand">
+      <img src="/static/assets/MusicxLogo.svg" alt="" width="20" height="20">
+      <span class="mark">MUSICX</span>
+      <span class="sub">首次配置</span>
+    </div>
+    <div class="ver">v1.0</div>
+  </div>
+
+  <main class="setup-wrap">
+    <section class="setup-card" aria-label="首次配置">
+      <ol class="steps">
+        <li class="step-node is-active"><span class="node">1</span><span class="step-label">环境检测</span></li>
+        <li class="step-node"><span class="node">2</span><span class="step-label">模型与目录</span></li>
+        <li class="step-node"><span class="node">3</span><span class="step-label">引擎选择</span></li>
+        <li class="step-node"><span class="node">4</span><span class="step-label">完成</span></li>
+      </ol>
+
+      <div class="panels">
+        <section class="panel is-active" data-panel="1">
+          <div class="row">
+            <div><div class="name">FFmpeg</div><div class="meta">7.1.1 · 必需组件</div></div>
+            <span class="pill ok" data-role="pill-ffmpeg">就绪</span>
+          </div>
+          <div class="row">
+            <div><div class="name">Demucs</div><div class="meta" data-role="meta-demucs">人声分离 · 419 MB 模型</div></div>
+            <span class="pill" data-role="pill-demucs">待下载</span>
+          </div>
+          <div class="row">
+            <div><div class="name">UVR / MDX</div><div class="meta" data-role="meta-uvr">可选组件 · 独立环境</div></div>
+            <span class="pill" data-role="pill-uvr">未启用</span>
+          </div>
+          <p class="hint">缺少的可选组件不影响基础编辑，之后可在设置里补装。</p>
+        </section>
+
+        <section class="panel" data-panel="2">
+          <label class="field-label" for="setupModels">模型总目录（新下载写入这里）</label>
+          <input class="path" id="setupModels" value="D:\Musicx\models" spellcheck="false">
+          <div class="discover-bar">
+            <button class="btn ghost" type="button" id="discoverFast">自动搜索本机</button>
+            <button class="btn ghost" type="button" id="discoverDeep">深度搜索</button>
+            <span class="discover-state" data-role="discover-state"></span>
+          </div>
+          <div class="discover-list" data-role="discover-list" aria-live="polite"></div>
+          <div class="kv"><span>已索引模型</span><span data-role="model-total">—</span></div>
+          <div class="kv"><span>Demucs / UVR</span><span data-role="model-split">—</span></div>
+          <p class="hint">只登记已有模型，不复制、不重复下载；找不到时再使用上面的总目录。</p>
+        </section>
+
+        <section class="panel" data-panel="3">
+          <div class="field-label">默认分离引擎</div>
+          <div class="engines">
+            <button class="engine" type="button" data-engine="Demucs" aria-pressed="true">
+              <span class="engine-top"><span>Demucs</span><span class="dot"></span></span>
+              <span class="engine-desc">质量最佳 · 较慢</span>
+            </button>
+            <button class="engine" type="button" data-engine="UVR / MDX" aria-pressed="false">
+              <span class="engine-top"><span>UVR / MDX</span><span class="dot"></span></span>
+              <span class="engine-desc">速度快 · 占用低</span>
+            </button>
+            <button class="engine" type="button" data-engine="Roformer" aria-pressed="false">
+              <span class="engine-top"><span>Roformer</span><span class="dot"></span></span>
+              <span class="engine-desc">人声干净 · 模型大</span>
+            </button>
+          </div>
+          <p class="hint">可随时在分离面板切换，不影响已有工程。</p>
+        </section>
+
+        <section class="panel" data-panel="4">
+          <div class="row"><div class="name">本地环境</div><span class="pill ok">就绪</span></div>
+          <div class="row"><div class="name">模型目录</div><span class="value">D:\Musicx\models</span></div>
+          <div class="row"><div class="name">已索引模型</div><span class="value" data-role="summary-models">—</span></div>
+          <div class="row"><div class="name">分离引擎</div><span class="value" data-role="summary-engine">Demucs</span></div>
+          <p class="hint">配置可在设置中修改，点击进入工作区开始编辑。</p>
+        </section>
+      </div>
+
+      <div class="foot">
+        <button class="btn ghost" type="button" data-action="back" disabled>上一步</button>
+        <span class="foot-note" data-role="note"></span>
+        <button class="btn primary" type="button" data-action="next">继续</button>
+      </div>
+    </section>
+  </main>
+
+  <a class="skip" id="skipSetup" href="/">跳过配置</a>
+
+  <script src="/static/js/setup.js"></script>
+</body>
+</html>

@@ -8,3 +8,6 @@ data/
 *.log
 .trae-html-share-packages/
 .screenshots/
+.tmp-fxtest/
+temp/
+.workbuddy/

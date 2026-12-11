@@ -12,7 +12,9 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -23,7 +25,110 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, abort, g, jsonify, request, send_file, send_from_directory
+from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
+from werkzeug.exceptions import HTTPException
+
+import audio
+import db
+import effects
+import history
+import media
+import models_registry
+import processing
+import render
+import separation
+import tasks
+import waveform_cache
+from audio import (
+    AUDIO_SPEC,
+    envelope_expression,
+    envelope_json,
+    parse_envelope,
+    parse_track_eq,
+    split_envelope,
+)
+from effects import OPERATIONS
+from history import (
+    HISTORY_LIMIT,
+    _history,
+    capture_snapshot,
+    push_history,
+    restore_snapshot,
+)
+from media import (
+    add_asset,
+    delete_asset_if_unused,
+    delete_spectra,
+    safe_file_stem,
+    serialize_asset,
+    serialize_clip,
+)
+from render import EXPORT_BITRATES, EXPORT_FORMATS, EXPORT_SAMPLE_RATES, format_command
+from separation import (
+    DEMUCS_MODELS,
+    UVR_MODELS,
+    VOCAL_SPLIT_MODELS,
+    _cached_separation_result,
+    _separation_worker,
+    _uvr_worker,
+    _vocal_split_worker,
+    check_demucs,
+    check_uvr,
+    load_separation,
+    remix_args,
+    serialize_remix,
+)
+from processing import (
+    _batch_process_worker,
+    _fft,
+    measure_lufs,
+    process_args,
+    process_clip_chain,
+)
+from tasks import (
+    EXPORT_LOCK,
+    SEPARATE_LOCK,
+    TASKS,
+    TASK_LOCK,
+    TaskCancelled,
+    _append_task_log,
+    _cancel_task_async,
+    _finish_cancelled,
+    _is_progress_noise,
+    _iter_process_lines,
+    _new_task,
+    _set_task,
+    _task_cancelled,
+    _terminate_process,
+)
+from waveform_cache import (
+    WAVE_VERSION,
+    asset_peak_gain,
+    bucket_peaks,
+    compute_peak_window,
+    compute_peaks,
+    delete_peak_cache,
+    ensure_wave_cache,
+    is_wave_cache_fresh,
+    probe_audio,
+    read_wave_meta,
+    start_wave_build,
+    wave_build_state,
+    wave_paths,
+    write_peak_cache,
+)
+from lyrics import (
+    LYRIC_FORMATS,
+    decode_lyric_bytes,
+    default_lyric_lane,
+    detect_lyric_format,
+    lyric_export_text,
+    parse_lyric_lines,
+    parse_lyric_lanes,
+    parse_lyrics_text,
+    split_lyric_lanes,
+    _lyrics_filename,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -66,11 +171,31 @@ def ffmpeg_filters() -> set[str]:
 def has_filter(name: str) -> bool:
     return name in ffmpeg_filters()
 
-# 波形峰值分辨率：每秒采样多少个峰值点
-PEAKS_PER_SEC = 600
+
+# effects.py 只生成滤镜字符串；可选能力（rubberband）由这里注入
+def resolve_params(operation: str, params: dict) -> dict:
+    return effects.resolve_params(operation, params)
+
+
+def effect_chain(operation: str, values: dict) -> list[str]:
+    return effects.effect_chain(operation, values, has_filter)
+
+
+def build_chain(steps: list) -> list[str]:
+    return effects.build_chain(steps, has_filter)
+
+
+def stretch_chain(factor: float) -> list[str]:
+    return effects.stretch_chain(factor)
 
 for folder in (ASSET_DIR, PEAK_DIR, SPEC_DIR, EXPORT_DIR):
     folder.mkdir(parents=True, exist_ok=True)
+
+waveform_cache.configure(PEAK_DIR, FFMPEG, FFPROBE)
+media.configure(ASSET_DIR, SPEC_DIR, FFMPEG, lambda: DB_PATH)
+separation.configure(BASE_DIR, DATA_DIR, EXPORT_DIR, FFMPEG, lambda: DB_PATH)
+processing.configure(ASSET_DIR, FFMPEG, lambda: DB_PATH)
+history.configure(lambda: DB_PATH)
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
@@ -80,188 +205,51 @@ app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 @app.after_request
 def disable_frontend_cache(response):
     """前端资源每次重新校验，避免改完代码后浏览器还在用旧版。"""
-    if request.path == "/" or request.path.startswith("/static/"):
+    if request.path in ("/", "/setup") or request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers.pop("Expires", None)
     return response
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS projects (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    bpm REAL NOT NULL DEFAULT 120,
-    time_sig TEXT NOT NULL DEFAULT '4/4',
-    sample_rate INTEGER NOT NULL DEFAULT 48000,
-    bit_depth INTEGER NOT NULL DEFAULT 16,
-    channels INTEGER NOT NULL DEFAULT 2,
-    created_at TEXT NOT NULL
-);
 
-CREATE TABLE IF NOT EXISTS assets (
-    id TEXT PRIMARY KEY,
-    project_id INTEGER NOT NULL,
-    filename TEXT NOT NULL,
-    path TEXT NOT NULL,
-    play_path TEXT NOT NULL DEFAULT '',
-    duration REAL NOT NULL DEFAULT 0,
-    sample_rate INTEGER NOT NULL DEFAULT 0,
-    channels INTEGER NOT NULL DEFAULT 0,
-    bitrate INTEGER NOT NULL DEFAULT 0,
-    codec TEXT NOT NULL DEFAULT '',
-    size INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL
-);
+@app.errorhandler(Exception)
+def handle_unexpected_error(exc):
+    """统一把未捕获异常转成 JSON，前端不至于只看到 HTML 500 页面。"""
+    if isinstance(exc, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify({"error": exc.description or exc.name}), exc.code or 500
+        return exc
+    app.logger.exception("未处理的异常：%s %s", request.method, request.path)
+    return jsonify({"error": f"{type(exc).__name__}: {exc}"[:300]}), 500
 
-CREATE TABLE IF NOT EXISTS tracks (
-    id TEXT PRIMARY KEY,
-    project_id INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    position INTEGER NOT NULL DEFAULT 0,
-    volume REAL NOT NULL DEFAULT 1.0,
-    muted INTEGER NOT NULL DEFAULT 0,
-    solo INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE IF NOT EXISTS clips (
-    id TEXT PRIMARY KEY,
-    track_id TEXT NOT NULL,
-    asset_id TEXT NOT NULL,
-    name TEXT NOT NULL,
-    start REAL NOT NULL DEFAULT 0,
-    src_in REAL NOT NULL DEFAULT 0,
-    src_out REAL NOT NULL DEFAULT 0,
-    gain REAL NOT NULL DEFAULT 1.0,
-    fade_in REAL NOT NULL DEFAULT 0,
-    fade_out REAL NOT NULL DEFAULT 0,
-    envelope TEXT NOT NULL DEFAULT '[]'
-);
-
-CREATE INDEX IF NOT EXISTS idx_clips_track ON clips(track_id);
-
-CREATE TABLE IF NOT EXISTS remixes (
-    id TEXT PRIMARY KEY,
-    clip_id TEXT NOT NULL,
-    source_asset_id TEXT NOT NULL DEFAULT '',
-    stems TEXT NOT NULL,
-    gains TEXT NOT NULL,
-    mix_asset_id TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_remixes_clip ON remixes(clip_id);
-
-CREATE TABLE IF NOT EXISTS markers (
-    id TEXT PRIMARY KEY,
-    project_id INTEGER NOT NULL,
-    time REAL NOT NULL DEFAULT 0,
-    name TEXT NOT NULL,
-    created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_markers_project ON markers(project_id);
-
-CREATE TABLE IF NOT EXISTS lyrics (
-    project_id INTEGER PRIMARY KEY,
-    title TEXT NOT NULL DEFAULT '',
-    artist TEXT NOT NULL DEFAULT '',
-    album TEXT NOT NULL DEFAULT '',
-    offset_ms INTEGER NOT NULL DEFAULT 0,
-    export_format TEXT NOT NULL DEFAULT 'lrc',
-    lines TEXT NOT NULL DEFAULT '[]',
-    lanes TEXT NOT NULL DEFAULT '[]',
-    updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS app_state (
-    key TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-"""
 
 
 # ---------------------------------------------------------------------------
-# 数据库
+# 数据库（连接与查询助手见 db.py，这里保留与 DB_PATH 绑定的薄封装）
 # ---------------------------------------------------------------------------
 
 def now_iso() -> str:
-    return datetime.now().isoformat(timespec="seconds")
+    return db.now_iso()
 
 
 def connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
+    return db.connect(DB_PATH)
 
 
 def query_all(sql: str, args: tuple = ()) -> list[sqlite3.Row]:
-    with closing(connect()) as conn:
-        return conn.execute(sql, args).fetchall()
+    return db.query_all(DB_PATH, sql, args)
 
 
 def query_one(sql: str, args: tuple = ()) -> sqlite3.Row | None:
-    with closing(connect()) as conn:
-        return conn.execute(sql, args).fetchone()
+    return db.query_one(DB_PATH, sql, args)
 
 
 def execute(sql: str, args: tuple = ()) -> None:
-    with closing(connect()) as conn, conn:
-        conn.execute(sql, args)
+    db.execute(DB_PATH, sql, args)
 
 
 def init_db() -> None:
+    db.init_schema(DB_PATH)
     with closing(connect()) as conn, conn:
-        conn.executescript(SCHEMA)
-        # 旧库迁移：补上节拍相关字段
-        columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(projects)").fetchall()
-        }
-        if "bpm" not in columns:
-            conn.execute("ALTER TABLE projects ADD COLUMN bpm REAL NOT NULL DEFAULT 120")
-        if "time_sig" not in columns:
-            conn.execute("ALTER TABLE projects ADD COLUMN time_sig TEXT NOT NULL DEFAULT '4/4'")
-        if "sample_rate" not in columns:
-            conn.execute(
-                "ALTER TABLE projects ADD COLUMN sample_rate INTEGER NOT NULL DEFAULT 48000"
-            )
-        if "bit_depth" not in columns:
-            conn.execute(
-                "ALTER TABLE projects ADD COLUMN bit_depth INTEGER NOT NULL DEFAULT 16"
-            )
-        if "channels" not in columns:
-            conn.execute(
-                "ALTER TABLE projects ADD COLUMN channels INTEGER NOT NULL DEFAULT 2"
-            )
-
-        asset_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(assets)").fetchall()
-        }
-        if "play_path" not in asset_columns:
-            conn.execute("ALTER TABLE assets ADD COLUMN play_path TEXT NOT NULL DEFAULT ''")
-
-        clip_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(clips)").fetchall()
-        }
-        if "envelope" not in clip_columns:
-            conn.execute("ALTER TABLE clips ADD COLUMN envelope TEXT NOT NULL DEFAULT '[]'")
-
-        remix_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(remixes)").fetchall()
-        }
-        if "source_asset_id" not in remix_columns:
-            conn.execute(
-                "ALTER TABLE remixes ADD COLUMN source_asset_id TEXT NOT NULL DEFAULT ''"
-            )
-        lyric_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(lyrics)").fetchall()
-        }
-        if "lanes" not in lyric_columns:
-            conn.execute("ALTER TABLE lyrics ADD COLUMN lanes TEXT NOT NULL DEFAULT '[]'")
-        track_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(tracks)").fetchall()
-        }
-        if "eq" not in track_columns:
-            conn.execute("ALTER TABLE tracks ADD COLUMN eq TEXT NOT NULL DEFAULT '[]'")
         project = conn.execute("SELECT id FROM projects ORDER BY id LIMIT 1").fetchone()
         if project is None:
             cursor = conn.execute(
@@ -295,6 +283,46 @@ def init_db() -> None:
                 (str(project_id),),
             )
 
+    backfill_asset_roles()
+
+
+def backfill_asset_roles() -> None:
+    """给历史素材补齐分轨属性，便于前端识别人声 / 主唱 / 和声等。"""
+    rows = query_all(
+        "SELECT id, filename, stem_role FROM assets "
+        "WHERE stem_role IS NULL OR stem_role = ''"
+    )
+    rules = (
+        ("主唱", "lead"),
+        ("和声", "backing"),
+        ("再平衡", "mix"),
+        ("人声", "vocals"),
+        ("vocals", "vocals"),
+        ("鼓", "drums"),
+        ("drums", "drums"),
+        ("贝斯", "bass"),
+        ("bass", "bass"),
+        ("其他", "other"),
+        ("other", "other"),
+    )
+    for row in rows:
+        text = str(row["filename"] or "").lower()
+        role = ""
+        for keyword, value in rules:
+            if keyword in text:
+                role = value
+                break
+        if not role:
+            continue
+        origin = (
+            "vocal-split" if role in {"lead", "backing"}
+            else ("remix" if role == "mix" else "separate")
+        )
+        execute(
+            "UPDATE assets SET stem_role = ?, origin = ? WHERE id = ?",
+            (role, origin, row["id"]),
+        )
+
 
 def set_active_project(project_id: int) -> None:
     execute(
@@ -316,7 +344,10 @@ def create_project(name: str) -> sqlite3.Row:
                 "VALUES(?, ?, ?, ?, ?, 0, 0)",
                 (uuid.uuid4().hex, project_id, f"轨道 {index + 1}", index, 1.0),
             )
-    return query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    project = query_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+    if project is None:
+        raise RuntimeError("新建项目后无法读取项目记录")
+    return project
 
 
 def active_project() -> sqlite3.Row:
@@ -339,596 +370,185 @@ def active_project() -> sqlite3.Row:
 # 音频工具
 # ---------------------------------------------------------------------------
 
-def probe_audio(path: Path) -> dict:
-    """用 ffprobe 读取第一条音频流的元信息。"""
-    command = [
-        FFPROBE, "-v", "error", "-select_streams", "a:0",
-        "-show_entries",
-        "stream=codec_name,sample_rate,channels,bit_rate:format=duration,size",
-        "-of", "json", str(path),
-    ]
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode != 0:
-        message = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else "ffprobe 执行失败"
-        raise RuntimeError(message)
-
-    payload = json.loads(result.stdout or "{}")
-    streams = payload.get("streams") or []
-    if not streams:
-        raise RuntimeError("文件中没有音频流")
-
-    stream = streams[0]
-    container = payload.get("format") or {}
-    duration = float(container.get("duration") or 0)
-    if duration <= 0:
-        raise RuntimeError("无法读取音频时长")
-
-    return {
-        "duration": round(duration, 3),
-        "sample_rate": int(stream.get("sample_rate") or 0),
-        "channels": int(stream.get("channels") or 0),
-        "bitrate": int(stream.get("bit_rate") or container.get("bit_rate") or 0),
-        "codec": str(stream.get("codec_name") or ""),
-        "size": int(container.get("size") or path.stat().st_size),
-    }
-
-
-def write_peak_cache(asset_id: str, peaks: list[float]) -> None:
-    (PEAK_DIR / f"{asset_id}.json").write_text(
-        json.dumps(peaks, separators=(",", ":")), encoding="utf-8"
-    )
-    (PEAK_DIR / f"{asset_id}.v2").write_text("2", encoding="utf-8")
-
-
-def delete_peak_cache(asset_id: str) -> None:
-    (PEAK_DIR / f"{asset_id}.json").unlink(missing_ok=True)
-    (PEAK_DIR / f"{asset_id}.v2").unlink(missing_ok=True)
-    (PEAK_DIR / f"{asset_id}.gain").unlink(missing_ok=True)
-
-
-def compute_peaks(path: Path, duration: float) -> list[float]:
-    """解码为单声道 8kHz PCM，再按时间分桶取振幅峰值。"""
-    command = [
-        FFMPEG, "-v", "error", "-i", str(path),
-        "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
-    ]
-    result = subprocess.run(command, capture_output=True)
-    if result.returncode != 0:
-        raise RuntimeError("ffmpeg 解码失败")
-
-    samples = array("h")
-    samples.frombytes(result.stdout)
-    if sys.byteorder == "big":
-        samples.byteswap()
-
-    return bucket_peaks(samples, int(duration * PEAKS_PER_SEC))
-
-
-def compute_peak_window(
-    path: Path,
-    start: float,
-    duration: float,
-    buckets: int,
-    sample_rate: int,
-    normalize: bool = True,
-) -> list[float]:
-    """按时间窗口解码原始采样，用于高倍缩放到音频帧。
-
-    固定用 8kHz 解码，与整段粗略峰值保持同一套滤波与幅度基准，
-    否则高倍缩放的细节波形会和普通缩放的波形高度不一致。
-    """
-    rate = 8000
-    command = [
-        FFMPEG, "-v", "error",
-        "-ss", f"{max(0.0, start):.6f}",
-        "-t", f"{max(0.0005, duration):.6f}",
-        "-i", str(path),
-        "-ac", "1", "-ar", str(rate), "-f", "s16le", "pipe:1",
-    ]
-    result = subprocess.run(command, capture_output=True)
-    if result.returncode != 0:
-        return []
-
-    samples = array("h")
-    samples.frombytes(result.stdout)
-    if sys.byteorder == "big":
-        samples.byteswap()
-    return bucket_peaks(samples, buckets, normalize=normalize)
-
-
-_peak_gain_cache: dict[str, float] = {}
-
-
-def asset_peak_gain(asset_id: str, path: Path) -> float:
-    """整段素材在 8kHz 下的最大绝对采样值，作为波形显示的固定基准。"""
-    if asset_id in _peak_gain_cache:
-        return _peak_gain_cache[asset_id]
-    gain_path = PEAK_DIR / f"{asset_id}.gain"
-    if gain_path.exists():
-        try:
-            gain = float(gain_path.read_text(encoding="utf-8").strip())
-            if gain > 0.001:
-                _peak_gain_cache[asset_id] = gain
-                return gain
-        except (OSError, ValueError):
-            pass
-    result = subprocess.run(
-        [
-            FFMPEG, "-v", "error", "-i", str(path),
-            "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1",
-        ],
-        capture_output=True,
-    )
-    samples = array("h")
-    samples.frombytes(result.stdout[: (len(result.stdout) // 2) * 2])
-    if sys.byteorder == "big":
-        samples.byteswap()
-    peak = 0.0
-    if samples:
-        peak = max(abs(min(samples)), abs(max(samples))) / 32768.0
-    gain = peak if peak > 0.001 else 1.0
-    _peak_gain_cache[asset_id] = gain
-    try:
-        gain_path.write_text(f"{gain:.6f}", encoding="utf-8")
-    except OSError:
-        pass
-    return gain
-
-
-def bucket_peaks(samples: array, buckets: int, normalize: bool = True) -> list[float]:
-    """把 PCM 采样按桶取峰值并归一化（按比例分桶，保证覆盖完整时长）。"""
-    total = len(samples)
-    buckets = max(1, int(buckets))
-    if total <= 0:
-        return []
-    peaks: list[float] = []
-    for index in range(buckets):
-        lo = index * total // buckets
-        hi = (index + 1) * total // buckets
-        chunk = samples[lo:hi]
-        if not chunk:
-            peaks.append(0.0)
-            continue
-        amplitude = max(abs(min(chunk)), abs(max(chunk))) / 32768.0
-        peaks.append(round(amplitude, 3))
-
-    # 归一化到 0~1，保证不同响度的素材在时间线上都有清晰可见的波形
-    if normalize:
-        peak_max = max(peaks) if peaks else 0.0
-        if peak_max > 0.001:
-            peaks = [round(min(1.0, value / peak_max), 3) for value in peaks]
-    return peaks
-
 
 # ---------------------------------------------------------------------------
 # 序列化
 # ---------------------------------------------------------------------------
 
-def serialize_asset(row: sqlite3.Row) -> dict:
-    return {
-        "id": row["id"],
-        "name": row["filename"],
-        "duration": float(row["duration"]),
-        "sample_rate": int(row["sample_rate"]),
-        "channels": int(row["channels"]),
-        "bitrate": int(row["bitrate"]),
-        "codec": row["codec"],
-        "size": int(row["size"]),
-        "url": f"/api/assets/{row['id']}/file",
-        "peaks_url": f"/api/assets/{row['id']}/peaks",
-        "peaks_per_sec": PEAKS_PER_SEC,
-    }
 
 
-def parse_envelope(raw) -> list[dict]:
-    """解析片段音量包络，点格式 {"t": 相对秒, "gain": 0~2}。"""
-    try:
-        data = json.loads(raw or "[]")
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(data, list):
-        return []
-    points: list[dict] = []
-    for item in data:
-        try:
-            t = max(0.0, float(item["t"]))
-            gain = min(2.0, max(0.0, float(item["gain"])))
-        except (KeyError, TypeError, ValueError):
-            continue
-        points.append({"t": t, "gain": gain})
-    points.sort(key=lambda point: point["t"])
-    return points
 
 
-def envelope_json(value) -> str:
-    """校验并序列化前端传来的包络点列表。"""
-    if value is None:
-        return "[]"
-    if not isinstance(value, list):
-        raise ValueError("包络格式不正确")
-    cleaned: list[dict] = []
-    for item in value:
-        if not isinstance(item, dict):
-            raise ValueError("包络点不合法")
-        try:
-            t = float(item.get("t"))
-            gain = float(item.get("gain"))
-        except (TypeError, ValueError):
-            raise ValueError("包络点不合法") from None
-        if t < 0 or not 0 <= gain <= 2:
-            raise ValueError("包络点需在范围内")
-        cleaned.append({"t": round(t, 4), "gain": round(gain, 4)})
-    cleaned.sort(key=lambda point: point["t"])
-    return json.dumps(cleaned)
+# 实时播放（Web Audio）与离线渲染（FFmpeg）共用同一份参数定义。
+# 前端通过 /api/project 的 spec 字段读取，避免默认值散落在多个文件里各自漂移。
 
 
-def envelope_expression(points: list[dict], length: float) -> str:
-    """把包络点转成 ffmpeg volume 的分段线性表达式（t 为片段内秒数）。"""
-    usable = [point for point in points if point["t"] <= length + 1e-6]
-    if not usable:
-        return ""
-    if len(usable) == 1:
-        return f"{usable[0]['gain']:.4f}"
-    expression = f"{usable[-1]['gain']:.4f}"
-    for index in range(len(usable) - 2, -1, -1):
-        left = usable[index]
-        right = usable[index + 1]
-        span = max(right["t"] - left["t"], 1e-6)
-        slope = (right["gain"] - left["gain"]) / span
-        segment = (
-            f"{left['gain']:.4f}+({slope:.5f})*(t-{left['t']:.4f})"
-        )
-        expression = f"if(lt(t,{right['t']:.4f}),{segment},{expression})"
-    # 第一个点之前保持首点音量
-    expression = f"if(lt(t,{usable[0]['t']:.4f}),{usable[0]['gain']:.4f},{expression})"
-    return expression
+# ---------------------------------------------------------------------------
+# 存储清理：找出没有被数据库引用的残留文件
+# ---------------------------------------------------------------------------
 
-
-def split_envelope(raw, offset: float) -> tuple[str, str]:
-    """在片段内 offset 秒处切开包络，返回左右两段 JSON。"""
-    points = parse_envelope(raw)
-    if not points:
-        return "[]", "[]"
-
-    def value_at(t: float) -> float:
-        if t <= points[0]["t"]:
-            return points[0]["gain"]
-        if t >= points[-1]["t"]:
-            return points[-1]["gain"]
-        for left, right in zip(points, points[1:]):
-            if left["t"] <= t <= right["t"]:
-                span = max(right["t"] - left["t"], 1e-6)
-                return left["gain"] + (right["gain"] - left["gain"]) * (t - left["t"]) / span
-        return points[-1]["gain"]
-
-    cut_gain = round(value_at(offset), 4)
-    left_points = [point for point in points if point["t"] < offset - 1e-6]
-    right_points = [
-        {"t": round(point["t"] - offset, 4), "gain": point["gain"]}
-        for point in points
-        if point["t"] > offset + 1e-6
-    ]
-    left_points.append({"t": round(offset, 4), "gain": cut_gain})
-    right_points.insert(0, {"t": 0.0, "gain": cut_gain})
-    return json.dumps(left_points), json.dumps(right_points)
-
-
-def parse_track_eq(value) -> list[dict]:
-    """解析轨道均衡 JSON，异常数据按空处理。"""
-    try:
-        data = json.loads(value or "[]")
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(data, list):
-        return []
-    bands = []
-    for item in data[:4]:
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("type") or "peaking")
-        if kind not in {"lowshelf", "peaking", "highshelf"}:
-            kind = "peaking"
-        try:
-            freq = max(20.0, min(20000.0, float(item.get("freq", 1000))))
-            gain = max(-18.0, min(18.0, float(item.get("gain", 0))))
-            q = max(0.1, min(10.0, float(item.get("q", 0.8))))
-        except (TypeError, ValueError):
-            continue
-        bands.append({
-            "type": kind,
-            "freq": round(freq, 1),
-            "gain": round(gain, 2),
-            "q": round(q, 2),
-        })
-    return bands
-
-
-def eq_filters_for_bands(bands: list[dict]) -> list[str]:
-    """把轨道 EQ 频段转换为 FFmpeg 滤镜。"""
-    filters = []
-    for band in bands:
-        gain = float(band.get("gain", 0) or 0)
-        if abs(gain) < 0.01:
-            continue
-        freq = float(band.get("freq", 1000))
-        q = float(band.get("q", 0.8))
-        kind = band.get("type", "peaking")
-        if kind == "lowshelf" and has_filter("lowshelf"):
-            filters.append(f"lowshelf=f={freq:.1f}:g={gain:.1f}")
-        elif kind == "highshelf" and has_filter("highshelf"):
-            filters.append(f"highshelf=f={freq:.1f}:g={gain:.1f}")
-        else:
-            filters.append(f"equalizer=f={freq:.1f}:t=q:w={q:.2f}:g={gain:.1f}")
-    return filters
-
-
-def serialize_clip(row: sqlite3.Row) -> dict:
-    length = max(0.0, float(row["src_out"]) - float(row["src_in"]))
-    raw_envelope = row["envelope"] if "envelope" in row.keys() else "[]"
-    return {
-        "id": row["id"],
-        "track_id": row["track_id"],
-        "asset_id": row["asset_id"],
-        "name": row["name"],
-        "start": float(row["start"]),
-        "src_in": float(row["src_in"]),
-        "src_out": float(row["src_out"]),
-        "gain": float(row["gain"]),
-        "fade_in": float(row["fade_in"]),
-        "fade_out": float(row["fade_out"]),
-        "envelope": parse_envelope(raw_envelope),
-        "length": length,
-        "end": float(row["start"]) + length,
-    }
-
-
-def serialize_remix(row: sqlite3.Row) -> dict:
-    return {
-        "id": row["id"],
-        "source_asset_id": row["source_asset_id"] or "",
-        "stems": json.loads(row["stems"]),
-        "gains": json.loads(row["gains"]),
-        "mix_asset_id": row["mix_asset_id"],
-    }
-
-
-# 浏览器可直接播放的容器与编码；其余格式导入时转成 48kHz WAV 供试听
-PLAYABLE_EXTS = {".wav", ".mp3", ".flac", ".ogg", ".oga", ".opus", ".m4a", ".aac", ".weba", ".webm"}
-PLAYABLE_CODECS = {
-    "mp3", "aac", "flac", "vorbis", "opus",
-    "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8",
+# 只清理这些目录里的孤儿文件；EXPORT_DIR 根目录下是用户导出，绝不自动删除
+ORPHAN_SCAN_DIRS = {
+    "assets": lambda: ASSET_DIR,
+    "peaks": lambda: PEAK_DIR,
+    "spectra": lambda: SPEC_DIR,
 }
 
 
-def ensure_playable(path: Path, codec: str, asset_id: str) -> str:
-    """为浏览器不支持的格式生成试听副本，返回副本路径（不需要时为空字符串）。"""
-    if path.suffix.lower() in PLAYABLE_EXTS and (codec or "").lower() in PLAYABLE_CODECS:
-        return ""
-    target = ASSET_DIR / f"{asset_id}_preview.wav"
-    command = [
-        FFMPEG, "-v", "error", "-y", "-i", str(path),
-        "-vn", "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le", str(target),
-    ]
-    result = subprocess.run(command, capture_output=True)
-    if result.returncode != 0 or not target.exists():
-        target.unlink(missing_ok=True)
-        return ""
-    return str(target)
+def _file_entry(path: Path, now: float) -> dict:
+    stat = path.stat()
+    return {
+        "path": str(path),
+        "name": path.name,
+        "size": stat.st_size,
+        "age_hours": round(max(0.0, now - stat.st_mtime) / 3600, 1),
+    }
 
 
-def add_asset(path: Path, display_name: str, project_id: int, asset_id: str | None = None) -> dict:
-    """把已存在的音频文件登记为素材（用于处理产物、分离音轨、再平衡混音）。"""
-    asset_id = asset_id or uuid.uuid4().hex
-    meta = probe_audio(path)
-    play_path = ensure_playable(path, meta["codec"], asset_id)
-    try:
-        peaks = compute_peaks(path, meta["duration"])
-    except Exception:  # noqa: BLE001
-        peaks = []
-    write_peak_cache(asset_id, peaks)
-    execute(
-        "INSERT INTO assets(id, project_id, filename, path, play_path, duration, sample_rate, "
-        "channels, bitrate, codec, size, created_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            asset_id,
-            project_id,
-            display_name,
-            str(path),
-            play_path,
-            meta["duration"],
-            meta["sample_rate"],
-            meta["channels"],
-            meta["bitrate"],
-            meta["codec"],
-            meta["size"],
-            now_iso(),
-        ),
-    )
-    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
-    return serialize_asset(row)
+def _orphan_asset_files(refs: set[str], min_age_hours: float) -> list[dict]:
+    now = time.time()
+    files = []
+    for path in ASSET_DIR.iterdir():
+        if not path.is_file():
+            continue
+        entry = _file_entry(path, now)
+        if entry["age_hours"] < min_age_hours:
+            continue
+        if str(path.resolve()).lower() in refs:
+            continue
+        files.append(entry)
+    return files
 
 
-def delete_spectra(asset_id: str) -> None:
-    """清理素材对应的频谱缓存图片。"""
-    for file in SPEC_DIR.glob(f"{asset_id}_*.png"):
-        file.unlink(missing_ok=True)
+def _orphan_cache_files(folder: Path, asset_ids: set[str], min_age_hours: float) -> list[dict]:
+    now = time.time()
+    files = []
+    for path in folder.iterdir():
+        if not path.is_file():
+            continue
+        asset_id = path.name.split(".")[0].split("_")[0]
+        if asset_id in asset_ids:
+            continue
+        entry = _file_entry(path, now)
+        if entry["age_hours"] < min_age_hours:
+            continue
+        files.append(entry)
+    return files
 
 
-def delete_asset_if_unused(asset_id: str | None) -> None:
-    """删除不再被片段或再平衡引用的中间混音素材。"""
-    if not asset_id:
-        return
-    if query_one("SELECT id FROM clips WHERE asset_id = ? LIMIT 1", (asset_id,)):
-        return
-    if query_one("SELECT id FROM remixes WHERE mix_asset_id = ? LIMIT 1", (asset_id,)):
-        return
-    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
-    if row is None:
-        return
-    Path(row["path"]).unlink(missing_ok=True)
-    if row["play_path"]:
-        Path(row["play_path"]).unlink(missing_ok=True)
-    delete_peak_cache(asset_id)
-    delete_spectra(asset_id)
-    execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+def _orphan_derived_files(refs: set[str], min_age_hours: float) -> list[dict]:
+    """只扫描分轨/人声拆分产物目录，导出目录根下的成品不动。"""
+    now = time.time()
+    files = []
+    for sub in ("separate", "vocal_split"):
+        root = EXPORT_DIR / sub
+        if not root.is_dir():
+            continue
+        for path in root.rglob("*"):
+            if not path.is_file():
+                continue
+            entry = _file_entry(path, now)
+            if entry["age_hours"] < min_age_hours:
+                continue
+            if str(path.resolve()).lower() in refs:
+                continue
+            files.append(entry)
+    return files
+
+
+def _referenced_paths() -> set[str]:
+    refs: set[str] = set()
+    for row in query_all("SELECT path, play_path FROM assets"):
+        for value in (row["path"], row["play_path"]):
+            if value:
+                refs.add(str(Path(value).resolve()).lower())
+    return refs
+
+
+def _dir_usage(folder: Path) -> dict:
+    total = 0
+    count = 0
+    if folder.is_dir():
+        for path in folder.rglob("*"):
+            if path.is_file():
+                total += path.stat().st_size
+                count += 1
+    return {"bytes": total, "files": count}
+
+
+def scan_storage(min_age_hours: float = 6.0, include_items: bool = True) -> dict:
+    """扫描未引用的素材 / 缓存 / 分轨文件。"""
+    refs = _referenced_paths()
+    asset_ids = {row["id"] for row in query_all("SELECT id FROM assets")}
+    categories = {
+        "assets": _orphan_asset_files(refs, min_age_hours),
+        "peaks": _orphan_cache_files(PEAK_DIR, asset_ids, min_age_hours),
+        "spectra": _orphan_cache_files(SPEC_DIR, asset_ids, min_age_hours),
+        "derived": _orphan_derived_files(refs, min_age_hours),
+    }
+    summary = {}
+    for name, files in categories.items():
+        summary[name] = {
+            "count": len(files),
+            "bytes": sum(item["size"] for item in files),
+        }
+        if include_items:
+            summary[name]["items"] = sorted(files, key=lambda item: -item["size"])[:50]
+    total_count = sum(item["count"] for item in summary.values())
+    total_bytes = sum(item["bytes"] for item in summary.values())
+    return {
+        "min_age_hours": min_age_hours,
+        "categories": summary,
+        "total": {"count": total_count, "bytes": total_bytes},
+        "usage": {
+            "assets": _dir_usage(ASSET_DIR),
+            "peaks": _dir_usage(PEAK_DIR),
+            "spectra": _dir_usage(SPEC_DIR),
+            "derived": _dir_usage(EXPORT_DIR),
+        },
+    }
+
+
+def cleanup_storage(categories: list[str], min_age_hours: float = 6.0) -> dict:
+    """按扫描结果删除孤儿文件，返回实际删除数量与释放字节。"""
+    allowed = {*ORPHAN_SCAN_DIRS, "derived"}
+    selected = [name for name in categories if name in allowed]
+    refs = _referenced_paths()
+    asset_ids = {row["id"] for row in query_all("SELECT id FROM assets")}
+    files = {
+        "assets": _orphan_asset_files(refs, min_age_hours),
+        "peaks": _orphan_cache_files(PEAK_DIR, asset_ids, min_age_hours),
+        "spectra": _orphan_cache_files(SPEC_DIR, asset_ids, min_age_hours),
+        "derived": _orphan_derived_files(refs, min_age_hours),
+    }
+    removed = 0
+    freed = 0
+    failed: list[str] = []
+    for name in selected:
+        for item in files[name]:
+            path = Path(item["path"])
+            try:
+                path.unlink()
+            except OSError as exc:
+                failed.append(f"{path.name}: {exc}"[:200])
+                continue
+            removed += 1
+            freed += item["size"]
+    # 分轨任务目录空了就一并删掉，避免留下大量空目录
+    for sub in ("separate", "vocal_split"):
+        root = EXPORT_DIR / sub
+        if not root.is_dir():
+            continue
+        for folder in sorted(root.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+    return {"removed": removed, "bytes": freed, "failed": failed, "categories": selected}
+
 
 
 # ---------------------------------------------------------------------------
 # 撤销 / 重做（内存快照，重启后清空）
 # ---------------------------------------------------------------------------
-
-HISTORY_LIMIT = 50
-_history: dict[int, dict[str, list[dict]]] = {}
-
-
-def capture_snapshot(project_id: int) -> dict:
-    tracks = [
-        dict(row)
-        for row in query_all(
-            "SELECT * FROM tracks WHERE project_id = ? ORDER BY position", (project_id,)
-        )
-    ]
-    clips: list[dict] = []
-    remixes: list[dict] = []
-    if tracks:
-        placeholders = ",".join("?" for _ in tracks)
-        clip_rows = query_all(
-            f"SELECT * FROM clips WHERE track_id IN ({placeholders})",
-            tuple(track["id"] for track in tracks),
-        )
-        clips = [dict(row) for row in clip_rows]
-        if clips:
-            clip_placeholders = ",".join("?" for _ in clips)
-            remixes = [
-                dict(row)
-                for row in query_all(
-                    f"SELECT * FROM remixes WHERE clip_id IN ({clip_placeholders})",
-                    tuple(clip["id"] for clip in clips),
-                )
-            ]
-    markers = [
-        dict(row)
-        for row in query_all(
-            "SELECT * FROM markers WHERE project_id = ? ORDER BY time", (project_id,)
-        )
-    ]
-    lyric_row = query_one("SELECT * FROM lyrics WHERE project_id = ?", (project_id,))
-    return {
-        "tracks": tracks,
-        "clips": clips,
-        "remixes": remixes,
-        "markers": markers,
-        "lyrics": dict(lyric_row) if lyric_row is not None else None,
-    }
-
-
-def restore_snapshot(project_id: int, snapshot: dict) -> None:
-    with closing(connect()) as conn, conn:
-        track_ids = [
-            row["id"]
-            for row in conn.execute(
-                "SELECT id FROM tracks WHERE project_id = ?", (project_id,)
-            ).fetchall()
-        ]
-        if track_ids:
-            placeholders = ",".join("?" for _ in track_ids)
-            conn.execute(
-                "DELETE FROM remixes WHERE clip_id IN "
-                f"(SELECT id FROM clips WHERE track_id IN ({placeholders}))",
-                tuple(track_ids),
-            )
-            conn.execute(
-                f"DELETE FROM clips WHERE track_id IN ({placeholders})", tuple(track_ids)
-            )
-        conn.execute("DELETE FROM tracks WHERE project_id = ?", (project_id,))
-        for track in snapshot["tracks"]:
-            conn.execute(
-                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo, eq) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    track["id"],
-                    project_id,
-                    track["name"],
-                    track["position"],
-                    track["volume"],
-                    track["muted"],
-                    track["solo"],
-                    track.get("eq") or "[]",
-                ),
-            )
-        for clip in snapshot["clips"]:
-            conn.execute(
-                "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
-                "gain, fade_in, fade_out, envelope) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    clip["id"],
-                    clip["track_id"],
-                    clip["asset_id"],
-                    clip["name"],
-                    clip["start"],
-                    clip["src_in"],
-                    clip["src_out"],
-                    clip["gain"],
-                    clip["fade_in"],
-                    clip["fade_out"],
-                    clip.get("envelope") or "[]",
-                ),
-            )
-        conn.execute("DELETE FROM markers WHERE project_id = ?", (project_id,))
-        for marker in snapshot.get("markers", []):
-            conn.execute(
-                "INSERT INTO markers(id, project_id, time, name, created_at) "
-                "VALUES(?, ?, ?, ?, ?)",
-                (
-                    marker["id"],
-                    project_id,
-                    marker["time"],
-                    marker["name"],
-                    marker["created_at"],
-                ),
-            )
-        for remix in snapshot["remixes"]:
-            conn.execute(
-                "INSERT INTO remixes(id, clip_id, source_asset_id, stems, gains, "
-                "mix_asset_id, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (
-                    remix["id"],
-                    remix["clip_id"],
-                    remix["source_asset_id"],
-                    remix["stems"],
-                    remix["gains"],
-                    remix["mix_asset_id"],
-                    remix["created_at"],
-                ),
-            )
-        conn.execute("DELETE FROM lyrics WHERE project_id = ?", (project_id,))
-        lyric = snapshot.get("lyrics")
-        if lyric:
-            conn.execute(
-                "INSERT INTO lyrics(project_id, title, artist, album, offset_ms, "
-                "export_format, lines, lanes, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    project_id,
-                    lyric.get("title") or "",
-                    lyric.get("artist") or "",
-                    lyric.get("album") or "",
-                    int(lyric.get("offset_ms") or 0),
-                    lyric.get("export_format") or "lrc",
-                    lyric.get("lines") or "[]",
-                    lyric.get("lanes") or "[]",
-                    lyric.get("updated_at") or now_iso(),
-                ),
-            )
-
-
-def push_history(project_id: int, snapshot: dict) -> None:
-    stack = _history.setdefault(project_id, {"undo": [], "redo": []})
-    stack["undo"].append(snapshot)
-    if len(stack["undo"]) > HISTORY_LIMIT:
-        stack["undo"].pop(0)
-    stack["redo"].clear()
-
 
 @app.before_request
 def prepare_history():
@@ -946,6 +566,11 @@ def prepare_history():
         or path == "/api/tracks"
         or (path.startswith("/api/tracks/") and request.method == "DELETE")
         or (path.startswith("/api/tracks/") and path.endswith("/move"))
+        or (path.startswith("/api/tracks/") and path.endswith("/duplicate"))
+        or (path == "/api/assets" and request.method == "POST")
+        or (path.startswith("/api/assets/") and request.method == "DELETE")
+        or (path.startswith("/api/remixes/") and request.method == "PATCH")
+        or path.endswith("/cleanup-tracks")
         or (path == "/api/lyrics" and request.method == "PUT")
         or path == "/api/lyrics/import"
     )
@@ -996,516 +621,41 @@ def api_redo():
 # 命令生成
 # ---------------------------------------------------------------------------
 
-def quote_arg(value: str) -> str:
-    if any(char in value for char in ' ;,[]') or "\\" in value or "/" in value:
-        return '"' + value.replace('"', '\\"') + '"'
-    return value
-
-
-def format_command(args: list[str]) -> str:
-    return " ".join(
-        args[0] if index == 0 else quote_arg(str(arg))
-        for index, arg in enumerate(args)
-    )
-
-
-def build_render(output_path: Path | None = None) -> dict:
-    """把时间线转换成 ffmpeg filter_complex。"""
+def build_render(output_path: Path | None = None, options: dict | None = None) -> dict:
+    """查询当前项目并生成渲染命令（拼装逻辑在 render.py）。"""
     project = active_project()
-    sample_rate = int(project["sample_rate"] or 48000)
-    channels = int(project["channels"] or 2)
-    bit_depth = int(project["bit_depth"] or 16)
-    codec = {24: "pcm_s24le", 32: "pcm_s32le"}.get(bit_depth, "pcm_s16le")
-    channel_layout = "stereo" if channels == 2 else "mono"
     tracks = query_all(
         "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
         (project["id"],),
     )
-    empty = {"command": "", "duration": 0.0, "clip_count": 0, "args": []}
     if not tracks:
-        return empty
-
-    solo_mode = any(bool(track["solo"]) for track in tracks)
-    active_ids = {
-        track["id"]
-        for track in tracks
-        if (bool(track["solo"]) if solo_mode else not bool(track["muted"]))
-    }
-    if not active_ids:
-        return empty
-
-    track_volume = {
-        track["id"]: float(track["volume"] if track["volume"] is not None else 1.0)
-        for track in tracks
-    }
-    track_eq = {
-        track["id"]: parse_track_eq(track["eq"] if "eq" in track.keys() else "[]")
-        for track in tracks
-    }
-
-    placeholders = ",".join("?" for _ in active_ids)
-    rows = query_all(
+        return render.empty_render()
+    placeholders = ",".join("?" for _ in tracks)
+    clips = query_all(
         f"""SELECT c.*, a.path AS asset_path
             FROM clips c
             JOIN assets a ON a.id = c.asset_id
             WHERE c.track_id IN ({placeholders})
             ORDER BY c.start""",
-        tuple(active_ids),
+        tuple(track["id"] for track in tracks),
     )
-    rows = [row for row in rows if float(row["src_out"]) - float(row["src_in"]) > 0.001]
-    if not rows:
-        return empty
+    return render.compose_render(
+        project=project,
+        tracks=tracks,
+        clips=clips,
+        target=output_path or (EXPORT_DIR / "preview.wav"),
+        options=options,
+        ffmpeg=FFMPEG,
+        filter_available=has_filter,
+    )
 
-    # 同一个素材可能被多个片段引用，输入只声明一次
-    input_index: dict[str, int] = {}
-    input_paths: list[str] = []
-    for row in rows:
-        if row["asset_id"] not in input_index:
-            input_index[row["asset_id"]] = len(input_paths)
-            input_paths.append(row["asset_path"])
 
-    usage: dict[str, int] = {}
-    for row in rows:
-        usage[row["asset_id"]] = usage.get(row["asset_id"], 0) + 1
-
-    filters: list[str] = []
-    labels: dict[str, list[str]] = {}
-    for asset_id, count in usage.items():
-        index = input_index[asset_id]
-        if count == 1:
-            labels[asset_id] = [f"[{index}:a]"]
-        else:
-            outputs = "".join(f"[s{index}_{n}]" for n in range(count))
-            filters.append(f"[{index}:a]asplit={count}{outputs}")
-            labels[asset_id] = [f"[s{index}_{n}]" for n in range(count)]
-
-    cursor = {asset_id: 0 for asset_id in usage}
-    duration = 0.0
-    for number, row in enumerate(rows):
-        src_in = float(row["src_in"])
-        src_out = float(row["src_out"])
-        start = float(row["start"])
-        length = src_out - src_in
-        gain = float(row["gain"] or 1.0) * track_volume.get(row["track_id"], 1.0)
-        fade_in = float(row["fade_in"] or 0)
-        fade_out = float(row["fade_out"] or 0)
-
-        chain = [
-            f"atrim=start={src_in:.6f}:end={src_out:.6f}",
-            "asetpts=PTS-STARTPTS",
-            f"aresample={sample_rate}",
-            f"aformat=sample_fmts=fltp:channel_layouts={channel_layout}",
-        ]
-        if abs(gain - 1.0) > 1e-4:
-            chain.append(f"volume={gain:.4f}")
-        envelope_points = parse_envelope(row["envelope"] if "envelope" in row.keys() else "[]")
-        envelope_expr = envelope_expression(envelope_points, length)
-        if envelope_expr:
-            chain.append(f"volume='{envelope_expr}':eval=frame")
-        if fade_in > 0:
-            chain.append(f"afade=t=in:st=0:d={min(fade_in, length):.4f}")
-        if fade_out > 0:
-            begin = max(0.0, length - fade_out)
-            chain.append(f"afade=t=out:st={begin:.4f}:d={min(fade_out, length):.4f}")
-        chain.extend(eq_filters_for_bands(track_eq.get(row["track_id"], [])))
-        if start > 0.0005:
-            delay = int(round(start * 1000))
-            chain.append(f"adelay={delay}:all=1")
-
-        label = labels[row["asset_id"]][cursor[row["asset_id"]]]
-        cursor[row["asset_id"]] += 1
-        filters.append(f"{label}{','.join(chain)}[a{number}]")
-        duration = max(duration, start + length)
-
-    if len(rows) == 1:
-        filters.append("[a0]anull[out]")
-    else:
-        inputs = "".join(f"[a{number}]" for number in range(len(rows)))
-        filters.append(
-            f"{inputs}amix=inputs={len(rows)}:normalize=0:dropout_transition=0,"
-            "alimiter=limit=0.95[out]"
-        )
-
-    filter_complex = ";".join(filters)
-    target = output_path or (EXPORT_DIR / "preview.wav")
-    args = [FFMPEG, "-y"]
-    for path in input_paths:
-        args += ["-i", path]
-    args += [
-        "-filter_complex", filter_complex,
-        "-map", "[out]",
-        "-ar", str(sample_rate), "-ac", str(channels),
-        "-c:a", codec,
-        str(target),
-    ]
-    return {
-        "command": format_command(args),
-        "duration": round(duration, 3),
-        "clip_count": len(rows),
-        "args": args,
-    }
 
 
 # ---------------------------------------------------------------------------
 # 片段处理
 # ---------------------------------------------------------------------------
 
-OPERATIONS: dict[str, dict] = {
-    "gain": {
-        "label": "增益",
-        "category": "音量",
-        "desc": "整体提升或衰减音量，不做动态处理。",
-        "params": [
-            {"key": "db", "label": "增益 (dB)", "min": -24, "max": 24, "step": 0.5, "default": 0},
-        ],
-    },
-    "normalize": {
-        "label": "响度归一化",
-        "category": "音量",
-        "desc": "按 EBU R128 标准统一响度，适合发布。",
-        "params": [
-            {"key": "i", "label": "目标响度 (LUFS)", "min": -30, "max": -5, "step": 0.5, "default": -16},
-            {"key": "tp", "label": "峰值上限 (dBTP)", "min": -3, "max": 0, "step": 0.1, "default": -1.5},
-        ],
-    },
-    "compressor": {
-        "label": "动态压缩",
-        "category": "动态",
-        "desc": "压小动态范围，让整体响度更稳定。",
-        "params": [
-            {"key": "threshold_db", "label": "阈值 (dB)", "min": -50, "max": 0, "step": 1, "default": -18},
-            {"key": "ratio", "label": "压缩比", "min": 1, "max": 20, "step": 0.5, "default": 3},
-            {"key": "makeup", "label": "补偿增益", "min": 1, "max": 4, "step": 0.1, "default": 1},
-        ],
-    },
-    "limiter": {
-        "label": "峰值限幅",
-        "category": "动态",
-        "desc": "限制瞬态峰值，防止削波。放在处理链最后更合适。",
-        "params": [
-            {"key": "ceiling", "label": "峰值上限 (dB)", "min": -12, "max": 0, "step": 0.5, "default": -1},
-        ],
-    },
-    "gate": {
-        "label": "噪声门",
-        "category": "动态",
-        "desc": "低于门限的声音直接压掉，适合清理呼吸声和底噪。",
-        "params": [
-            {"key": "threshold_db", "label": "门限 (dB)", "min": -80, "max": -10, "step": 1, "default": -40},
-            {"key": "ratio", "label": "压缩比", "min": 1, "max": 10, "step": 0.5, "default": 2},
-        ],
-    },
-    "dynaudnorm": {
-        "label": "动态响度",
-        "category": "动态",
-        "desc": "按窗口自动调整响度，适合忽大忽小的录音。",
-        "params": [
-            {"key": "framelen", "label": "窗口 (ms)", "min": 10, "max": 2000, "step": 10, "default": 500},
-            {"key": "gauss", "label": "平滑度", "min": 3, "max": 31, "step": 1, "default": 15},
-        ],
-    },
-    "highpass": {
-        "label": "高通滤波",
-        "category": "均衡与滤波",
-        "desc": "切掉低频轰鸣、桌面震动等噪音。",
-        "params": [
-            {"key": "frequency", "label": "截止频率 (Hz)", "min": 20, "max": 2000, "step": 5, "default": 80},
-        ],
-    },
-    "lowpass": {
-        "label": "低通滤波",
-        "category": "均衡与滤波",
-        "desc": "切掉高频嘶声，让声音更柔和。",
-        "params": [
-            {"key": "frequency", "label": "截止频率 (Hz)", "min": 1000, "max": 20000, "step": 100, "default": 12000},
-        ],
-    },
-    "eq": {
-        "label": "三段均衡",
-        "category": "均衡与滤波",
-        "desc": "分别调整低频、中频、高频的增益。",
-        "params": [
-            {"key": "low", "label": "低频 (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-            {"key": "mid", "label": "中频 (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-            {"key": "high", "label": "高频 (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-        ],
-    },
-    "eq5": {
-        "label": "五段均衡",
-        "category": "均衡与滤波",
-        "desc": "60 / 250 / 1k / 4k / 12k 五个频段，做更细的音色调整。",
-        "params": [
-            {"key": "low", "label": "60 Hz (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-            {"key": "lowmid", "label": "250 Hz (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-            {"key": "mid", "label": "1 kHz (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-            {"key": "highmid", "label": "4 kHz (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-            {"key": "high", "label": "12 kHz (dB)", "min": -12, "max": 12, "step": 0.5, "default": 0},
-        ],
-    },
-    "denoise": {
-        "label": "FFT 降噪",
-        "category": "修复",
-        "desc": "频谱降噪，适合底噪明显的录音。",
-        "params": [
-            {"key": "nr", "label": "降噪强度", "min": 6, "max": 30, "step": 1, "default": 12},
-            {"key": "nf", "label": "噪声门限 (dB)", "min": -80, "max": -20, "step": 1, "default": -25},
-        ],
-    },
-    "deesser": {
-        "label": "去齿音",
-        "category": "修复",
-        "desc": "压制人声里的 s / sh 高频刺耳声。",
-        "params": [
-            {"key": "intensity", "label": "强度", "min": 0, "max": 1, "step": 0.05, "default": 0.5},
-        ],
-    },
-    "declick": {
-        "label": "去爆音 / 咔哒声",
-        "category": "修复",
-        "desc": "修复黑胶转录或录音中的咔哒、爆点。",
-        "params": [
-            {"key": "window", "label": "检测窗口", "min": 10, "max": 100, "step": 1, "default": 55},
-            {"key": "threshold", "label": "灵敏度", "min": 1, "max": 100, "step": 1, "default": 2},
-        ],
-    },
-    "reverb": {
-        "label": "混响 / 延迟",
-        "category": "空间",
-        "desc": "加入空间反射感，适合人声和氛围。",
-        "params": [
-            {"key": "decay", "label": "衰减", "min": 0, "max": 0.9, "step": 0.05, "default": 0.4},
-            {"key": "delay", "label": "延迟 (ms)", "min": 10, "max": 200, "step": 5, "default": 60},
-        ],
-    },
-    "stereo": {
-        "label": "立体声加宽",
-        "category": "空间",
-        "desc": "拉开左右声道，让声场更宽。",
-        "params": [
-            {"key": "amount", "label": "强度", "min": 0, "max": 1, "step": 0.05, "default": 0.5},
-        ],
-    },
-    "chorus": {
-        "label": "合唱",
-        "category": "空间",
-        "desc": "复制并轻微延迟声音，做出多人齐奏的厚度。",
-        "params": [
-            {"key": "delay", "label": "延迟 (ms)", "min": 20, "max": 80, "step": 1, "default": 50},
-            {"key": "rate", "label": "速度 (Hz)", "min": 0.1, "max": 2, "step": 0.05, "default": 0.5},
-        ],
-    },
-    "flanger": {
-        "label": "镶边",
-        "category": "空间",
-        "desc": "短延迟叠加产生扫频金属感，适合吉他和合成器。",
-        "params": [
-            {"key": "delay", "label": "延迟 (ms)", "min": 0, "max": 30, "step": 0.5, "default": 2.5},
-            {"key": "depth", "label": "深度", "min": 0, "max": 10, "step": 0.5, "default": 2},
-            {"key": "regen", "label": "反馈", "min": -95, "max": 95, "step": 1, "default": 0},
-        ],
-    },
-    "phaser": {
-        "label": "相位效果",
-        "category": "空间",
-        "desc": "轻微移动的相位扫频，比镶边更柔和。",
-        "params": [
-            {"key": "delay", "label": "延迟", "min": 0, "max": 5, "step": 0.1, "default": 3},
-            {"key": "decay", "label": "衰减", "min": 0, "max": 0.99, "step": 0.05, "default": 0.4},
-            {"key": "speed", "label": "速度 (Hz)", "min": 0.1, "max": 2, "step": 0.05, "default": 0.5},
-        ],
-    },
-    "speed": {
-        "label": "变速 / 变调",
-        "category": "时间与音高",
-        "desc": "同时改变速度和音高，会改变片段时长。",
-        "params": [
-            {"key": "tempo", "label": "速度倍率", "min": 0.5, "max": 2, "step": 0.01, "default": 1},
-            {"key": "pitch", "label": "音高倍率", "min": 0.5, "max": 2, "step": 0.01, "default": 1},
-        ],
-    },
-    "atempo": {
-        "label": "变速（保持音高）",
-        "category": "时间与音高",
-        "desc": "只改变速度、不改变音高，适合调整节奏。",
-        "params": [
-            {"key": "tempo", "label": "速度倍率", "min": 0.5, "max": 2, "step": 0.01, "default": 1},
-        ],
-    },
-    "pitch": {
-        "label": "变调（保持速度）",
-        "category": "时间与音高",
-        "desc": "按半音升降音高，时长不变。Rubber Band 不可用时自动用采样率法替代。",
-        "params": [
-            {"key": "semitones", "label": "半音", "min": -12, "max": 12, "step": 1, "default": 0},
-        ],
-    },
-    "reverse": {
-        "label": "倒放",
-        "category": "时间与音高",
-        "desc": "把整个片段反向播放。",
-        "params": [],
-    },
-}
-
-
-def resolve_params(operation: str, params: dict) -> dict:
-    definition = OPERATIONS.get(operation)
-    if definition is None:
-        raise ValueError("未知的处理方式")
-    values = {}
-    for spec in definition["params"]:
-        try:
-            value = float(params.get(spec["key"], spec["default"]))
-        except (TypeError, ValueError):
-            value = float(spec["default"])
-        values[spec["key"]] = max(float(spec["min"]), min(float(spec["max"]), value))
-    return values
-
-
-def effect_chain(operation: str, values: dict) -> list[str]:
-    if operation == "gain":
-        if abs(values["db"]) < 0.01:
-            return []
-        return [f"volume={values['db']:.1f}dB"]
-    if operation == "denoise":
-        return [f"afftdn=nr={values['nr']:.0f}:nf={values['nf']:.0f}"]
-    if operation == "highpass":
-        return [f"highpass=f={values['frequency']:.0f}"]
-    if operation == "lowpass":
-        return [f"lowpass=f={values['frequency']:.0f}"]
-    if operation == "eq":
-        chain = []
-        if abs(values["low"]) > 0.01:
-            chain.append(f"bass=g={values['low']:.1f}")
-        if abs(values["mid"]) > 0.01:
-            chain.append(f"equalizer=f=1000:t=q:w=1:g={values['mid']:.1f}")
-        if abs(values["high"]) > 0.01:
-            chain.append(f"treble=g={values['high']:.1f}")
-        return chain
-    if operation == "eq5":
-        chain = []
-        for key, frequency in (
-            ("low", 60), ("lowmid", 250), ("mid", 1000),
-            ("highmid", 4000), ("high", 12000),
-        ):
-            if abs(values[key]) > 0.01:
-                chain.append(f"equalizer=f={frequency}:t=q:w=1:g={values[key]:.1f}")
-        return chain
-    if operation == "compressor":
-        threshold = 10 ** (values["threshold_db"] / 20)
-        return [
-            f"acompressor=threshold={threshold:.4f}:ratio={values['ratio']:.2f}"
-            f":attack=5:release=120:makeup={values['makeup']:.2f}"
-        ]
-    if operation == "limiter":
-        ceiling = 10 ** (values["ceiling"] / 20)
-        return [f"alimiter=limit={ceiling:.4f}:attack=5:release=50"]
-    if operation == "gate":
-        threshold = 10 ** (values["threshold_db"] / 20)
-        return [
-            f"agate=threshold={threshold:.5f}:ratio={values['ratio']:.1f}"
-            ":attack=10:release=150"
-        ]
-    if operation == "dynaudnorm":
-        return [f"dynaudnorm=f={values['framelen']:.0f}:g={values['gauss']:.0f}"]
-    if operation == "deesser":
-        return [f"deesser=i={values['intensity']:.2f}:m=0.5:f=0.5"]
-    if operation == "declick":
-        return [f"adeclick=w={values['window']:.0f}:t={values['threshold']:.0f}"]
-    if operation == "reverb":
-        delay = values["delay"]
-        decay = values["decay"]
-        return [
-            f"aecho=0.8:0.9:{delay:.0f}|{delay * 2:.0f}"
-            f":{decay:.2f}|{decay * 0.5:.2f}"
-        ]
-    if operation == "stereo":
-        amount = values["amount"]
-        return [
-            f"stereowiden=delay=20:feedback={0.3 * amount:.2f}"
-            f":crossfeed={0.3 * amount:.2f}:drymix={1 - 0.2 * amount:.2f}"
-        ]
-    if operation == "chorus":
-        rate = values["rate"]
-        delay = values["delay"]
-        return [
-            f"chorus=0.6:0.9:{delay:.0f}|{delay * 1.4:.0f}"
-            f":0.4|0.32:0.25|0.4:{rate:.2f}|{rate * 0.8:.2f}"
-        ]
-    if operation == "flanger":
-        return [
-            f"flanger=delay={values['delay']:.1f}:depth={values['depth']:.1f}"
-            f":regen={values['regen']:.0f}:width=71:phase=25"
-        ]
-    if operation == "phaser":
-        return [
-            f"aphaser=in_gain=0.4:out_gain=0.74:delay={values['delay']:.1f}"
-            f":decay={values['decay']:.2f}:speed={values['speed']:.2f}:type=t"
-        ]
-    if operation == "normalize":
-        return [f"loudnorm=I={values['i']:.1f}:TP={values['tp']:.1f}:LRA=11"]
-    if operation == "speed":
-        if abs(values["tempo"] - 1) < 0.001 and abs(values["pitch"] - 1) < 0.001:
-            return []
-        if has_filter("rubberband"):
-            return [
-                f"rubberband=tempo={values['tempo']:.3f}:pitch={values['pitch']:.3f}"
-            ]
-        # 没有 rubberband 时，速度用 atempo，音高用采样率法
-        chain = []
-        if abs(values["tempo"] - 1) >= 0.001:
-            chain.append(f"atempo={values['tempo']:.3f}")
-        if abs(values["pitch"] - 1) >= 0.001:
-            chain.append(f"asetrate=48000*{values['pitch']:.4f}")
-            chain.append("aresample=48000")
-            chain.append(f"atempo={1 / values['pitch']:.4f}")
-        return chain
-    if operation == "atempo":
-        if abs(values["tempo"] - 1) < 0.001:
-            return []
-        return [f"atempo={values['tempo']:.3f}"]
-    if operation == "pitch":
-        semitones = values["semitones"]
-        if abs(semitones) < 0.01:
-            return []
-        factor = 2 ** (semitones / 12)
-        if has_filter("rubberband"):
-            return [f"rubberband=pitch={factor:.4f}"]
-        return [
-            f"asetrate=48000*{factor:.4f}",
-            "aresample=48000",
-            f"atempo={1 / factor:.4f}",
-        ]
-    if operation == "reverse":
-        return ["areverse"]
-    return []
-
-
-def safe_file_stem(filename: str) -> str:
-    """生成安全的文件名主干，避免历史素材名里的斜杠截断。"""
-    cleaned = str(filename).replace("/", "").replace("\\", "").strip()
-    stem = Path(cleaned).stem.strip()
-    return stem or "素材"
-
-
-def process_args(clip: sqlite3.Row, chain: list[str], output: Path) -> list[str]:
-    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
-    if asset is None:
-        raise ValueError("片段引用的素材不存在")
-
-    filters = [
-        f"atrim=start={float(clip['src_in']):.6f}:end={float(clip['src_out']):.6f}",
-        "asetpts=PTS-STARTPTS",
-        "aresample=48000",
-    ]
-    filters.extend(chain)
-    filters.append("aresample=48000")
-    return [
-        FFMPEG, "-y", "-i", asset["path"], "-vn",
-        "-af", ",".join(filters),
-        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
-        str(output),
-    ]
 
 
 def project_state() -> dict:
@@ -1548,6 +698,7 @@ def project_state() -> dict:
             "muted": bool(track["muted"]),
             "solo": bool(track["solo"]),
             "eq": parse_track_eq(track["eq"] if "eq" in track.keys() else "[]"),
+            "parent_id": track["parent_id"] if "parent_id" in track.keys() else "",
             "clips": clip_items,
         })
 
@@ -1566,6 +717,7 @@ def project_state() -> dict:
         "projects": [{"id": item["id"], "name": item["name"]} for item in projects],
         "active_project_id": project["id"],
         "assets": [serialize_asset(asset) for asset in assets],
+        "spec": AUDIO_SPEC,
         "markers": [
             {"id": row["id"], "time": float(row["time"]), "name": row["name"]}
             for row in markers
@@ -1595,7 +747,7 @@ def check_tool(name: str) -> dict:
     """检测外部命令是否可执行，返回版本号或错误信息。"""
     try:
         result = subprocess.run(
-            [name, "-version"], capture_output=True, text=True, timeout=15
+            [name, "-version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15
         )
     except FileNotFoundError:
         return {"available": False, "version": "", "error": f"未找到 {name}"}
@@ -1654,598 +806,6 @@ def check_ffmpeg(force: bool = False) -> dict:
 # Demucs 分轨引擎
 # ---------------------------------------------------------------------------
 
-DEMUCS_MODELS = [
-    {"id": "htdemucs", "label": "htdemucs · 4 轨", "signatures": ["955717e8"]},
-    {
-        "id": "htdemucs_ft",
-        "label": "htdemucs_ft · 4 轨（更准）",
-        "signatures": ["f7e0c4bc", "d12395a8", "92cfc3b6", "04573f0d"],
-    },
-    {"id": "htdemucs_6s", "label": "htdemucs_6s · 6 轨", "signatures": ["5c90dfd2"]},
-]
-
-STEM_LABELS = {
-    "vocals": "人声",
-    "drums": "鼓",
-    "bass": "贝斯",
-    "other": "其他",
-    "guitar": "吉他",
-    "piano": "钢琴",
-}
-
-SEPARATE_LOCK = threading.Lock()
-TASK_LOCK = threading.Lock()
-TASKS: dict[str, dict] = {}
-DEMUCS_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
-
-
-def demucs_paths() -> tuple[Path, Path | None, Path]:
-    """定位本项目复用的 Demucs 运行时与模型缓存。"""
-    root = BASE_DIR.parent / "Demucs"
-    python_env = os.environ.get("MUSICX_DEMUCS_PYTHON")
-    if python_env:
-        python = Path(python_env)
-    else:
-        python = root / "python311-embed" / "python.exe"
-        # 没有随项目提供的运行时，退回当前解释器（适用于 pip install demucs）
-        if not python.exists():
-            python = Path(sys.executable)
-
-    gui_env = os.environ.get("MUSICX_DEMUCS_GUI")
-    gui: Path | None = Path(gui_env) if gui_env else None
-    if gui is None:
-        for candidate in sorted(root.glob("Demucs-GUI*")):
-            options = [candidate] + [item for item in candidate.glob("*") if item.is_dir()]
-            for option in options:
-                if (option / "torch").is_dir() and (option / "torchaudio").is_dir():
-                    gui = option
-                    break
-            if gui is not None:
-                break
-
-    models_env = os.environ.get("MUSICX_DEMUCS_MODELS")
-    models = Path(models_env) if models_env else root / "models"
-    return python, gui, models
-
-
-def demucs_env(gui: Path | None, models: Path) -> dict:
-    """Demucs 子进程所需的环境变量与 DLL 搜索路径。"""
-    env = os.environ.copy()
-    env["TORCH_HOME"] = str(models)
-    env["CUDA_MODULE_LOADING"] = "LAZY"
-    if gui is not None:
-        env["PATH"] = str(gui) + os.pathsep + env.get("PATH", "")
-        env["CUDNN_PATH"] = str(gui / "torch" / "lib")
-    return env
-
-
-def demucs_model_info(models_dir: Path) -> list[dict]:
-    checkpoints = models_dir / "hub" / "checkpoints"
-    items = []
-    for spec in DEMUCS_MODELS:
-        cached = False
-        if checkpoints.is_dir():
-            cached = all(
-                any(checkpoints.glob(f"*{signature}*"))
-                for signature in spec["signatures"]
-            )
-        items.append({"id": spec["id"], "label": spec["label"], "cached": cached})
-    return items
-
-
-def check_demucs(force: bool = False) -> dict:
-    """检测 Demucs 运行环境，结果缓存两分钟。"""
-    now = time.time()
-    cached = DEMUCS_CACHE["status"]
-    if not force and cached is not None and now - float(DEMUCS_CACHE["checked_at"]) < 120:
-        return cached  # type: ignore[return-value]
-
-    python, gui, models = demucs_paths()
-    status = {
-        "available": False,
-        "python": str(python),
-        "torch": "",
-        "cuda": False,
-        "device": "",
-        "error": "",
-        "models": demucs_model_info(models),
-    }
-    if not python.exists():
-        status["error"] = (
-            "Demucs 为可选组件，未找到运行环境；"
-            "设置 MUSICX_DEMUCS_PYTHON 指向已安装 demucs 的 Python 即可启用"
-        )
-    else:
-        code = (
-            "import json, torch, torchaudio, demucs;"
-            "print(json.dumps({"
-            "'torch': torch.__version__,"
-            "'cuda': torch.cuda.is_available(),"
-            "'device': torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'cpu'"
-            "}))"
-        )
-        try:
-            result = subprocess.run(
-                [str(python), "-c", code],
-                env=demucs_env(gui, models),
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
-            lines = [line for line in result.stdout.strip().splitlines() if line.startswith("{")]
-            if result.returncode != 0 or not lines:
-                tail = result.stderr.strip().splitlines()
-                message = tail[-1] if tail else "Demucs 环境检测失败"
-                if "No module named" in result.stderr:
-                    message = (
-                        "当前 Python 未安装 demucs / torch；"
-                        "可在项目虚拟环境执行 pip install demucs，"
-                        "或用 MUSICX_DEMUCS_PYTHON 指定已安装 Demucs 的 Python"
-                    )
-                status["error"] = message[:300]
-            else:
-                status.update(json.loads(lines[-1]))
-                status["available"] = True
-        except Exception as exc:  # noqa: BLE001
-            status["error"] = str(exc)[:300]
-
-    DEMUCS_CACHE["checked_at"] = now
-    DEMUCS_CACHE["status"] = status
-    return status
-
-
-def _set_task(task_id: str, **fields) -> None:
-    with TASK_LOCK:
-        task = TASKS.get(task_id)
-        if task is not None:
-            task.update(fields)
-
-
-def remix_args(stems: list[dict], gains: dict, output: Path) -> list[str]:
-    """用四条 stem 和各自增益重新混合成一条音频。"""
-    args = [FFMPEG, "-y"]
-    filters = []
-    for index, stem in enumerate(stems):
-        asset = query_one("SELECT path FROM assets WHERE id = ?", (stem["asset_id"],))
-        if asset is None:
-            raise ValueError("分离音轨素材缺失")
-        args += ["-i", asset["path"]]
-        gain = float(gains.get(stem["stem"], 1.0))
-        filters.append(
-            f"[{index}:a]volume={gain:.4f},aresample=48000,"
-            "aformat=sample_fmts=fltp:channel_layouts=stereo"
-            f"[s{index}]"
-        )
-    labels = "".join(f"[s{index}]" for index in range(len(stems)))
-    filters.append(f"{labels}amix=inputs={len(stems)}:normalize=0:dropout_transition=0[out]")
-    args += [
-        "-filter_complex", ";".join(filters),
-        "-map", "[out]",
-        "-ar", "48000", "-ac", "2",
-        "-c:a", "pcm_s16le",
-        str(output),
-    ]
-    return args
-
-
-def create_remix(clip: sqlite3.Row, asset: sqlite3.Row, found: list, new_assets: list[dict]) -> dict:
-    """保持单轨的再平衡：生成一条混合素材并替换片段引用。"""
-    stems = []
-    gains = {}
-    for index, (stem, label, _path) in enumerate(found):
-        item = new_assets[index]
-        stems.append({
-            "stem": stem,
-            "label": label,
-            "asset_id": item["id"],
-            "name": item["name"],
-        })
-        gains[stem] = 1.0
-
-    output_id = uuid.uuid4().hex
-    output = ASSET_DIR / f"{output_id}.wav"
-    args = remix_args(stems, gains, output)
-    result = subprocess.run(args, capture_output=True, text=True)
-    if result.returncode != 0:
-        output.unlink(missing_ok=True)
-        tail = result.stderr.strip().splitlines()
-        raise RuntimeError("再平衡混音失败：" + (tail[-1] if tail else "未知错误"))
-
-    mix_asset = add_asset(
-        output,
-        f"{safe_file_stem(asset['filename'])}_再平衡.wav",
-        asset["project_id"],
-        asset_id=output_id,
-    )
-    remix_id = uuid.uuid4().hex
-    old_remix = query_one("SELECT * FROM remixes WHERE clip_id = ?", (clip["id"],))
-    execute("DELETE FROM remixes WHERE clip_id = ?", (clip["id"],))
-    execute(
-        "INSERT INTO remixes(id, clip_id, source_asset_id, stems, gains, mix_asset_id, created_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?)",
-        (
-            remix_id,
-            clip["id"],
-            asset["id"],
-            json.dumps(stems, ensure_ascii=False),
-            json.dumps(gains),
-            mix_asset["id"],
-            now_iso(),
-        ),
-    )
-    new_name = clip["name"]
-    if "再平衡" not in new_name:
-        new_name = f"{new_name} · 再平衡"
-    execute(
-        "UPDATE clips SET asset_id = ?, name = ? WHERE id = ?",
-        (mix_asset["id"], new_name, clip["id"]),
-    )
-    if old_remix is not None:
-        delete_asset_if_unused(old_remix["mix_asset_id"])
-    row = query_one("SELECT * FROM remixes WHERE id = ?", (remix_id,))
-    return {"remix": serialize_remix(row), "asset": mix_asset}
-
-
-def _separation_worker(
-    task_id: str,
-    clip: sqlite3.Row,
-    asset: sqlite3.Row,
-    model: str,
-    device: str,
-    place: bool,
-    mode: str,
-) -> None:
-    try:
-        python, gui, models = demucs_paths()
-        output_root = EXPORT_DIR / "separate" / task_id
-        output_root.mkdir(parents=True, exist_ok=True)
-
-        args = [
-            str(python), "-m", "demucs.separate",
-            "-n", model, "-d", device,
-            "-o", str(output_root),
-            str(asset["path"]),
-        ]
-        _set_task(task_id, status="running", message="正在加载 Demucs 模型…")
-
-        process = subprocess.Popen(
-            args,
-            env=demucs_env(gui, models),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-        assert process.stdout is not None
-        for raw in process.stdout:
-            line = raw.strip()
-            if not line:
-                continue
-            if "TorchAudio's global backend is now deprecated" in line or line.startswith("demucs\\api.py"):
-                continue
-            match = re.search(r"(\d+)%", line)
-            if match:
-                progress = min(0.97, int(match.group(1)) / 100.0)
-                _set_task(task_id, progress=progress, message="正在分离音轨…")
-            elif "Separating track" in line:
-                _set_task(task_id, message="正在分离音轨…")
-            with TASK_LOCK:
-                task = TASKS.get(task_id)
-                if task is not None:
-                    task["log"] = (task["log"] + "\n" + line)[-4000:]
-
-        process.wait()
-        if process.returncode != 0:
-            with TASK_LOCK:
-                task = TASKS.get(task_id) or {}
-            tail = str(task.get("log", "")).strip().splitlines()
-            raise RuntimeError(tail[-1] if tail else "Demucs 执行失败")
-
-        found: list[tuple[str, str, Path]] = []
-        for stem, label in STEM_LABELS.items():
-            matches = sorted(output_root.rglob(f"{stem}.wav"))
-            if matches:
-                found.append((stem, label, matches[0]))
-        if not found:
-            raise RuntimeError("没有找到分离结果")
-
-        _finish_separation(task_id, clip, asset, found, mode, place)
-    except Exception as exc:  # noqa: BLE001
-        _set_task(task_id, status="error", message=str(exc)[:400])
-    finally:
-        SEPARATE_LOCK.release()
-
-
-def _finish_separation(
-    task_id: str,
-    clip: sqlite3.Row,
-    asset: sqlite3.Row,
-    found: list[tuple[str, str, Path]],
-    mode: str,
-    place: bool,
-) -> None:
-    """Demucs / UVR 共用的落盘、建素材、建轨道与再平衡逻辑。"""
-    _set_task(task_id, progress=0.98, message="正在保存音轨…")
-    source_stem = safe_file_stem(asset["filename"])
-    new_assets = [
-        add_asset(path, f"{source_stem}_{label}.wav", asset["project_id"])
-        for _stem, label, path in found
-    ]
-
-    if mode == "remix":
-        created = create_remix(clip, asset, found, new_assets)
-        _set_task(
-            task_id,
-            status="done",
-            progress=1.0,
-            message="分离完成",
-            result={
-                "assets": new_assets,
-                "placed": 0,
-                "mode": "remix",
-                "remix": created["remix"],
-                "mix_asset": created["asset"],
-            },
-        )
-        return
-
-    placed = 0
-    if place:
-        empty_tracks = query_all(
-            "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
-            "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
-            (asset["project_id"],),
-        )
-        missing = len(new_assets) - len(empty_tracks)
-        if missing > 0:
-            existing = query_all(
-                "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
-                (asset["project_id"],),
-            )
-            next_position = (max(int(item["position"]) for item in existing) + 1) if existing else 0
-            for offset in range(missing):
-                execute(
-                    "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
-                    "VALUES(?, ?, ?, ?, ?, 0, 0)",
-                    (
-                        uuid.uuid4().hex,
-                        asset["project_id"],
-                        f"轨道 {next_position + 1}",
-                        next_position,
-                        1.0,
-                    ),
-                )
-                next_position += 1
-            empty_tracks = query_all(
-                "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
-                "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
-                (asset["project_id"],),
-            )
-
-        for index, (row, track) in enumerate(zip(new_assets, empty_tracks)):
-            label = found[index][1]
-            execute("UPDATE tracks SET name = ? WHERE id = ?", (label, track["id"]))
-            execute(
-                "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
-                "gain, fade_in, fade_out) VALUES(?, ?, ?, ?, ?, 0, ?, 1, 0, 0)",
-                (
-                    uuid.uuid4().hex,
-                    track["id"],
-                    row["id"],
-                    Path(row["name"]).stem,
-                    float(clip["start"]),
-                    row["duration"],
-                ),
-            )
-            placed += 1
-
-    _set_task(
-        task_id,
-        status="done",
-        progress=1.0,
-        message="分离完成",
-        result={"assets": new_assets, "placed": placed, "mode": "tracks"},
-    )
-
-
-# ---------------------------------------------------------------------------
-# UVR（audio-separator，可选运行环境 .venv-uvr）
-# ---------------------------------------------------------------------------
-
-UVR_MODELS = [
-    {"id": "UVR-MDX-NET-Inst_HQ_3.onnx", "label": "MDX Inst HQ3 · 人声/伴奏"},
-    {"id": "UVR-MDX-NET-Voc_FT.onnx", "label": "MDX Voc FT · 人声/伴奏"},
-    {"id": "Kim_Vocal_2.onnx", "label": "Kim Vocal 2 · 人声/伴奏"},
-    {"id": "UVR-MDX-NET-Inst_HQ_4.onnx", "label": "MDX Inst HQ4 · 人声/伴奏"},
-    {"id": "model_bs_roformer_ep_317_sdr_12.9755.ckpt", "label": "BS-RoFormer · 人声/伴奏"},
-    {"id": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt", "label": "Mel-Band RoFormer · 人声/伴奏"},
-    {"id": "denoise_mel_band_roformer_aufr33_sdr_27.9959.ckpt", "label": "AI 降噪 · 干声/噪声"},
-    {"id": "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt", "label": "AI 去混响 · 干声/混响"},
-]
-
-UVR_STEM_RULES = (
-    ("vocals", "人声", ("vocal", "voice", "speech")),
-    ("instrumental", "伴奏", ("instrumental", "instrument", "accompaniment", "karaoke")),
-    ("noreverb", "干声", ("noreverb",)),
-    ("reverb", "混响", ("reverb",)),
-    ("dry", "干声", ("dry",)),
-    ("drums", "鼓", ("drum",)),
-    ("bass", "贝斯", ("bass",)),
-    ("piano", "钢琴", ("piano",)),
-    ("guitar", "吉他", ("guitar",)),
-    ("other", "其他", ("other",)),
-)
-
-UVR_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
-
-
-def uvr_paths() -> tuple[Path, Path, Path]:
-    root = BASE_DIR / ".venv-uvr"
-    python_env = os.environ.get("MUSICX_UVR_PYTHON")
-    if python_env:
-        python = Path(python_env)
-    else:
-        python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    models_env = os.environ.get("MUSICX_UVR_MODELS")
-    models = Path(models_env) if models_env else DATA_DIR / "uvr_models"
-    return python, models, BASE_DIR / "uvr_runner.py"
-
-
-def uvr_model_info(models_dir: Path) -> list[dict]:
-    return [
-        {
-            "id": spec["id"],
-            "label": spec["label"],
-            "cached": (models_dir / spec["id"]).exists(),
-        }
-        for spec in UVR_MODELS
-    ]
-
-
-def check_uvr(force: bool = False) -> dict:
-    """检测 audio-separator 运行环境，结果缓存两分钟。"""
-    now = time.time()
-    cached = UVR_CACHE["status"]
-    if not force and cached is not None and now - float(UVR_CACHE["checked_at"]) < 120:
-        return cached  # type: ignore[return-value]
-
-    python, models, runner = uvr_paths()
-    status = {
-        "available": False,
-        "python": str(python),
-        "version": "",
-        "device": "CPU",
-        "error": "",
-        "models": uvr_model_info(models),
-    }
-    if not python.exists() or not runner.exists():
-        status["error"] = (
-            "UVR 为可选引擎，未找到 .venv-uvr；"
-            "安装 audio-separator 后可启用（不影响 Demucs）"
-        )
-    else:
-        code = "import importlib.metadata as m; print(m.version('audio-separator'))"
-        try:
-            result = subprocess.run(
-                [str(python), "-c", code],
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                status["available"] = True
-                status["version"] = result.stdout.strip().splitlines()[-1]
-            else:
-                tail = result.stderr.strip().splitlines()
-                status["error"] = "audio-separator 未安装：" + (
-                    tail[-1] if tail else "导入失败"
-                )
-        except Exception as exc:  # noqa: BLE001
-            status["error"] = f"UVR 运行环境检测失败：{exc}"
-
-    UVR_CACHE["checked_at"] = now
-    UVR_CACHE["status"] = status
-    return status
-
-
-def uvr_stem_for(path: Path) -> tuple[str, str]:
-    name = path.stem.lower()
-    for stem, label, keywords in UVR_STEM_RULES:
-        if any(keyword in name for keyword in keywords):
-            return stem, label
-    return "other", "其他"
-
-
-def _uvr_worker(
-    task_id: str,
-    clip: sqlite3.Row,
-    asset: sqlite3.Row,
-    model: str,
-    mode: str,
-    place: bool,
-) -> None:
-    try:
-        python, models_dir, runner = uvr_paths()
-        output_root = EXPORT_DIR / "separate" / task_id
-        output_root.mkdir(parents=True, exist_ok=True)
-        models_dir.mkdir(parents=True, exist_ok=True)
-
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["TORCH_HOME"] = str(models_dir)
-
-        args = [
-            str(python), str(runner),
-            "--model", model,
-            "--input", asset["path"],
-            "--output", str(output_root),
-            "--models", str(models_dir),
-        ]
-        _set_task(task_id, status="running", message="正在加载 UVR 模型（首次会下载）…")
-
-        process = subprocess.Popen(
-            args,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            bufsize=1,
-        )
-        assert process.stdout is not None
-        outputs: list[str] = []
-        for raw in process.stdout:
-            line = raw.strip()
-            if not line:
-                continue
-            if line.startswith("RESULT:"):
-                try:
-                    outputs = json.loads(line[len("RESULT:"):])
-                except json.JSONDecodeError:
-                    outputs = []
-                continue
-            match = re.search(r"(\d+)%", line)
-            if match:
-                _set_task(
-                    task_id,
-                    progress=min(0.97, int(match.group(1)) / 100.0),
-                    message="正在分离音轨…",
-                )
-            with TASK_LOCK:
-                task = TASKS.get(task_id)
-                if task is not None:
-                    task["log"] = (task["log"] + "\n" + line)[-4000:]
-
-        process.wait()
-        if process.returncode != 0:
-            with TASK_LOCK:
-                task = TASKS.get(task_id) or {}
-            tail = str(task.get("log", "")).strip().splitlines()
-            raise RuntimeError(tail[-1] if tail else "audio-separator 执行失败")
-
-        files = [Path(item) for item in outputs if Path(item).exists()]
-        if not files:
-            files = sorted(output_root.rglob("*.wav"))
-        if not files:
-            raise RuntimeError("UVR 没有生成音轨")
-
-        found: list[tuple[str, str, Path]] = []
-        used: set[str] = set()
-        for path in files:
-            stem, label = uvr_stem_for(path)
-            if stem in used:
-                stem = f"{stem}_{len(found) + 1}"
-            used.add(stem)
-            found.append((stem, label, path))
-
-        _finish_separation(task_id, clip, asset, found, mode, place)
-    except Exception as exc:  # noqa: BLE001
-        _set_task(task_id, status="error", message=str(exc)[:400])
-    finally:
-        SEPARATE_LOCK.release()
 
 
 def json_error(message: str, status: int = 400):
@@ -2255,6 +815,11 @@ def json_error(message: str, status: int = 400):
 @app.get("/")
 def index():
     return send_from_directory(app.static_folder, "index.html")
+
+
+@app.get("/setup")
+def setup_page():
+    return send_from_directory(app.static_folder, "setup.html")
 
 
 @app.get("/api/project")
@@ -2304,6 +869,7 @@ def api_cleanup_tracks(project_id: int):
     # 至少保留一条空轨道，方便继续拖入素材
     to_delete = empty[:-1] if empty else []
     for track in to_delete:
+        execute("UPDATE tracks SET parent_id = '' WHERE parent_id = ?", (track["id"],))
         execute("DELETE FROM tracks WHERE id = ?", (track["id"],))
     return jsonify({
         "deleted": len(to_delete),
@@ -2503,6 +1069,74 @@ def api_asset_peaks(asset_id: str):
         return jsonify([])
 
 
+@app.get("/api/assets/<asset_id>/wave")
+def api_asset_wave(asset_id: str):
+    """波形金字塔的元数据：级别目录、采样率、整体增益。
+
+    首次访问长素材时不在请求线程里整首解码（会把这个请求卡十几秒），
+    而是丢到后台构建并返回 202，前端稍后重试即可。
+    """
+    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    if not is_wave_cache_fresh(row):
+        state = wave_build_state(asset_id)
+        if state == "failed":
+            return json_error("波形缓存生成失败", 500)
+        start_wave_build(row)
+        return jsonify({"asset_id": asset_id, "status": "building"}), 202
+    meta = read_wave_meta(asset_id)
+    if not meta:
+        return json_error("波形缓存生成失败", 500)
+    return jsonify({
+        "asset_id": asset_id,
+        "v": meta["v"],
+        "rate": meta["rate"],
+        "total": meta["total"],
+        "duration": meta["duration"],
+        "gain": meta["gain"],
+        "base_bucket": meta["base_bucket"],
+        "pcm": bool(meta.get("pcm")),
+        "pcm_rate": meta.get("pcm_rate") or meta["rate"],
+        "levels": meta["levels"],
+    })
+
+
+@app.get("/api/assets/<asset_id>/wave/level/<int:level>")
+def api_asset_wave_level(asset_id: str, level: int):
+    """按桶区间读取某一级的 min/max 数据（int16 交错，4 字节一桶）。"""
+    row = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    meta = ensure_wave_cache(row)
+    levels = (meta or {}).get("levels") or []
+    if level < 0 or level >= len(levels):
+        abort(404)
+    info = levels[level]
+    try:
+        start = int(request.args.get("from", 0))
+        count = int(request.args.get("count", 2048))
+    except (TypeError, ValueError):
+        return json_error("参数不合法")
+    start = max(0, min(int(info["count"]), start))
+    count = max(0, min(int(info["count"]) - start, min(count, 65536)))
+    wave_path, _, _ = wave_paths(asset_id)
+    try:
+        with wave_path.open("rb") as handle:
+            handle.seek(int(info["offset"]) + start * 4)
+            data = handle.read(count * 4)
+    except OSError:
+        return json_error("波形缓存缺失", 500)
+    response = Response(data, mimetype="application/octet-stream")
+    response.headers["X-Bucket"] = str(info["bucket"])
+    response.headers["X-From"] = str(start)
+    response.headers["X-Count"] = str(len(data) // 4)
+    # 素材文件变化会换 .wave 内容，但 URL 不变；用 mtime 做 ETag
+    response.headers["ETag"] = f'W"{meta["mtime"]}-{info["bucket"]}-{start}-{count}"'
+    response.headers["Cache-Control"] = "public, max-age=600"
+    return response
+
+
 @app.get("/api/assets/<asset_id>/spectrum")
 def api_asset_spectrum(asset_id: str):
     """按素材生成频谱图并缓存，供时间线切换频谱视图使用。"""
@@ -2529,7 +1163,7 @@ def api_asset_spectrum(asset_id: str):
             "-frames:v", "1", str(target),
         ]
         try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=180)
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
             ok = result.returncode == 0 and target.exists()
         except subprocess.TimeoutExpired:
             ok = False
@@ -2549,13 +1183,10 @@ def api_delete_asset(asset_id: str):
     for remix in query_all("SELECT * FROM remixes"):
         if any(stem["asset_id"] == asset_id for stem in json.loads(remix["stems"])):
             return json_error("素材属于再平衡分轨，无法删除", 400)
-    Path(asset["path"]).unlink(missing_ok=True)
-    if asset["play_path"]:
-        Path(asset["play_path"]).unlink(missing_ok=True)
-    delete_peak_cache(asset_id)
-    delete_spectra(asset_id)
+    # 只摘数据库行：撤销要能把素材连同文件一起还原。
+    # 没有行引用的文件会被存储清理（/api/storage）按孤儿回收，真正释放磁盘。
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "reclaim": "storage-cleanup"})
 
 
 @app.post("/api/markers")
@@ -2691,8 +1322,9 @@ def api_patch_clip(clip_id: str):
         return json_error("入点/出点不合法")
     if asset is not None and merged["src_out"] > float(asset["duration"]) + 0.05:
         return json_error("出点超出素材时长")
-    if not 0 <= merged["gain"] <= 4:
-        return json_error("增益需在 0 到 4 之间")
+    gain_min, gain_max = AUDIO_SPEC["clip_gain_range"]
+    if not gain_min <= merged["gain"] <= gain_max:
+        return json_error(f"增益需在 {gain_min:g} 到 {gain_max:g} 之间")
     if merged["fade_in"] < 0 or merged["fade_out"] < 0:
         return json_error("淡入淡出不能为负")
 
@@ -2708,12 +1340,105 @@ def api_patch_clip(clip_id: str):
 
 @app.get("/api/engines")
 def api_engines():
+    force = request.args.get("force", "") in {"1", "true", "yes"}
     return jsonify({
-        "ffmpeg": check_ffmpeg(),
-        "demucs": check_demucs(),
+        "ffmpeg": check_ffmpeg(force=force),
+        "demucs": check_demucs(force=force),
         "rubberband": {"available": has_filter("rubberband")},
-        "uvr": check_uvr(),
+        "uvr": check_uvr(force=force),
     })
+
+
+@app.get("/api/models")
+def api_models():
+    """本地模型索引概览：扫描目录、已索引文件数量、上次扫描时间。"""
+    separation.ensure_model_index()
+    return jsonify(models_registry.status())
+
+
+@app.post("/api/models/scan")
+def api_models_scan():
+    separation.ensure_model_index(force=True)
+    return jsonify(models_registry.status())
+
+
+@app.post("/api/models/discover")
+def api_models_discover():
+    """搜索本机已安装的 Demucs / UVR 运行时与模型目录。
+
+    默认只扫高信号位置（几秒内返回）；``deep=true`` 会继续扫描固定磁盘，
+    适合在设置页手动触发。
+    """
+    data = request.get_json(silent=True) or {}
+    try:
+        budget = float(data["budget"]) if data.get("budget") is not None else None
+    except (TypeError, ValueError):
+        budget = None
+    result = models_registry.discover(
+        deep=bool(data.get("deep")),
+        budget_seconds=budget,
+    )
+    separation.ensure_model_index(force=True)
+    return jsonify({
+        "ok": True,
+        "discover": result,
+        "status": models_registry.status(),
+    })
+
+
+@app.post("/api/models/roots")
+def api_models_add_root():
+    data = request.get_json(silent=True) or {}
+    path = str(data.get("path") or "").strip()
+    if not path:
+        return json_error("请提供模型目录路径")
+    try:
+        item = models_registry.add_root(path, str(data.get("engine") or "any"))
+    except ValueError as exc:
+        return json_error(str(exc))
+    separation.ensure_model_index(force=True)
+    return jsonify({"ok": True, "root": item, "status": models_registry.status()})
+
+
+@app.delete("/api/models/roots")
+def api_models_remove_root():
+    data = request.get_json(silent=True) or {}
+    path = str(data.get("path") or "").strip()
+    if not path:
+        return json_error("请提供要移除的目录")
+    if not models_registry.remove_root(path):
+        return json_error("该目录不在手动登记列表中", 404)
+    separation.ensure_model_index(force=True)
+    return jsonify({"ok": True, "status": models_registry.status()})
+
+
+@app.get("/api/storage")
+def api_storage():
+    """磁盘占用与可清理的孤儿文件（只扫描，不删除）。"""
+    hours = request.args.get("min_age_hours", type=float)
+    hours = 6.0 if hours is None else max(0.0, min(720.0, hours))
+    return jsonify(scan_storage(hours))
+
+
+@app.post("/api/storage/cleanup")
+def api_storage_cleanup():
+    """删除未被数据库引用的素材缓存与分轨产物。"""
+    data = request.get_json(silent=True) or {}
+    categories = data.get("categories")
+    if not isinstance(categories, list) or not categories:
+        return json_error("请选择要清理的类型")
+    try:
+        hours = float(data.get("min_age_hours", 6))
+    except (TypeError, ValueError):
+        return json_error("时间阈值不合法")
+    result = cleanup_storage(
+        [str(item) for item in categories],
+        max(0.0, min(720.0, hours)),
+    )
+    if result["removed"] == 0 and result["failed"]:
+        return json_error(result["failed"][0], 500)
+    return jsonify(result)
+
 
 
 @app.post("/api/separate")
@@ -2729,13 +1454,54 @@ def api_separate():
     engine = "uvr" if str(data.get("engine") or "").lower() == "uvr" else "demucs"
     default_model = UVR_MODELS[0]["id"] if engine == "uvr" and UVR_MODELS else "htdemucs"
     model = str(data.get("model") or default_model)
-    allowed_models = {
-        spec["id"] for spec in (UVR_MODELS if engine == "uvr" else DEMUCS_MODELS)
-    }
+    allowed_models: set[str] = set()
+    for spec in (UVR_MODELS if engine == "uvr" else DEMUCS_MODELS):
+        model_id = spec.get("id")
+        if isinstance(model_id, str):
+            allowed_models.add(model_id)
     if model not in allowed_models:
         return json_error("不支持的分离模型")
     device = "cuda" if str(data.get("device") or "").lower() == "cuda" else "cpu"
     mode = "remix" if str(data.get("mode") or "").lower() == "remix" else "tracks"
+
+    # 已经有再平衡时，始终用原始素材做分离，避免把混音结果再分离一遍
+    remix = query_one("SELECT * FROM remixes WHERE clip_id = ?", (clip["id"],))
+    source_asset = asset
+    if remix is not None and remix["source_asset_id"]:
+        original = query_one("SELECT * FROM assets WHERE id = ?", (remix["source_asset_id"],))
+        if original is not None:
+            source_asset = original
+
+    cached_stems = load_separation(source_asset["id"], engine, model)
+    if cached_stems:
+        try:
+            result = _cached_separation_result(
+                clip,
+                source_asset,
+                cached_stems,
+                mode,
+                bool(data.get("place", True)),
+                engine,
+                model,
+            )
+        except Exception:  # noqa: BLE001
+            execute(
+                "DELETE FROM separations WHERE source_asset_id = ? AND engine = ? AND model = ?",
+                (source_asset["id"], engine, model),
+            )
+            cached_stems = None
+        if cached_stems:
+            task_id = uuid.uuid4().hex
+            with TASK_LOCK:
+                TASKS[task_id] = {
+                    "id": task_id,
+                    "status": "done",
+                    "progress": 1.0,
+                    "message": "已复用上次分离结果",
+                    "log": "",
+                    "result": result,
+                }
+            return jsonify({"task_id": task_id, "cached": True}), 202
 
     if not SEPARATE_LOCK.acquire(blocking=False):
         return json_error("已有分离任务在运行，请稍候", 409)
@@ -2745,6 +1511,10 @@ def api_separate():
         if not status.get("available"):
             SEPARATE_LOCK.release()
             return json_error("UVR 不可用：" + str(status.get("error") or "环境未就绪"), 400)
+        # .onnx 走 onnxruntime，.ckpt(RoFormer) 走 torch，两条加速链分别判断
+        gpu_ready = status.get("onnx_cuda") if model.lower().endswith(".onnx") else status.get("cuda")
+        if device == "cuda" and not gpu_ready:
+            device = "cpu"
     else:
         status = check_demucs()
         if not status.get("available"):
@@ -2768,13 +1538,21 @@ def api_separate():
         if engine == "uvr":
             thread = threading.Thread(
                 target=_uvr_worker,
-                args=(task_id, clip, asset, model, mode, bool(data.get("place", True))),
+                args=(
+                    task_id,
+                    clip,
+                    source_asset,
+                    model,
+                    mode,
+                    bool(data.get("place", True)),
+                    device,
+                ),
                 daemon=True,
             )
         else:
             thread = threading.Thread(
                 target=_separation_worker,
-                args=(task_id, clip, asset, model, device, bool(data.get("place", True)), mode),
+                args=(task_id, clip, source_asset, model, device, bool(data.get("place", True)), mode),
                 daemon=True,
             )
         thread.start()
@@ -2785,15 +1563,134 @@ def api_separate():
     return jsonify({"task_id": task_id}), 202
 
 
+@app.post("/api/clips/<clip_id>/vocal-split")
+def api_vocal_split(clip_id: str):
+    """把再平衡里的人声 stem 再拆成主唱 / 和声。"""
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+    remix = query_one("SELECT * FROM remixes WHERE clip_id = ?", (clip_id,))
+    remix_id: str | None = None
+    if remix is not None:
+        stems = json.loads(remix["stems"])
+        if any(stem.get("stem") in {"lead", "backing"} for stem in stems):
+            return json_error("已经拆分过主唱 / 和声", 400)
+        vocals = next(
+            (
+                stem for stem in stems
+                if stem.get("stem") == "vocals" or "人声" in str(stem.get("label") or "")
+            ),
+            None,
+        )
+        if vocals is None:
+            return json_error("当前再平衡里没有可拆分的人声分轨", 400)
+        vocals_asset = query_one(
+            "SELECT * FROM assets WHERE id = ?", (str(vocals.get("asset_id") or ""),)
+        )
+        remix_id = remix["id"]
+    else:
+        # 分轨到轨道后，人声轨本身也可以直接再平衡成主唱 / 和声
+        vocals_asset = query_one(
+            "SELECT * FROM assets WHERE id = ?", (clip["asset_id"],)
+        )
+        if vocals_asset is None:
+            return json_error("片段素材不存在", 404)
+        hint = " ".join(
+            [
+                str(vocals_asset["filename"] or ""),
+                str(vocals_asset["stem_role"] if "stem_role" in vocals_asset.keys() else ""),
+                str(clip["name"] or ""),
+            ]
+        ).lower()
+        if "vocals" not in hint and "人声" not in hint and "vocal" not in hint:
+            return json_error("这个片段不是人声轨，无法拆分主唱 / 和声", 400)
+    if vocals_asset is None or not Path(vocals_asset["path"]).exists():
+        return json_error("人声分轨素材不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    model = str(data.get("model") or VOCAL_SPLIT_MODELS[0]["id"])
+    allowed_models = {
+        model_id
+        for spec in VOCAL_SPLIT_MODELS
+        if isinstance((model_id := spec.get("id")), str)
+    }
+    if model not in allowed_models:
+        return json_error("不支持的人声拆分模型")
+
+    if remix_id is None:
+        cached = load_separation(vocals_asset["id"], "vocal-split", model)
+        if cached:
+            try:
+                result = _cached_separation_result(
+                    clip, vocals_asset, cached, "remix", False, "vocal-split", model
+                )
+                task_id = uuid.uuid4().hex
+                with TASK_LOCK:
+                    TASKS[task_id] = {
+                        "id": task_id,
+                        "status": "done",
+                        "progress": 1.0,
+                        "message": "已复用上次人声拆分结果",
+                        "log": "",
+                        "result": result,
+                    }
+                return jsonify({"task_id": task_id, "cached": True}), 202
+            except Exception:  # noqa: BLE001
+                execute(
+                    "DELETE FROM separations WHERE source_asset_id = ? "
+                    "AND engine = 'vocal-split' AND model = ?",
+                    (vocals_asset["id"], model),
+                )
+
+    status = check_uvr()
+    if not status.get("available"):
+        return json_error("UVR 不可用：" + str(status.get("error") or "环境未就绪"), 400)
+    if not SEPARATE_LOCK.acquire(blocking=False):
+        return json_error("已有分离任务在运行，请稍候", 409)
+
+    task_id = uuid.uuid4().hex
+    with TASK_LOCK:
+        TASKS[task_id] = {
+            "id": task_id,
+            "status": "queued",
+            "progress": 0.0,
+            "message": "排队中…",
+            "log": "",
+            "result": None,
+        }
+    gpu_ready = status.get("onnx_cuda") if model.lower().endswith(".onnx") else status.get("cuda")
+    try:
+        thread = threading.Thread(
+            target=_vocal_split_worker,
+            args=(task_id, clip_id, remix_id, vocals_asset, model, "cuda" if gpu_ready else "cpu"),
+            daemon=True,
+        )
+        thread.start()
+    except Exception as exc:  # noqa: BLE001
+        SEPARATE_LOCK.release()
+        return json_error(f"无法启动人声拆分任务：{exc}", 500)
+    return jsonify({"task_id": task_id}), 202
+
+
 @app.get("/api/tasks/<task_id>")
 def api_task(task_id: str):
     task = TASKS.get(task_id)
     if task is None:
         return json_error("任务不存在", 404)
+    status = task.get("status")
     return jsonify({
         key: task.get(key)
         for key in ("id", "status", "progress", "message", "log", "result")
-    })
+    } | {"cancellable": status in {"queued", "running", "cancelling"}})
+
+
+@app.post("/api/tasks/<task_id>/cancel")
+def api_cancel_task(task_id: str):
+    task = TASKS.get(task_id)
+    if task is None:
+        return json_error("任务不存在", 404)
+    _cancel_task_async(task_id)
+    return jsonify({"ok": True, "status": "cancelling"})
 
 
 @app.patch("/api/remixes/<remix_id>")
@@ -2827,7 +1724,7 @@ def api_update_remix(remix_id: str):
         return json_error(str(exc))
 
     started = time.perf_counter()
-    result = subprocess.run(args, capture_output=True, text=True)
+    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     elapsed = time.perf_counter() - started
     if result.returncode != 0:
         output.unlink(missing_ok=True)
@@ -2931,18 +1828,6 @@ def api_delete_favorite(favorite_id: str):
     return jsonify({"ok": True})
 
 
-def build_chain(steps: list) -> list[str]:
-    """把效果机架的多步处理拼成一条 FFmpeg 滤镜链。"""
-    chain: list[str] = []
-    for step in steps:
-        if not isinstance(step, dict) or step.get("bypass"):
-            continue
-        operation = str(step.get("operation") or "")
-        if operation not in OPERATIONS:
-            raise ValueError("未知的处理方式")
-        values = resolve_params(operation, step.get("params") or {})
-        chain.extend(effect_chain(operation, values))
-    return chain
 
 
 @app.post("/api/clips/<clip_id>/process/preview")
@@ -2963,70 +1848,6 @@ def api_process_preview(clip_id: str):
     except ValueError as exc:
         return json_error(str(exc))
     return jsonify({"command": format_command(args)})
-
-
-def process_clip_chain(clip: sqlite3.Row, chain: list[str], label: str) -> dict:
-    """对单个片段执行效果链，生成新素材并把片段指向它。"""
-    asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
-    if asset is None:
-        raise LookupError("片段引用的素材不存在")
-
-    new_asset_id = uuid.uuid4().hex
-    output = ASSET_DIR / f"{new_asset_id}.wav"
-    args = process_args(clip, chain, output)
-
-    started = time.perf_counter()
-    result = subprocess.run(args, capture_output=True, text=True)
-    elapsed = time.perf_counter() - started
-    if result.returncode != 0:
-        output.unlink(missing_ok=True)
-        tail = result.stderr.strip().splitlines()
-        raise RuntimeError("处理失败：" + (tail[-1] if tail else "未知错误"))
-
-    try:
-        meta = probe_audio(output)
-    except Exception as exc:  # noqa: BLE001
-        output.unlink(missing_ok=True)
-        raise RuntimeError(f"处理结果无法读取：{exc}") from exc
-
-    try:
-        peaks = compute_peaks(output, meta["duration"])
-    except Exception:  # noqa: BLE001
-        peaks = []
-    write_peak_cache(new_asset_id, peaks)
-
-    safe_label = label.replace("/", "").replace("\\", "").replace(" ", "")
-    display_name = f"{safe_file_stem(asset['filename'])}_{safe_label}.wav"
-    execute(
-        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
-        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (
-            new_asset_id,
-            asset["project_id"],
-            display_name,
-            str(output),
-            meta["duration"],
-            meta["sample_rate"],
-            meta["channels"],
-            meta["bitrate"],
-            meta["codec"],
-            meta["size"],
-            now_iso(),
-        ),
-    )
-    execute(
-        "UPDATE clips SET asset_id = ?, src_in = 0, src_out = ? WHERE id = ?",
-        (new_asset_id, meta["duration"], clip["id"]),
-    )
-
-    new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip["id"],))
-    new_asset = query_one("SELECT * FROM assets WHERE id = ?", (new_asset_id,))
-    return {
-        "clip": serialize_clip(new_clip),
-        "asset": serialize_asset(new_asset),
-        "command": format_command(args),
-        "elapsed": round(elapsed, 2),
-    }
 
 
 @app.post("/api/clips/<clip_id>/process")
@@ -3061,29 +1882,6 @@ def api_process_clip(clip_id: str):
         return json_error(str(exc), 404)
     except RuntimeError as exc:
         return json_error(str(exc), 500)
-
-
-def measure_lufs(clip: sqlite3.Row, asset: sqlite3.Row) -> float | None:
-    """用 EBU R128 测量片段范围的综合响度（LUFS）。"""
-    length = float(clip["src_out"]) - float(clip["src_in"])
-    args = [
-        FFMPEG, "-hide_banner", "-nostats",
-        "-ss", f"{float(clip['src_in']):.6f}",
-        "-t", f"{length:.6f}",
-        "-i", asset["path"],
-        "-map", "0:a",
-        "-af", "ebur128=framelog=quiet",
-        "-f", "null", "-",
-    ]
-    result = subprocess.run(args, capture_output=True, text=True)
-    matches = re.findall(r"I:\s*(-?[\d.]+|-inf)\s*LUFS", result.stderr or "")
-    for value in reversed(matches):
-        if value not in {"-inf", "inf"}:
-            try:
-                return float(value)
-            except ValueError:
-                continue
-    return None
 
 
 @app.post("/api/clips/loudness-match")
@@ -3144,35 +1942,6 @@ def api_loudness_match():
         "results": results,
         "failures": failures,
     })
-
-
-def _fft(values: list[complex]) -> None:
-    """原地基 2 迭代 FFT，避免引入 numpy 依赖。"""
-    n = len(values)
-    j = 0
-    for i in range(1, n):
-        bit = n >> 1
-        while j & bit:
-            j ^= bit
-            bit >>= 1
-        j |= bit
-        if i < j:
-            values[i], values[j] = values[j], values[i]
-
-    length = 2
-    while length <= n:
-        angle = -2.0 * math.pi / length
-        wlen = complex(math.cos(angle), math.sin(angle))
-        half = length // 2
-        for start in range(0, n, length):
-            w = 1 + 0j
-            for k in range(start, start + half):
-                u = values[k]
-                v = values[k + half] * w
-                values[k] = u + v
-                values[k + half] = u - v
-                w *= wlen
-        length <<= 1
 
 
 @app.get("/api/clips/<clip_id>/frequency")
@@ -3283,12 +2052,39 @@ def api_clip_frequency(clip_id: str):
 
 @app.get("/api/assets/<asset_id>/samples")
 def api_asset_samples(asset_id: str):
-    """返回素材指定时间窗口的原始采样值，供采样级波形显示。"""
+    """返回素材指定时间窗口的原始采样值，供采样级波形显示。
+
+    默认返回 JSON（历史行为）；format=i16 时返回 int16le 二进制，
+    并优先从构建金字塔时落盘的 PCM 缓存里 seek 读取，不再启动 ffmpeg。
+    """
     asset = query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
     if asset is None:
         return json_error("素材不存在", 404)
     rate = int(asset["sample_rate"] or 48000) or 48000
     duration = float(asset["duration"] or 0)
+    fmt = (request.args.get("format") or "json").lower()
+    binary = fmt == "i16"
+    meta = read_wave_meta(asset_id)
+    meta_fresh = False
+    if isinstance(meta, dict) and meta.get("v") == WAVE_VERSION:
+        try:
+            stat = Path(asset["path"]).stat()
+            meta_fresh = (
+                meta.get("mtime") == int(stat.st_mtime)
+                and meta.get("size") == stat.st_size
+            )
+        except OSError:
+            meta_fresh = False
+    cached_rate = 0
+    if meta_fresh:
+        try:
+            cached_rate = int(meta.get("rate") or 0)
+        except (TypeError, ValueError):
+            cached_rate = 0
+    if binary and cached_rate > 0:
+        rate = cached_rate
+
+    max_span = 4.0 if binary else 1.0
     try:
         start = float(request.args.get("start", 0))
         end = float(request.args.get("end", start + 0.1))
@@ -3302,10 +2098,45 @@ def api_asset_samples(asset_id: str):
     end = round(end * rate) / rate
     if end <= start:
         return json_error("时间范围不合法")
-    if end - start > 1.0:
+    if end - start > max_span:
         return json_error("采样窗口过大", 400)
 
-    # 保留原始声道数再自行混音，避免 ffmpeg 的 -ac 1 立体声降混带来 +3dB 增益
+    first = int(round(start * rate))
+    count = int(round(end * rate)) - first
+
+    # 1) PCM 缓存命中：直接 seek
+    if (
+        meta_fresh
+        and meta.get("pcm")
+        and cached_rate == rate
+    ):
+        pcm_path = wave_paths(asset_id)[2]
+        try:
+            with pcm_path.open("rb") as handle:
+                handle.seek(first * 2)
+                raw = handle.read(count * 2)
+        except OSError:
+            raw = b""
+        if len(raw) >= count * 2:
+            if binary:
+                response = Response(raw, mimetype="application/octet-stream")
+                response.headers["X-Start"] = f"{start:.9f}"
+                response.headers["X-Rate"] = str(rate)
+                response.headers["X-Count"] = str(count)
+                response.headers["Cache-Control"] = "public, max-age=600"
+                return response
+            values = array("h")
+            values.frombytes(raw)
+            if sys.byteorder == "big":
+                values.byteswap()
+            return jsonify({
+                "asset_id": asset_id,
+                "rate": rate,
+                "start": round(start, 9),
+                "values": [round(value / 32768.0, 5) for value in values],
+            })
+
+    # 2) 兜底：窗口解码
     channels = max(1, int(asset["channels"] or 1))
     args = [
         FFMPEG, "-v", "error",
@@ -3324,6 +2155,20 @@ def api_asset_samples(asset_id: str):
     if sys.byteorder == "big":
         raw.byteswap()
     frame_count = len(raw) // channels
+
+    if binary:
+        packed = array("h")
+        for frame in range(frame_count):
+            mix = sum(raw[frame * channels + channel] for channel in range(channels)) / channels
+            packed.append(int(max(-32768, min(32767, round(mix * 32767)))))
+        if sys.byteorder == "big":
+            packed.byteswap()
+        response = Response(packed.tobytes(), mimetype="application/octet-stream")
+        response.headers["X-Start"] = f"{start:.9f}"
+        response.headers["X-Rate"] = str(rate)
+        response.headers["X-Count"] = str(len(packed))
+        return response
+
     values = [
         round(sum(raw[frame * channels + channel] for channel in range(channels)) / channels, 5)
         for frame in range(frame_count)
@@ -3334,6 +2179,77 @@ def api_asset_samples(asset_id: str):
         "start": round(start, 6),
         "values": values,
     })
+
+
+def patch_sample_stream(
+    source: str | Path,
+    target: Path,
+    rate: int,
+    channels: int,
+    index: int,
+    value: float,
+) -> None:
+    """把素材第 index 帧的所有声道改成 value，流式重写整个文件。
+
+    解码 -> 改 4×声道 字节 -> 编码，三段用管道连起来。内存里只有一个读块，
+    不会像以前那样把整首 f32（10 分钟立体声 ≈ 230MB，一小时 ≈ 1.4GB）读进 array。
+    """
+    frame_bytes = max(1, channels * 4)
+    block = max(frame_bytes, (1 << 16) // frame_bytes * frame_bytes)
+    patched = struct.pack("<" + "f" * channels, *([value] * channels))
+    offset = index * frame_bytes
+
+    decode_args = [
+        FFMPEG, "-v", "error",
+        "-i", str(source),
+        "-map", "0:a", "-ac", str(channels), "-ar", str(rate),
+        "-f", "f32le", "pipe:1",
+    ]
+    encode_args = [
+        FFMPEG, "-v", "error", "-y",
+        "-f", "f32le", "-ar", str(rate), "-ac", str(channels), "-i", "pipe:0",
+        "-c:a", "pcm_s16le", str(target),
+    ]
+    decoder = subprocess.Popen(
+        decode_args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL
+    )
+    encoder = subprocess.Popen(
+        encode_args, stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    assert decoder.stdout is not None and encoder.stdin is not None
+    written = 0
+    try:
+        while True:
+            chunk = decoder.stdout.read(block)
+            if not chunk:
+                break
+            if written <= offset < written + len(chunk):
+                start = offset - written
+                chunk = chunk[:start] + patched + chunk[start + len(patched):]
+            encoder.stdin.write(chunk)
+            written += len(chunk)
+        encoder.stdin.close()
+        encoder.wait()
+        decoder.wait()
+    except (BrokenPipeError, OSError) as exc:
+        target.unlink(missing_ok=True)
+        raise RuntimeError(f"采样写回失败：{exc}") from exc
+    finally:
+        for pipe in (decoder.stdout, encoder.stdin):
+            try:
+                pipe.close()
+            except OSError:
+                pass
+        for process in (decoder, encoder):
+            if process.poll() is None:
+                process.kill()
+    if written <= offset:
+        target.unlink(missing_ok=True)
+        raise RuntimeError("采样位置超出音频长度")
+    if decoder.returncode != 0 or encoder.returncode != 0:
+        target.unlink(missing_ok=True)
+        raise RuntimeError("采样写回失败")
 
 
 @app.post("/api/clips/<clip_id>/sample-edit")
@@ -3356,80 +2272,50 @@ def api_sample_edit(clip_id: str):
     channels = int(asset["channels"] or 1) or 1
     value = max(-1.0, min(1.0, value))
 
-    raw_path = EXPORT_DIR / f"sample_{uuid.uuid4().hex}.f32"
-    decode_args = [
-        FFMPEG, "-v", "error", "-y",
-        "-i", asset["path"],
-        "-map", "0:a",
-        "-ac", str(channels), "-ar", str(rate),
-        "-f", "f32le", str(raw_path),
-    ]
-    decoded = subprocess.run(decode_args, capture_output=True, text=True)
-    if decoded.returncode != 0 or not raw_path.exists():
-        raw_path.unlink(missing_ok=True)
-        return json_error("采样读取失败", 500)
+    frame_count = int(round(float(asset["duration"] or 0) * rate))
+    if frame_count <= 0:
+        return json_error("素材没有可编辑的采样", 400)
+    index = max(0, min(frame_count - 1, int(round(src_time * rate))))
+
+    new_asset_id = uuid.uuid4().hex
+    output = ASSET_DIR / f"{new_asset_id}.wav"
+    try:
+        patch_sample_stream(asset["path"], output, rate, channels, index, value)
+    except RuntimeError as exc:
+        return json_error(str(exc), 500)
 
     try:
-        samples = array("f")
-        samples.frombytes(raw_path.read_bytes())
-        if sys.byteorder == "big":
-            samples.byteswap()
-        frame_count = len(samples) // channels
-        if frame_count <= 0:
-            return json_error("素材没有可编辑的采样", 400)
-        index = max(0, min(frame_count - 1, int(round(src_time * rate))))
-        for channel in range(channels):
-            samples[index * channels + channel] = value
-        with raw_path.open("wb") as handle:
-            samples.tofile(handle)
-
-        new_asset_id = uuid.uuid4().hex
-        output = ASSET_DIR / f"{new_asset_id}.wav"
-        encode_args = [
-            FFMPEG, "-v", "error", "-y",
-            "-f", "f32le", "-ar", str(rate), "-ac", str(channels),
-            "-i", str(raw_path),
-            "-c:a", "pcm_s16le", str(output),
-        ]
-        encoded = subprocess.run(encode_args, capture_output=True, text=True)
-        if encoded.returncode != 0 or not output.exists():
-            output.unlink(missing_ok=True)
-            return json_error("采样写回失败", 500)
-
-        try:
-            meta = probe_audio(output)
-        except Exception as exc:  # noqa: BLE001
-            output.unlink(missing_ok=True)
-            return json_error(f"采样结果无法读取：{exc}", 500)
-        try:
-            peaks = compute_peaks(output, meta["duration"])
-        except Exception:  # noqa: BLE001
-            peaks = []
-        write_peak_cache(new_asset_id, peaks)
-        display_name = f"{safe_file_stem(asset['filename'])}_样本编辑.wav"
-        execute(
-            "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
-            "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                new_asset_id,
-                asset["project_id"],
-                display_name,
-                str(output),
-                meta["duration"],
-                meta["sample_rate"],
-                meta["channels"],
-                meta["bitrate"],
-                meta["codec"],
-                meta["size"],
-                now_iso(),
-            ),
-        )
-        execute(
-            "UPDATE clips SET asset_id = ? WHERE id = ?",
-            (new_asset_id, clip_id),
-        )
-    finally:
-        raw_path.unlink(missing_ok=True)
+        meta = probe_audio(output)
+    except Exception as exc:  # noqa: BLE001
+        output.unlink(missing_ok=True)
+        return json_error(f"采样结果无法读取：{exc}", 500)
+    try:
+        peaks = compute_peaks(output, meta["duration"])
+    except Exception:  # noqa: BLE001
+        peaks = []
+    write_peak_cache(new_asset_id, peaks)
+    display_name = f"{safe_file_stem(asset['filename'])}_样本编辑.wav"
+    execute(
+        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
+        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            new_asset_id,
+            asset["project_id"],
+            display_name,
+            str(output),
+            meta["duration"],
+            meta["sample_rate"],
+            meta["channels"],
+            meta["bitrate"],
+            meta["codec"],
+            meta["size"],
+            now_iso(),
+        ),
+    )
+    execute(
+        "UPDATE clips SET asset_id = ? WHERE id = ?",
+        (new_asset_id, clip_id),
+    )
 
     new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
     new_asset = query_one("SELECT * FROM assets WHERE id = ?", (new_asset_id,))
@@ -3613,7 +2499,7 @@ def api_diagnose_clip(clip_id: str):
         "-af", "astats=metadata=1:reset=0,silencedetect=noise=-50dB:d=0.35",
         "-f", "null", "-",
     ]
-    result = subprocess.run(args, capture_output=True, text=True)
+    result = subprocess.run(args, capture_output=True, text=True, encoding="utf-8", errors="replace")
     output = result.stderr or ""
     if result.returncode != 0:
         tail = output.strip().splitlines()
@@ -3729,19 +2615,6 @@ def api_spectral_repair(clip_id: str):
         return json_error(str(exc), 500)
 
 
-def stretch_chain(factor: float) -> list[str]:
-    """factor 为时长倍率（2 表示拉长到两倍），内部换算成 1/factor 的 atempo 串联。"""
-    steps: list[str] = []
-    remaining = 1.0 / factor
-    while remaining > 2.0:
-        steps.append("atempo=2.0")
-        remaining /= 2.0
-    while remaining < 0.5:
-        steps.append("atempo=0.5")
-        remaining /= 0.5
-    if abs(remaining - 1.0) > 0.001:
-        steps.append(f"atempo={remaining:.5f}")
-    return steps
 
 
 @app.post("/api/clips/stretch")
@@ -3799,32 +2672,30 @@ def api_process_batch():
     if not chain:
         return json_error("效果链没有可执行的处理（可能全部被旁通）")
 
-    results: list[dict] = []
-    failures: list[dict] = []
-    for raw_id in clip_ids:
-        clip_id = str(raw_id)
-        clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
-        if clip is None:
-            failures.append({"clip_id": clip_id, "error": "片段不存在"})
-            continue
-        try:
-            item = process_clip_chain(clip, chain, "效果链")
-            item["clip_id"] = clip_id
-            results.append(item)
-        except (LookupError, RuntimeError) as exc:
-            failures.append({"clip_id": clip_id, "error": str(exc)})
+    task_id = _new_task(f"排队处理 {len(clip_ids)} 个片段…")
+    try:
+        thread = threading.Thread(
+            target=_batch_process_worker,
+            args=(task_id, [str(item) for item in clip_ids], chain),
+            daemon=True,
+        )
+        thread.start()
+    except Exception as exc:  # noqa: BLE001
+        return json_error(f"无法启动批量处理：{exc}", 500)
+    return jsonify({"task_id": task_id}), 202
 
-    if not results:
-        message = failures[0]["error"] if failures else "没有可处理的片段"
-        return json_error(message, 500)
-    return jsonify({"results": results, "failures": failures})
 
 
 @app.delete("/api/clips/<clip_id>")
 def api_delete_clip(clip_id: str):
     if query_one("SELECT id FROM clips WHERE id = ?", (clip_id,)) is None:
         return json_error("片段不存在", 404)
+    # 删除片段的再平衡记录，避免留下孤儿 remix 导致撤销时主键冲突
+    remixes = query_all("SELECT * FROM remixes WHERE clip_id = ?", (clip_id,))
+    execute("DELETE FROM remixes WHERE clip_id = ?", (clip_id,))
     execute("DELETE FROM clips WHERE id = ?", (clip_id,))
+    for remix in remixes:
+        delete_asset_if_unused(remix["mix_asset_id"])
     return jsonify({"ok": True})
 
 
@@ -3946,13 +2817,36 @@ def api_patch_track(track_id: str):
     if "name" in data:
         updates["name"] = str(data["name"])[:80]
     if "volume" in data:
-        updates["volume"] = max(0.0, min(1.5, float(data["volume"])))
+        vol_min, vol_max = AUDIO_SPEC["track_volume_range"]
+        try:
+            volume = float(data["volume"])
+        except (TypeError, ValueError):
+            return json_error("音量不是合法数字")
+        updates["volume"] = max(float(vol_min), min(float(vol_max), volume))
     if "muted" in data:
         updates["muted"] = 1 if data["muted"] else 0
     if "solo" in data:
         updates["solo"] = 1 if data["solo"] else 0
     if "eq" in data:
         updates["eq"] = json.dumps(parse_track_eq(json.dumps(data["eq"])))
+    if "parent_id" in data:
+        parent_id = str(data.get("parent_id") or "")
+        if parent_id:
+            if parent_id == track_id:
+                return json_error("轨道不能作为自己的子轨", 400)
+            parent = query_one("SELECT * FROM tracks WHERE id = ?", (parent_id,))
+            if parent is None or parent["project_id"] != track["project_id"]:
+                return json_error("父轨道不存在", 404)
+            # 防止通过设置父轨形成循环
+            cursor = parent
+            guard = 0
+            while cursor is not None and guard < 64:
+                if cursor["id"] == track_id:
+                    return json_error("不能形成循环嵌套", 400)
+                pid = cursor["parent_id"] if "parent_id" in cursor.keys() else ""
+                cursor = query_one("SELECT * FROM tracks WHERE id = ?", (pid,)) if pid else None
+                guard += 1
+        updates["parent_id"] = parent_id
 
     if updates:
         assignments = ", ".join(f"{field} = ?" for field in updates)
@@ -3968,6 +2862,7 @@ def api_patch_track(track_id: str):
         "muted": bool(row["muted"]),
         "solo": bool(row["solo"]),
         "eq": parse_track_eq(row["eq"]),
+        "parent_id": row["parent_id"] if "parent_id" in row.keys() else "",
     })
 
 
@@ -3979,11 +2874,16 @@ def api_create_track():
     rows = query_all("SELECT position FROM tracks WHERE project_id = ?", (project["id"],))
     position = max((int(row["position"]) for row in rows), default=-1) + 1
     name = str(data.get("name") or f"轨道 {len(rows) + 1}")[:80]
+    parent_id = str(data.get("parent_id") or "")
+    if parent_id:
+        parent = query_one("SELECT * FROM tracks WHERE id = ?", (parent_id,))
+        if parent is None or parent["project_id"] != project["id"]:
+            parent_id = ""
     track_id = uuid.uuid4().hex
     execute(
-        "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
-        "VALUES(?, ?, ?, ?, 1.0, 0, 0)",
-        (track_id, project["id"], name, position),
+        "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo, parent_id) "
+        "VALUES(?, ?, ?, ?, 1.0, 0, 0, ?)",
+        (track_id, project["id"], name, position, parent_id),
     )
     return jsonify({
         "track": {
@@ -3993,7 +2893,76 @@ def api_create_track():
             "volume": 1.0,
             "muted": False,
             "solo": False,
+            "parent_id": parent_id,
         }
+    }), 201
+
+
+@app.post("/api/tracks/<track_id>/duplicate")
+def api_duplicate_track(track_id: str):
+    """复制轨道及其全部片段（对标 Cubase 的 Duplicate Track）。"""
+    track = query_one("SELECT * FROM tracks WHERE id = ?", (track_id,))
+    if track is None:
+        return json_error("轨道不存在", 404)
+    project_id = int(track["project_id"])
+    source_position = int(track["position"] or 0)
+    position = source_position + 1
+    new_id = uuid.uuid4().hex
+    name = f"{track['name']} 副本"[:80]
+    eq = track["eq"] if "eq" in track.keys() else "[]"
+    with closing(connect()) as conn, conn:
+        # 复制出的轨道紧跟在原轨道下方，和 Cubase 一致
+        conn.execute(
+            "UPDATE tracks SET position = position + 1 WHERE project_id = ? AND position > ?",
+            (project_id, source_position),
+        )
+        conn.execute(
+            "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo, parent_id, eq) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                new_id,
+                project_id,
+                name,
+                position,
+                float(track["volume"] or 1.0),
+                int(track["muted"] or 0),
+                int(track["solo"] or 0),
+                track["parent_id"] if "parent_id" in track.keys() else "",
+                eq,
+            ),
+        )
+        clips = conn.execute(
+            "SELECT * FROM clips WHERE track_id = ? ORDER BY start", (track_id,)
+        ).fetchall()
+        for clip in clips:
+            conn.execute(
+                "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
+                "gain, fade_in, fade_out, envelope) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    uuid.uuid4().hex,
+                    new_id,
+                    clip["asset_id"],
+                    clip["name"],
+                    float(clip["start"] or 0),
+                    float(clip["src_in"] or 0),
+                    float(clip["src_out"] or 0),
+                    float(clip["gain"] or 1.0),
+                    float(clip["fade_in"] or 0),
+                    float(clip["fade_out"] or 0),
+                    clip["envelope"] if "envelope" in clip.keys() else "[]",
+                ),
+            )
+    row = query_one("SELECT * FROM tracks WHERE id = ?", (new_id,))
+    return jsonify({
+        "id": row["id"],
+        "name": row["name"],
+        "position": row["position"],
+        "volume": float(row["volume"] or 1.0),
+        "muted": bool(row["muted"]),
+        "solo": bool(row["solo"]),
+        "parent_id": row["parent_id"] if "parent_id" in row.keys() else "",
+        "eq": parse_track_eq(row["eq"]),
+        "clips": len(clips),
     }), 201
 
 
@@ -4036,6 +3005,8 @@ def api_delete_track(track_id: str):
     for clip in clips:
         execute("DELETE FROM remixes WHERE clip_id = ?", (clip["id"],))
     execute("DELETE FROM clips WHERE track_id = ?", (track_id,))
+    # 删除父轨时把子轨提升为顶层，避免出现孤儿缩进
+    execute("UPDATE tracks SET parent_id = '' WHERE parent_id = ?", (track_id,))
     execute("DELETE FROM tracks WHERE id = ?", (track_id,))
     return jsonify({"ok": True, "deleted_clips": len(clips)})
 
@@ -4043,55 +3014,6 @@ def api_delete_track(track_id: str):
 # ---------------------------------------------------------------------------
 # 歌词轨：存储、导入解析、格式转换
 # ---------------------------------------------------------------------------
-
-LYRIC_FORMATS = {"lrc", "srt", "txt"}
-
-# 平台歌词里的制作人员行（不是歌词正文）
-_LYRIC_CREDIT_PATTERN = re.compile(
-    r"^\s*(制作人|作词|作曲|编曲|词|曲|produce|executive\s+produce|sound\s+produce|"
-    r"recording(?:\s*(?:&|and|\+)\s*mix)?|mix(?:\s*(?:&|and|\+)\s*mastering)?|mastering|"
-    r"guitar|drum|piano|strings|arranger|composer|lyricist)"
-    r"\s*[:：]",
-    re.I,
-)
-
-
-def is_credit_lyric(text: str) -> bool:
-    return bool(_LYRIC_CREDIT_PATTERN.match(text or ""))
-
-
-def strip_lyric_markup(text: str) -> str:
-    """去掉 SRT 常见的 <i>/<b> 与 {\an8} 等标记。"""
-    cleaned = re.sub(r"<[^>]+>", "", text)
-    cleaned = re.sub(r"\{\\[^}]*\}", "", cleaned)
-    return cleaned.strip()
-
-
-def parse_lyric_lines(raw) -> list[dict]:
-    try:
-        data = json.loads(raw or "[]")
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(data, list):
-        return []
-    lines = []
-    for item in data[:2000]:
-        if not isinstance(item, dict):
-            continue
-        text = str(item.get("text") or "").strip()
-        if not text:
-            continue
-        value = item.get("time")
-        time_value = None
-        if value is not None:
-            try:
-                time_value = max(0.0, min(86400.0, float(value)))
-            except (TypeError, ValueError):
-                time_value = None
-        lines.append({"time": time_value, "text": text[:500]})
-    lines.sort(key=lambda entry: (entry["time"] is None, entry["time"] or 0.0))
-    return lines
-
 
 def load_lyrics(project_id: int) -> dict:
     row = query_one("SELECT * FROM lyrics WHERE project_id = ?", (project_id,))
@@ -4154,336 +3076,6 @@ def save_lyrics(project_id: int, data: dict) -> dict:
     return load_lyrics(project_id)
 
 
-LYRIC_LANE_KINDS = {"original", "translation", "transliteration", "custom"}
-LYRIC_LANE_NAMES = {
-    "original": "原文",
-    "translation": "翻译",
-    "transliteration": "音译",
-    "custom": "歌词",
-}
-
-
-def default_lyric_lane(lines: list[dict]) -> dict:
-    return {
-        "id": uuid.uuid4().hex[:8],
-        "name": "歌词",
-        "kind": "original",
-        "offset_ms": 0,
-        "lines": lines,
-    }
-
-
-def parse_lyric_lanes(raw) -> list[dict]:
-    try:
-        data = json.loads(raw or "[]")
-    except (TypeError, ValueError):
-        return []
-    if not isinstance(data, list):
-        return []
-    lanes: list[dict] = []
-    for item in data[:8]:
-        if not isinstance(item, dict):
-            continue
-        kind = str(item.get("kind") or "custom").lower()
-        if kind not in LYRIC_LANE_KINDS:
-            kind = "custom"
-        try:
-            lane_offset = int(item.get("offset_ms") or 0)
-        except (TypeError, ValueError):
-            lane_offset = 0
-        lane_offset = max(-60000, min(60000, lane_offset))
-        lanes.append(
-            {
-                "id": str(item.get("id") or uuid.uuid4().hex[:8])[:24],
-                "name": str(item.get("name") or LYRIC_LANE_NAMES[kind])[:40],
-                "kind": kind,
-                "offset_ms": lane_offset,
-                "lines": parse_lyric_lines(json.dumps(item.get("lines") or [])),
-            }
-        )
-    return lanes
-
-
-def split_lyric_lanes(lines: list[dict]) -> list[dict]:
-    """把同一时间点的多行歌词拆成多条歌词轨（原文 / 翻译 / 音译）。"""
-    if not lines:
-        return []
-    groups: list[tuple[float | None, list[dict]]] = []
-    for item in lines:
-        value = item.get("time")
-        if value is None:
-            if groups and groups[-1][0] is None:
-                groups[-1][1].append(item)
-            else:
-                groups.append((None, [item]))
-            continue
-        if groups and groups[-1][0] is not None and abs(value - groups[-1][0]) <= 0.06:
-            groups[-1][1].append(item)
-        else:
-            groups.append((value, [item]))
-    widest = max((len(items) for _, items in groups), default=1)
-    duplicates = sum(1 for _, items in groups if len(items) > 1)
-    if widest < 2 or duplicates < max(3, len(groups) // 10):
-        return [default_lyric_lane(lines)]
-    names = ["原文", "翻译", "音译"]
-    kinds = ["original", "translation", "transliteration"]
-    lanes = []
-    for index in range(widest):
-        lanes.append(
-            {
-                "id": uuid.uuid4().hex[:8],
-                "name": names[index] if index < len(names) else f"歌词轨 {index + 1}",
-                "kind": kinds[index] if index < len(kinds) else "custom",
-                "offset_ms": 0,
-                "lines": [],
-            }
-        )
-    for _, items in groups:
-        for index, item in enumerate(items):
-            lanes[min(index, len(lanes) - 1)]["lines"].append(item)
-    return lanes
-
-
-def decode_lyric_bytes(raw: bytes) -> str:
-    for encoding in ("utf-8-sig", "utf-16", "gb18030", "utf-8"):
-        try:
-            return raw.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return raw.decode("utf-8", errors="replace")
-
-
-def parse_lyrics_text(text: str) -> dict:
-    """解析 LRC / SRT / KRC / QRC / 纯文本，统一成时间 + 文本行。"""
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    raw_lines = text.split("\n")
-    meta = {"title": "", "artist": "", "album": "", "offset_ms": 0}
-    for raw in raw_lines:
-        match = re.match(r"^\s*\[(ti|ar|al|by|offset):([^\]]*)\]\s*$", raw, re.I)
-        if not match:
-            continue
-        key = match.group(1).lower()
-        value = match.group(2).strip()
-        if key == "ti":
-            meta["title"] = value
-        elif key == "ar":
-            meta["artist"] = value
-        elif key == "al":
-            meta["album"] = value
-        elif key == "offset":
-            try:
-                meta["offset_ms"] = int(float(value))
-            except ValueError:
-                pass
-
-    lines: list[dict] = []
-    # 网易云等平台的 JSON 行歌词（.lrc/.krc 里混入的 {"t":..,"c":[{"tx":..}]}）
-    json_lines: list[dict] = []
-    for raw in raw_lines:
-        stripped = raw.strip()
-        if not (stripped.startswith("{") and stripped.endswith("}")):
-            continue
-        try:
-            item = json.loads(stripped)
-        except (TypeError, ValueError):
-            continue
-        if not isinstance(item, dict) or "t" not in item or "c" not in item:
-            continue
-        try:
-            time_value = float(item["t"]) / 1000.0
-        except (TypeError, ValueError):
-            continue
-        parts = []
-        for segment in item.get("c") or []:
-            if isinstance(segment, dict):
-                parts.append(str(segment.get("tx") or ""))
-        content = "".join(parts).strip()
-        if content:
-            json_lines.append({"time": time_value, "text": content})
-
-    srt_mode = bool(re.search(r"\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->", text))
-    word_mode = any(re.match(r"^\[\d+,\d+\]", raw.strip()) for raw in raw_lines)
-
-    if srt_mode:
-        for block in re.split(r"\n\s*\n", text.strip()):
-            block_lines = [item for item in block.split("\n") if item.strip()]
-            timing = next((item for item in block_lines if "-->" in item), None)
-            if timing is None:
-                continue
-            match = re.search(
-                r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->", timing
-            )
-            if not match:
-                continue
-            start = (
-                int(match.group(1)) * 3600
-                + int(match.group(2)) * 60
-                + int(match.group(3))
-                + int(match.group(4).ljust(3, "0")[:3]) / 1000.0
-            )
-            content = " ".join(
-                item for item in block_lines
-                if "-->" not in item and not item.strip().isdigit()
-            ).strip()
-            if content:
-                lines.append({"time": start, "text": content})
-    elif word_mode:
-        for raw in raw_lines:
-            match = re.match(r"^\[(\d+),(\d+)\](.*)$", raw.strip())
-            if not match:
-                continue
-            content = match.group(3).strip()
-            if not content or content.startswith("{"):
-                continue
-            if "<" in content:
-                content = re.sub(r"<[^>]*>", "", content)
-            else:
-                content = re.sub(r"\(\d+,\d+\)", "", content)
-            content = content.strip()
-            if content:
-                lines.append({"time": int(match.group(1)) / 1000.0, "text": content})
-    elif re.search(r"\[\d{1,3}:\d{2}", text):
-        for raw in raw_lines:
-            matches = list(
-                re.finditer(r"\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]", raw)
-            )
-            if not matches:
-                continue
-            content = raw[matches[-1].end():].strip()
-            if not content:
-                continue
-            for match in matches:
-                fraction = (match.group(3) or "0").ljust(3, "0")[:3]
-                seconds = (
-                    int(match.group(1)) * 60
-                    + int(match.group(2))
-                    + int(fraction) / 1000.0
-                )
-                lines.append({"time": seconds, "text": content})
-    else:
-        for raw in raw_lines:
-            content = raw.strip()
-            if not content:
-                continue
-            if content.startswith("[") and content.endswith("]"):
-                continue
-            if content.startswith("{") and content.endswith("}"):
-                continue
-            lines.append({"time": None, "text": content})
-
-    lines.extend(json_lines)
-
-    cleaned: list[dict] = []
-    for item in lines:
-        content = strip_lyric_markup(str(item.get("text") or ""))
-        if not content:
-            continue
-        if is_credit_lyric(content):
-            continue
-        # 跳过平台自动加在开头的“歌名 - 歌手”标题行
-        base_title = (meta["title"] or "").split(" (")[0].strip()
-        if (
-            base_title
-            and " - " in content
-            and base_title in content
-            and (item["time"] is None or item["time"] < 5)
-        ):
-            continue
-        cleaned.append({"time": item["time"], "text": content})
-
-    deduped: list[dict] = []
-    seen: set[tuple] = set()
-    for item in sorted(
-        cleaned, key=lambda entry: (entry["time"] is None, entry["time"] or 0.0)
-    ):
-        key = (item["time"], item["text"])
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(item)
-    return {"meta": meta, "lines": deduped}
-
-
-def lyric_export_text(lyrics: dict, fmt: str) -> str:
-    fmt = fmt.lower() if fmt else "lrc"
-    if fmt not in LYRIC_FORMATS:
-        fmt = "lrc"
-    offset = max(-60000, min(60000, int(lyrics.get("offset_ms") or 0))) / 1000.0
-    lanes = lyrics.get("lanes") or []
-    prepared: list[dict] = []
-    if lanes:
-        for lane in lanes:
-            lane_offset = max(-60000, min(60000, int(lane.get("offset_ms") or 0))) / 1000.0
-            fallback = 0.0
-            for item in lane.get("lines") or []:
-                value = item.get("time")
-                time_value = fallback if value is None else float(value)
-                time_value = max(0.0, time_value + offset + lane_offset)
-                prepared.append({"time": time_value, "text": str(item.get("text") or "")})
-                fallback = time_value + 4.0
-    else:
-        fallback = 0.0
-        for item in lyrics.get("lines") or []:
-            value = item.get("time")
-            time_value = fallback if value is None else float(value)
-            time_value = max(0.0, time_value + offset)
-            prepared.append({"time": time_value, "text": str(item.get("text") or "")})
-            fallback = time_value + 4.0
-    prepared.sort(key=lambda entry: entry["time"])
-
-    if fmt == "txt":
-        return "\n".join(item["text"] for item in prepared)
-
-    if fmt == "srt":
-        # 同一时间点的多轨歌词合并到一个字幕块里，保留双行/翻译
-        cues: list[dict] = []
-        for item in prepared:
-            if cues and abs(cues[-1]["time"] - item["time"]) <= 0.05:
-                cues[-1]["texts"].append(item["text"])
-            else:
-                cues.append({"time": item["time"], "texts": [item["text"]]})
-        blocks = []
-        for index, cue in enumerate(cues):
-            end = cues[index + 1]["time"] if index + 1 < len(cues) else cue["time"] + 4.0
-            blocks.append(
-                f"{index + 1}\n{_srt_time(cue['time'])} --> {_srt_time(end)}\n"
-                + "\n".join(cue["texts"])
-            )
-        return "\n\n".join(blocks)
-
-    header = []
-    if lyrics.get("title"):
-        header.append(f"[ti:{lyrics['title']}]")
-    if lyrics.get("artist"):
-        header.append(f"[ar:{lyrics['artist']}]")
-    if lyrics.get("album"):
-        header.append(f"[al:{lyrics['album']}]")
-    header.append("[by:Musicx]")
-    header.append("[offset:0]")
-    body = [
-        f"[{int(item['time'] // 60):02d}:{item['time'] % 60:05.2f}]{item['text']}"
-        for item in prepared
-    ]
-    return "\n".join(header + body)
-
-
-def _srt_time(seconds: float) -> str:
-    total = max(0.0, seconds)
-    hours = int(total // 3600)
-    minutes = int((total % 3600) // 60)
-    secs = int(total % 60)
-    millis = int(round((total - int(total)) * 1000))
-    if millis >= 1000:
-        secs += 1
-        millis -= 1000
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
-
-
-def _lyrics_filename(lyrics: dict, fmt: str) -> str:
-    base = re.sub(r'[\\/:*?"<>|]+', "_", lyrics.get("title") or "lyrics").strip() or "lyrics"
-    return f"{base}.{fmt}"
-
-
 @app.get("/api/lyrics")
 def api_get_lyrics():
     project = active_project()
@@ -4506,9 +3098,16 @@ def api_import_lyrics():
     raw = upload.read()
     if len(raw) > 2 * 1024 * 1024:
         return json_error("歌词文件过大")
-    parsed = parse_lyrics_text(decode_lyric_bytes(raw))
+    text = decode_lyric_bytes(raw)
+    parsed = parse_lyrics_text(text)
     extension = Path(upload.filename).suffix.lower().lstrip(".")
-    export_format = extension if extension in LYRIC_FORMATS else "lrc"
+    detected = detect_lyric_format(text)
+    if detected in ("lrc", "srt"):
+        export_format = detected
+    elif extension in LYRIC_FORMATS:
+        export_format = extension
+    else:
+        export_format = "lrc"
 
     # 无内嵌标签时，从文件名「歌名 - 歌手」推断标题与歌手
     title = parsed["meta"]["title"]
@@ -4555,52 +3154,227 @@ def api_export_lyrics():
     })
 
 
+def _export_worker(task_id: str, project_id: int, options: dict, payload: dict) -> None:
+    """后台渲染导出，通过 -progress 汇报百分比。"""
+    output: Path | None = None
+    try:
+        project = active_project()
+        if project["id"] != project_id:
+            raise RuntimeError("导出期间切换了项目，请重新导出")
+
+        fmt = options["format"]
+        spec = EXPORT_FORMATS[fmt]
+        base = re.sub(
+            r'[\\/:*?"<>|]+', "_", str(payload.get("filename") or "").strip()
+        )[:80]
+        if not base:
+            base = f"mix_{datetime.now():%Y%m%d_%H%M%S}"
+        name = f"{base}.{spec['ext']}"
+        counter = 2
+        while (EXPORT_DIR / name).exists():
+            name = f"{base}_{counter}.{spec['ext']}"
+            counter += 1
+        output = EXPORT_DIR / name
+
+        render = build_render(output, options=options)
+        if render["clip_count"] == 0:
+            raise ValueError("时间线为空，无法导出")
+
+        lyrics = load_lyrics(project["id"])
+        has_lyrics = bool(lyrics["lines"]) or any(
+            lane.get("lines") for lane in lyrics.get("lanes") or []
+        )
+        lyric_fmt = str(lyrics["export_format"] or "lrc").lower()
+        if lyric_fmt not in LYRIC_FORMATS:
+            lyric_fmt = "lrc"
+        lyric_text = lyric_export_text(lyrics, lyric_fmt) if has_lyrics else ""
+
+        metadata = []
+        title = lyrics["title"] or project["name"]
+        if title:
+            metadata.extend(["-metadata", f"title={title}"])
+        if lyrics["artist"]:
+            metadata.extend(["-metadata", f"artist={lyrics['artist']}"])
+        if lyrics["album"]:
+            metadata.extend(["-metadata", f"album={lyrics['album']}"])
+
+        embed_lyrics = bool(payload.get("embed_lyrics", True)) and spec["lyrics"]
+        embedded = bool(embed_lyrics and lyric_text)
+        if embedded:
+            # lyrics 写入容器歌词标签，comment 兼容更多播放器
+            metadata.extend([
+                "-metadata", f"lyrics={lyric_text}",
+                "-metadata", f"comment={lyric_text}",
+            ])
+
+        args = render["args"][:]
+        args[1:1] = ["-progress", "pipe:1", "-nostats"]
+        if metadata:
+            args[-1:-1] = metadata
+
+        duration = max(0.01, float(render["duration"] or 0.0))
+        started = time.perf_counter()
+        _set_task(task_id, status="running", message="正在渲染 0%")
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        )
+        _set_task(task_id, process=process)
+        assert process.stdout is not None
+        last_pct = -1
+        for line in _iter_process_lines(process.stdout):
+            if _task_cancelled(task_id):
+                _terminate_process(process)
+                break
+            if line.startswith("out_time="):
+                try:
+                    hours, minutes, seconds = line.split("=", 1)[1].split(":")
+                    current = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                except ValueError:
+                    continue
+                pct = int(min(0.99, current / duration) * 100)
+                if pct != last_pct:
+                    last_pct = pct
+                    _set_task(
+                        task_id,
+                        progress=min(0.99, current / duration),
+                        message=f"正在渲染 {pct}%",
+                    )
+                continue
+            if "=" in line and line.split("=", 1)[0] in {
+                "frame", "fps", "stream_0_0_q", "bitrate", "total_size",
+                "out_time_us", "out_time_ms", "dup_frames", "drop_frames",
+                "speed", "progress",
+            }:
+                continue
+            _append_task_log(task_id, line)
+
+        process.wait()
+        elapsed = time.perf_counter() - started
+        if _task_cancelled(task_id):
+            try:
+                output.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _set_task(task_id, status="cancelled", message="已取消", process=None)
+            return
+        if process.returncode != 0:
+            with TASK_LOCK:
+                task = TASKS.get(task_id) or {}
+            tail = str(task.get("log", "")).strip().splitlines()
+            raise RuntimeError("渲染失败：" + (tail[-1] if tail else "未知错误"))
+
+        lyrics_file = None
+        if bool(payload.get("export_lyrics")) and has_lyrics:
+            lfmt = str(payload.get("lyrics_format") or lyric_fmt).lower()
+            if lfmt not in LYRIC_FORMATS:
+                lfmt = "lrc"
+            lname = _lyrics_filename(lyrics, lfmt)
+            lstem = Path(lname).stem
+            lcounter = 2
+            while (EXPORT_DIR / lname).exists():
+                lname = f"{lstem}_{lcounter}.{lfmt}"
+                lcounter += 1
+            (EXPORT_DIR / lname).write_text(
+                lyric_export_text(lyrics, lfmt), encoding="utf-8"
+            )
+            lyrics_file = lname
+
+        _set_task(
+            task_id,
+            status="done",
+            progress=1.0,
+            message="导出完成",
+            process=None,
+            result={
+                "file": name,
+                "url": f"/api/exports/{name}",
+                "format": fmt,
+                "format_label": spec["label"],
+                "sample_rate": options["sample_rate"],
+                "channels": options["channels"],
+                "bit_depth": options["bit_depth"],
+                "bitrate": options["bitrate"],
+                "elapsed": round(elapsed, 2),
+                "duration": render["duration"],
+                "command": render["command"],
+                "lyrics_embedded": embedded,
+                "lyrics_supported": spec["lyrics"],
+                "lyrics_format": lyric_fmt if lyric_text else None,
+                "lyrics_file": lyrics_file,
+                "lyrics_url": f"/api/exports/{lyrics_file}" if lyrics_file else None,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        if output is not None:
+            try:
+                output.unlink(missing_ok=True)
+            except OSError:
+                pass
+        _set_task(task_id, status="error", message=str(exc)[:400], process=None)
+    finally:
+        EXPORT_LOCK.release()
+
+
 @app.post("/api/export")
 def api_export():
-    render = build_render()
-    if render["clip_count"] == 0:
-        return json_error("时间线为空，无法导出")
-
-    name = f"mix_{datetime.now():%Y%m%d_%H%M%S}.wav"
-    output = EXPORT_DIR / name
-    render = build_render(output)
-
+    """导出音频缩混：支持 WAV / FLAC / MP3 / M4A / OGG，可选嵌入歌词。"""
     project = active_project()
-    lyrics = load_lyrics(project["id"])
-    metadata = []
-    title = lyrics["title"] or project["name"]
-    if title:
-        metadata.extend(["-metadata", f"title={title}"])
-    if lyrics["artist"]:
-        metadata.extend(["-metadata", f"artist={lyrics['artist']}"])
-    if lyrics["album"]:
-        metadata.extend(["-metadata", f"album={lyrics['album']}"])
-    has_lyrics = bool(lyrics["lines"]) or any(
-        lane.get("lines") for lane in lyrics.get("lanes") or []
-    )
-    lyric_text = lyric_export_text(lyrics, lyrics["export_format"]) if has_lyrics else ""
-    if lyric_text:
-        metadata.extend(["-metadata", f"comment={lyric_text}"])
-    args = render["args"][:]
-    if metadata:
-        args[-1:-1] = metadata
+    data = request.get_json(silent=True) or {}
 
-    started = time.perf_counter()
-    result = subprocess.run(args, capture_output=True, text=True)
-    elapsed = time.perf_counter() - started
-    if result.returncode != 0:
-        tail = result.stderr.strip().splitlines()
-        return json_error("渲染失败：" + (tail[-1] if tail else "未知错误"), 500)
+    fmt = str(data.get("format") or "wav").lower()
+    if fmt not in EXPORT_FORMATS:
+        return json_error("不支持的导出格式")
+    spec = EXPORT_FORMATS[fmt]
 
-    return jsonify({
-        "file": name,
-        "url": f"/api/exports/{name}",
-        "elapsed": round(elapsed, 2),
-        "duration": render["duration"],
-        "command": render["command"],
-        "lyrics_embedded": bool(lyric_text),
-        "lyrics_format": lyrics["export_format"] if lyric_text else None,
-    })
+    try:
+        sample_rate = int(data.get("sample_rate") or project["sample_rate"] or 48000)
+        channels = int(data.get("channels") or project["channels"] or 2)
+        bit_depth = int(data.get("bit_depth") or project["bit_depth"] or 16)
+        bitrate = int(data.get("bitrate") or 320)
+    except (TypeError, ValueError):
+        return json_error("导出参数不合法")
+    if sample_rate not in EXPORT_SAMPLE_RATES:
+        sample_rate = int(project["sample_rate"] or 48000)
+    channels = 1 if channels == 1 else 2
+    if fmt == "flac":
+        bit_depth = 24 if bit_depth >= 24 else 16
+    elif fmt != "wav":
+        bit_depth = 16
+    if bit_depth not in {16, 24, 32}:
+        bit_depth = 16
+    if bitrate not in EXPORT_BITRATES:
+        bitrate = 320
+
+    options = {
+        "format": fmt,
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "bit_depth": bit_depth,
+        "bitrate": bitrate,
+    }
+    if not EXPORT_LOCK.acquire(blocking=False):
+        return json_error("已有导出任务在运行，请稍候", 409)
+
+    task_id = _new_task("排队导出…")
+    try:
+        thread = threading.Thread(
+            target=_export_worker,
+            args=(task_id, project["id"], options, {
+                "filename": data.get("filename") or "",
+                "embed_lyrics": data.get("embed_lyrics", True),
+                "export_lyrics": data.get("export_lyrics"),
+                "lyrics_format": data.get("lyrics_format"),
+            }),
+            daemon=True,
+        )
+        thread.start()
+    except Exception as exc:  # noqa: BLE001
+        EXPORT_LOCK.release()
+        return json_error(f"无法启动导出任务：{exc}", 500)
+    return jsonify({"task_id": task_id}), 202
+
 
 
 @app.get("/api/exports/<path:filename>")
@@ -4620,6 +3394,7 @@ def api_health():
 
 
 init_db()
+models_registry.init()
 
 
 if __name__ == "__main__":

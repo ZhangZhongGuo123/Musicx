@@ -1,19 +1,20 @@
 import { api } from "./api.js";
+import { AUDIO_SPEC, applyAudioSpec, trackEqBands } from "./audio-spec.js";
 import { Player } from "./player.js";
-import { Timeline, RULER_H, TRACK_H, MAX_TIMELINE_WIDTH } from "./timeline.js";
+import { Timeline, RULER_H, TRACK_H, LYRIC_LANE_H, MAX_TIMELINE_WIDTH } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
 const MIN_CLIP = 0.05;
 const MAX_ZOOM = 2000000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 
-const TRACK_EQ_DEFAULT = [
-  { type: "lowshelf", freq: 80, gain: 0, q: 0.7 },
-  { type: "peaking", freq: 500, gain: 0, q: 1.0 },
-  { type: "peaking", freq: 3000, gain: 0, q: 1.0 },
-  { type: "highshelf", freq: 12000, gain: 0, q: 0.7 },
-];
 const TRACK_EQ_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24"];
+const LYRIC_TRACK_COLORS = {
+  original: "#fbbf24",
+  translation: "#22d3ee",
+  transliteration: "#a78bfa",
+  custom: "#60a5fa",
+};
 
 const RULER_UNITS = ["bars", "seconds", "samples"];
 const RULER_UNIT_LABELS = { bars: "小节 / 拍", seconds: "秒", samples: "采样点" };
@@ -51,10 +52,9 @@ const state = {
   spectralSelection: null,
   selectedAssetId: null,
   assetFilter: "",
-  expandedAssets: new Set(),
+  collapsedAssets: new Set(),
   tool: "select",
   dropPreview: null,
-  detailPeaks: new Map(),
   draggingAssetId: null,
   lyrics: { title: "", artist: "", album: "", offset_ms: 0, export_format: "lrc", lines: [], lanes: [] },
   selectedLyric: null,
@@ -67,10 +67,44 @@ const state = {
 
 const player = new Player();
 
-const scrollEl = $("timelineScroll");
+const viewportEl = $("timelineScroll");
 const canvas = $("timelineCanvas");
 
-const timeline = new Timeline(canvas, scrollEl, $("timelineInner"), state);
+const timeline = new Timeline({
+  viewport: viewportEl,
+  wave: $("waveCanvas"),
+  ruler: $("rulerCanvas"),
+  overlay: canvas,
+  hbar: $("tlHBar"),
+  hthumb: $("tlHThumb"),
+  vbar: $("tlVBar"),
+  vthumb: $("tlVThumb"),
+}, state);
+
+// 旧代码里的 scrollEl 语义保留：scrollLeft 表示“视口左边缘距时间 0 的像素数”，
+// 写它等价于改 viewOrigin；不再有原生滚动容器参与。
+const scrollEl = {
+  get clientWidth() {
+    return viewportEl.clientWidth;
+  },
+  get clientHeight() {
+    return viewportEl.clientHeight;
+  },
+  get scrollLeft() {
+    return timeline.scrollLeft;
+  },
+  set scrollLeft(value) {
+    timeline.scrollLeft = value;
+  },
+  get scrollTop() {
+    return timeline.scrollTop;
+  },
+  set scrollTop(value) {
+    timeline.scrollTop = value;
+  },
+  addEventListener() {},
+  removeEventListener() {},
+};
 
 let drag = null;
 let sampleDrag = null;
@@ -90,6 +124,9 @@ let enginesStatus = null;
 let enginesPromise = null;
 let separationTask = null;
 let separationTimer = null;
+let vocalSplitTask = null;
+let vocalSplitTimer = null;
+let vocalSplitModelId = "UVR_MDXNET_KARA_2.onnx";
 const separationOptions = { engine: "demucs", model: null, device: "cuda", place: true, mode: "remix" };
 let mixerMeterTimer = null;
 let mixerSaveTimer = null;
@@ -120,22 +157,14 @@ function projectSpan() {
   );
 }
 
-// 让某个时间点回到可见窗口内（虚拟窗口在极端放大时会移动）
+// 让某个时间点回到可见窗口内；只移动视图，不改画布尺寸
 function ensureTimeVisible(time, margin = 24) {
   const width = scrollEl.clientWidth;
-  const px = state.pxPerSec;
   const x = timeline.timeToX(time);
   if (x >= margin && x <= width - margin) return false;
-  const span = Math.min(projectSpan(), MAX_TIMELINE_WIDTH / Math.max(1, px));
-  state.viewOrigin = clamp(time - span / 2, 0, Math.max(0, projectSpan() - span));
-  timeline.layout();
-  scrollEl.scrollLeft = clamp(
-    (time - state.viewOrigin) * px - width / 2,
-    0,
-    Math.max(0, span * px - width),
-  );
-  scheduleDetailPeaks();
-  return true;
+  const span = width / Math.max(1, state.pxPerSec);
+  // 播放跟随时把播放头放到视口左侧 20%，避免每次都跳到正中间
+  return timeline.setOrigin(time - span * 0.2);
 }
 
 function escapeHtml(value) {
@@ -145,6 +174,93 @@ function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#39;");
+}
+
+// 在元素原位编辑：直接让元素 contenteditable，文字位置和布局完全不变
+function startInlineRename(element, initial, onCommit) {
+  if (!element || element.getAttribute("contenteditable") === "true") return;
+  element.setAttribute("contenteditable", "true");
+  element.setAttribute("spellcheck", "false");
+  element.classList.add("inline-editing");
+  element.focus({ preventScroll: true });
+  const range = document.createRange();
+  range.selectNodeContents(element);
+  const selection = window.getSelection();
+  if (selection) {
+    selection.removeAllRanges();
+    selection.addRange(range);
+  }
+  let finished = false;
+  const cleanup = () => {
+    element.removeAttribute("contenteditable");
+    element.removeAttribute("spellcheck");
+    element.classList.remove("inline-editing");
+    element.removeEventListener("keydown", onKeyDown);
+    element.removeEventListener("blur", onBlur);
+    element.removeEventListener("paste", onPaste);
+  };
+  const finish = (save) => {
+    if (finished) return;
+    finished = true;
+    const value = element.textContent.trim();
+    cleanup();
+    element.textContent = save && value ? value : initial;
+    if (save && value && value !== initial) onCommit(value);
+  };
+  const onKeyDown = (event) => {
+    event.stopPropagation();
+    if (event.isComposing) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      finish(true);
+    } else if (event.key === "Escape") {
+      event.preventDefault();
+      finish(false);
+    }
+  };
+  const onBlur = () => finish(true);
+  const onPaste = (event) => {
+    event.preventDefault();
+    const raw = (event.clipboardData || window.clipboardData).getData("text") || "";
+    const text = raw.replace(/\s+/g, " ");
+    try {
+      document.execCommand("insertText", false, text);
+    } catch (error) {
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount) {
+        const node = sel.getRangeAt(0);
+        node.deleteContents();
+        node.insertNode(document.createTextNode(text));
+      }
+    }
+  };
+  element.addEventListener("keydown", onKeyDown);
+  element.addEventListener("blur", onBlur);
+  element.addEventListener("paste", onPaste);
+}
+
+
+// 只更新数值部分，百分号保持在输入框外
+function setVolumeText(element, percent) {
+  if (!element) return;
+  const num = element.querySelector(".vol-num");
+  if (num) {
+    if (!num.querySelector("input")) num.textContent = String(percent);
+    return;
+  }
+  element.textContent = `${percent}%`;
+}
+
+// 单击数值进入输入：回车/失焦提交，Esc 取消
+function startInlineNumber(element, initial, onCommit) {
+  startInlineRename(element, initial, (raw) => {
+    const num = Number(String(raw).replace(/[^\d.-]/g, ""));
+    if (!Number.isFinite(num)) {
+      element.textContent = initial;
+      return;
+    }
+    onCommit(num);
+  });
 }
 
 function formatDuration(seconds) {
@@ -227,6 +343,35 @@ function selectAllClips() {
   setSelection(ids, ids[0] || null);
   renderInspector();
   draw();
+}
+
+// 统一全选：音频片段与歌词块一起进入同一套选择状态
+function selectAllItems() {
+  const ids = [];
+  state.tracks.forEach((track) => track.clips.forEach((clip) => ids.push(clip.id)));
+  setSelection(ids, ids[0] || null);
+
+  const lyricKeys = [];
+  state.lyrics.lanes.forEach((lane, laneIndex) => {
+    (lane.lines || []).forEach((line, index) => {
+      if (line.time !== null && line.time !== undefined) {
+        lyricKeys.push(lyricKey(laneIndex, index));
+      }
+    });
+  });
+  state.selectedLyrics = new Set(lyricKeys);
+  if (lyricKeys.length) {
+    const [lane, index] = lyricKeys[lyricKeys.length - 1].split(":").map(Number);
+    state.selectedLyric = { lane, index };
+    state.activeLyricLane = lane;
+  } else {
+    state.selectedLyric = null;
+  }
+  renderTrackHeaders();
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  renderInspector();
+  draw();
+  setStatus(`已选中 ${ids.length} 个片段、${lyricKeys.length} 句歌词`);
 }
 
 function selectedClips() {
@@ -360,6 +505,40 @@ async function cleanupTracks() {
   }
 }
 
+async function openStorageCleanup() {
+  setStatus("正在扫描未引用的文件…");
+  try {
+    const report = await api.getStorage(6);
+    const total = report.total || { count: 0, bytes: 0 };
+    if (!total.count) {
+      setStatus("没有可清理的残留文件", "ok");
+      return;
+    }
+    const names = { assets: "素材", peaks: "波形缓存", spectra: "频谱缓存", derived: "分轨产物" };
+    const detail = Object.entries(report.categories || {})
+      .filter(([, value]) => value.count)
+      .map(([key, value]) => `${names[key] || key} ${value.count} 个`)
+      .join("，");
+    const mega = (total.bytes / 1048576).toFixed(1);
+    const ok = window.confirm(
+      `发现 ${total.count} 个未被引用的文件（约 ${mega} MB）：${detail}\n\n`
+      + "不会删除导出成品、正在使用的素材和最近 6 小时内的文件。继续清理？",
+    );
+    if (!ok) {
+      setStatus("已取消清理");
+      return;
+    }
+    const result = await api.cleanupStorage(["assets", "peaks", "spectra", "derived"], 6);
+    setStatus(
+      `已清理 ${result.removed} 个文件，释放 ${(result.bytes / 1048576).toFixed(1)} MB`,
+      "ok",
+    );
+    await syncProject({ preserveView: true });
+  } catch (error) {
+    setStatus(`存储清理失败：${error.message}`, "error");
+  }
+}
+
 function openProjectDialog() {
   const project = state.project || {};
   $("propName").value = project.name || "";
@@ -405,7 +584,9 @@ async function deleteAsset(assetId) {
   try {
     await api.deleteAsset(assetId);
     await syncProject({ preserveView: true });
-    setStatus("素材已删除");
+    // 文件不立刻物理删除，撤销才能把它连素材带文件一起还原；
+    // 没有引用的文件由「存储清理」按孤儿回收，真正释放磁盘。
+    setStatus("素材已移除（可撤销，文件在存储清理中回收）");
   } catch (error) {
     setStatus(`删除素材失败：${error.message}`, "error");
   }
@@ -415,6 +596,17 @@ function addAssetToCurrentTrack(assetId) {
   const track = state.tracks[state.activeTrackIndex] || state.tracks[0];
   if (!track) return;
   addClip(assetId, track.id, state.playhead);
+}
+
+async function waitForTask(taskId, onUpdate = null, interval = 700) {
+  for (;;) {
+    const task = await api.getTask(taskId);
+    if (onUpdate) onUpdate(task);
+    if (task.status === "done") return task.result;
+    if (task.status === "error") throw new Error(task.message || "任务失败");
+    if (task.status === "cancelled") throw new Error(task.message || "任务已取消");
+    await new Promise((resolve) => setTimeout(resolve, interval));
+  }
 }
 
 function setStatus(message, kind = "") {
@@ -434,7 +626,11 @@ function snapStep() {
   return steps.find((step) => step * state.pxPerSec >= 7) || 5;
 }
 
-function snapTime(value) {
+function snapTime(value, free = false) {
+  // 按住 Shift：临时关闭所有吸附与步进，完全自由拖动
+  if (free) {
+    return Math.max(0, Math.round(value * 1000) / 1000);
+  }
   let result = value;
   if (state.snapGrid) {
     const beat = 60 / (state.bpm || 120);
@@ -455,8 +651,215 @@ function updateViewDuration() {
   state.viewDuration = Math.max(30, projectEnd() + 5);
 }
 
+// ---------------------------------------------------------------------------
+// 时间定位（小节 / 拍、秒、采样点）
+// ---------------------------------------------------------------------------
+
+function sampleRate() {
+  return Number(state.project && state.project.sample_rate) || 48000;
+}
+
+function beatsPerBar() {
+  return Math.max(1, parseInt(String(state.timeSig || "4/4"), 10) || 4);
+}
+
+function secondsPerBeat() {
+  const bpm = Math.max(20, Math.min(300, Number(state.bpm) || 120));
+  return 60 / bpm;
+}
+
+// 把一个时间点换算成小节、拍、采样点
+function positionParts(seconds) {
+  const safe = Math.max(0, Number(seconds) || 0);
+  const perBar = beatsPerBar();
+  const totalBeats = safe / secondsPerBeat();
+  const barIndex = Math.floor(totalBeats / perBar);
+  const beat = totalBeats - barIndex * perBar;
+  return {
+    bar: barIndex + 1,
+    beat: beat + 1,
+    beatFraction: beat,
+    samples: Math.round(safe * sampleRate()),
+    seconds: safe,
+  };
+}
+
+// 小节显示：17.3 表示第 17 小节第 3 拍，拍可带小数
+function formatBars(seconds, digits = 2) {
+  const parts = positionParts(seconds);
+  let beatText = parts.beat.toFixed(digits).replace(/0+$/, "").replace(/\.$/, "");
+  if (!beatText) beatText = "1";
+  return `${parts.bar}.${beatText}`;
+}
+
+function parseBars(text) {
+  const cleaned = String(text || "")
+    .trim()
+    .replace(/[，,]/g, " ")
+    .replace(/[．。]/g, ".")
+    .replace(/\s+/g, " ");
+  if (!cleaned) return null;
+  let bar;
+  let beat = 1;
+  let match = cleaned.match(/^(\d+)\s+(\d+(?:\.\d+)?)$/);
+  if (match) {
+    bar = Number(match[1]);
+    beat = Number(match[2]);
+  } else {
+    match = cleaned.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/);
+    if (!match) return null;
+    bar = Number(match[1]);
+    if (match[3] !== undefined) {
+      // bar.beat.sixteenth
+      beat = Number(match[2]) + (Math.max(0, Number(match[3]) - 1)) / 4;
+    } else if (match[2] !== undefined) {
+      beat = Number(match[2]);
+    }
+  }
+  if (!Number.isFinite(bar) || bar < 1) return null;
+  if (!Number.isFinite(beat) || beat < 1) return null;
+  return ((bar - 1) * beatsPerBar() + (beat - 1)) * secondsPerBeat();
+}
+
+function parseSeconds(text) {
+  const cleaned = String(text || "").trim();
+  const match = cleaned.match(/^(\d+):(\d+(?:\.\d+)?)$/);
+  if (match) return Number(match[1]) * 60 + Number(match[2]);
+  const value = Number(cleaned);
+  return Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function parseGoto(unit, text) {
+  if (unit === "samples") {
+    const value = Number(String(text || "").replace(/[,，\s]/g, ""));
+    return Number.isFinite(value) && value >= 0 ? value / sampleRate() : null;
+  }
+  if (unit === "seconds") return parseSeconds(text);
+  return parseBars(text);
+}
+
+function formatGotoValue(unit, seconds) {
+  if (unit === "samples") return String(positionParts(seconds).samples);
+  if (unit === "seconds") return formatTimecode(seconds);
+  return formatBars(seconds, 3);
+}
+
+function updateGotoPreview() {
+  const preview = $("gotoPreview");
+  if (!preview) return;
+  const unit = $("gotoUnit").value;
+  const raw = $("gotoValue").value;
+  if (!String(raw || "").trim()) {
+    preview.textContent = "提示：小节.拍 17.3 / 时间 01:23.456 / 采样 3674880";
+    return;
+  }
+  const time = parseGoto(unit, raw);
+  if (time === null) {
+    preview.textContent = "无法识别，请输入例如 17.3 / 01:23.456 / 3674880";
+    return;
+  }
+  const parts = positionParts(time);
+  preview.textContent = `第 ${parts.bar} 小节第 ${parts.beat.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")} 拍 · ${formatTimecode(time)} · 采样 ${parts.samples}`;
+}
+
+function openGotoDialog() {
+  const dialog = $("gotoDialog");
+  if (!dialog) return;
+  const unit = $("gotoUnit");
+  unit.value = state.rulerUnit;
+  $("gotoValue").value = formatGotoValue(state.rulerUnit, state.playhead);
+  updateGotoPreview();
+  dialog.classList.remove("hidden");
+  const input = $("gotoValue");
+  input.focus();
+  input.select();
+}
+
+function applyGoto() {
+  const unit = $("gotoUnit").value;
+  const time = parseGoto(unit, $("gotoValue").value);
+  if (time === null) {
+    updateGotoPreview();
+    $("gotoPreview").textContent = "无法识别该位置";
+    return;
+  }
+  $("gotoDialog").classList.add("hidden");
+  seek(Math.max(0, time));
+}
+
+// 顶部时间位置：跟随时间轴当前单位，每段单击即可输入
 function updateTimecode() {
-  $("timecode").textContent = `${formatTimecode(state.playhead)} / ${formatTimecode(projectEnd())}`;
+  const el = $("timecode");
+  if (!el) return;
+  const current = Math.max(0, state.playhead);
+  const end = projectEnd();
+  const parts = positionParts(current);
+  const beatIndex = Math.floor(parts.beatFraction);
+  const sixteenth = Math.round((parts.beatFraction - beatIndex) * 4) % 4;
+  const totalMs = Math.round(current * 1000);
+  const minutes = Math.floor(totalMs / 60000);
+  const seconds = Math.floor((totalMs % 60000) / 1000);
+  const millis = totalMs % 1000;
+  const values = {
+    bar: String(parts.bar),
+    beat: String(Math.min(beatsPerBar(), beatIndex + 1)),
+    sixteenth: String(sixteenth),
+    min: String(minutes).padStart(2, "0"),
+    sec: String(seconds).padStart(2, "0"),
+    ms: String(millis).padStart(3, "0"),
+    samples: String(parts.samples),
+  };
+  for (const [key, text] of Object.entries(values)) {
+    const seg = el.querySelector(`[data-tc="${key}"]`);
+    if (seg && !seg.querySelector("input")) seg.textContent = text;
+  }
+  el.dataset.unit = state.rulerUnit;
+  el.title = `当前位置 ${formatBars(current, 2)} · ${formatTimecode(current)} · ${parts.samples} 采样\n总长 ${formatBars(end, 2)} · ${formatTimecode(end)}\n单击每一段直接输入；点空白处打开定位（Ctrl+G）`;
+  updateLyricsPreview();
+}
+
+function applyTimecodeSegment(key, num) {
+  const parts = positionParts(state.playhead);
+  const perBar = beatsPerBar();
+  const spb = secondsPerBeat();
+  let time = state.playhead;
+  if (key === "samples") {
+    time = Math.max(0, Math.round(num)) / sampleRate();
+  } else if (key === "bar") {
+    const bar = Math.max(1, Math.floor(num));
+    time = ((bar - 1) * perBar + parts.beatFraction) * spb;
+  } else if (key === "beat") {
+    const beat = Math.max(1, Math.min(perBar, num));
+    const fraction = parts.beatFraction - Math.floor(parts.beatFraction);
+    time = ((parts.bar - 1) * perBar + (beat - 1) + fraction) * spb;
+  } else if (key === "sixteenth") {
+    const n = Math.max(0, Math.min(3, Math.floor(num)));
+    const base = Math.floor(parts.beatFraction);
+    time = ((parts.bar - 1) * perBar + base + n / 4) * spb;
+  } else {
+    const totalMs = Math.round(Math.max(0, state.playhead) * 1000);
+    let minutes = Math.floor(totalMs / 60000);
+    let seconds = Math.floor((totalMs % 60000) / 1000);
+    let millis = totalMs % 1000;
+    if (key === "min") minutes = Math.max(0, Math.floor(num));
+    else if (key === "sec") seconds = Math.max(0, Math.min(59, Math.floor(num)));
+    else millis = Math.max(0, Math.min(999, Math.floor(num)));
+    time = minutes * 60 + seconds + millis / 1000;
+  }
+  seek(time);
+}
+
+function startTimecodeEdit(seg) {
+  if (!seg || seg.getAttribute("contenteditable") === "true") return;
+  const key = seg.dataset.tc;
+  startInlineRename(seg, seg.textContent.trim(), (raw) => {
+    const num = Number(String(raw).replace(/[^\d.-]/g, ""));
+    if (!Number.isFinite(num)) {
+      updateTimecode();
+      return;
+    }
+    applyTimecodeSegment(key, num);
+  });
 }
 
 function updatePlayButton() {
@@ -465,6 +868,7 @@ function updatePlayButton() {
 
 function draw() {
   timeline.draw();
+  updateLyricsPreview();
 }
 
 // ---------------------------------------------------------------------------
@@ -474,32 +878,19 @@ function draw() {
 async function syncProject(options = {}) {
   const data = await api.getProject();
   applyProject(data, options);
-  await loadPeaks();
 }
 
 function applyProject(data, options = {}) {
   const firstLoad = !state.project;
   const previousProjectId = state.project ? state.project.id : null;
-  const previousAssets = state.assetMap;
   const scrollLeft = scrollEl.scrollLeft;
   const zoom = state.pxPerSec;
   const origin = state.viewOrigin;
 
-  // 复用已下载的波形峰值，避免重复请求
-  for (const asset of data.assets) {
-    const old = previousAssets.get(asset.id);
-    if (old && old.peaks) {
-      asset.peaks = old.peaks;
-      asset.peaks_per_sec = old.peaks_per_sec
-        || (asset.duration > 0 ? asset.peaks.length / asset.duration : 300);
-    }
-  }
-
   state.project = data.project;
-  if (previousProjectId !== null && previousProjectId !== state.project.id) {
-    state.detailPeaks.clear();
-  }
   state.projects = data.projects || [];
+  // 后端下发的音频参数（EQ 频段、包络与增益范围）优先于本地默认值
+  applyAudioSpec(data.spec);
   state.activeProjectId = data.active_project_id || data.project.id;
   state.assets = data.assets;
   state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
@@ -524,6 +915,11 @@ function applyProject(data, options = {}) {
   const timeSigSelect = $("timeSigSelect");
   if (timeSigSelect && document.activeElement !== timeSigSelect) {
     timeSigSelect.value = state.timeSig;
+  }
+  const rateBadge = $("sampleRateBadge");
+  if (rateBadge) {
+    const rate = Number(project.sample_rate) || 48000;
+    rateBadge.textContent = `${(rate / 1000).toFixed(1).replace(/\.0$/, "")} kHz`;
   }
   $("btnSnap").classList.toggle("active", state.snapGrid);
 
@@ -567,30 +963,6 @@ function applyProject(data, options = {}) {
   scrollEl.scrollLeft = options.preserveView ? scrollLeft : 0;
   updateTimecode();
   updatePlayButton();
-  draw();
-  scheduleDetailPeaks();
-}
-
-async function loadPeaks() {
-  const used = new Set();
-  state.tracks.forEach((track) => {
-    track.clips.forEach((clip) => used.add(clip.asset_id));
-  });
-  const pending = state.assets.filter((asset) => !asset.peaks && used.has(asset.id));
-  if (!pending.length) return;
-  await Promise.all(pending.map(async (asset) => {
-    try {
-      const response = await fetch(asset.peaks_url);
-      if (!response.ok) return;
-      asset.peaks = await response.json();
-      // 旧素材是 300 点/秒，新素材是 600 点/秒，用实际长度反推，避免波形拉伸
-      asset.peaks_per_sec = asset.peaks.length && asset.duration > 0
-        ? asset.peaks.length / asset.duration
-        : 300;
-    } catch (error) {
-      // 峰值失败时保持占位，不影响其他功能
-    }
-  }));
   draw();
 }
 
@@ -661,7 +1033,7 @@ function renderAssets() {
     }
 
     const remix = group[0].remix;
-    const expanded = state.expandedAssets.has(asset.id);
+    const expanded = !state.collapsedAssets.has(asset.id);
     const stems = expanded ? `
       <div class="asset-stems">
         ${remix.stems.map((stem) => `
@@ -691,9 +1063,41 @@ function renderAssets() {
 function renderTrackHeaders() {
   const wrap = $("trackHeaders");
   const soloMode = state.tracks.some((track) => track.solo);
+  const trackIds = new Set(state.tracks.map((track) => track.id));
+  const lanes = (state.lyrics && Array.isArray(state.lyrics.lanes)) ? state.lyrics.lanes : [];
+  const displayLanes = lanes.length ? lanes : [newLyricLane("歌词", "original")];
+  const laneCount = displayLanes.length;
+
+  // 歌词轨和音频轨共用一套轨道头样式、编号与操作
+  const lyricRows = displayLanes.map((lane, laneIndex) => {
+    const active = laneIndex === state.activeLyricLane;
+    const color = LYRIC_TRACK_COLORS[lane.kind] || LYRIC_TRACK_COLORS.custom;
+    const kindLabel = LYRIC_LANE_KIND_NAMES[lane.kind] || "歌词";
+    return `
+    <div class="track-header lyric-track ${active ? "active" : ""}"
+         data-lyric-lane="${laneIndex}"
+         style="--track-color: ${color}">
+      <div class="th-head">
+        <span class="th-index">${String(laneIndex + 1).padStart(2, "0")}</span>
+        <span class="th-name" title="单击重命名">${escapeHtml(lane.name || "歌词")}</span>
+        <button class="th-eq" data-lyric-head-act="open" title="编辑歌词">词</button>
+      </div>
+      <div class="th-controls">
+        <button class="th-btn" data-lyric-head-act="up" title="上移歌词轨" ${laneIndex === 0 ? "disabled" : ""}>↑</button>
+        <button class="th-btn" data-lyric-head-act="down" title="下移歌词轨" ${laneIndex === laneCount - 1 ? "disabled" : ""}>↓</button>
+        <span class="th-kind">${escapeHtml(kindLabel)}</span>
+      </div>
+      <div class="th-meta">${(lane.lines || []).length} 句 · 歌词轨（不发声）</div>
+    </div>
+    `;
+  }).join("");
+
   const rows = state.tracks.map((track, index) => {
+    const isChild = Boolean(track.parent_id && trackIds.has(track.parent_id));
     const classes = [
       "track-header",
+      isChild ? "child" : "",
+      index === state.activeTrackIndex ? "active" : "",
       track.muted ? "muted" : "",
       track.solo ? "soloed" : "",
       soloMode && !track.solo ? "inactive" : "",
@@ -701,33 +1105,75 @@ function renderTrackHeaders() {
     return `
     <div class="${classes}" data-track="${track.id}" style="--track-color: ${TRACK_COLORS[index % TRACK_COLORS.length]}">
       <div class="th-head">
-        <span class="th-index">${String(index + 1).padStart(2, "0")}</span>
-        <span class="th-name" title="双击重命名">${escapeHtml(track.name)}</span>
+        <span class="th-index">${isChild ? "↳" : String(laneCount + index + 1).padStart(2, "0")}</span>
+        <span class="th-name" title="单击重命名">${escapeHtml(track.name)}</span>
         <button class="th-eq" data-act="eq" title="轨道均衡">e</button>
       </div>
       <div class="th-controls">
         <button class="th-btn ${track.muted ? "on" : ""}" data-act="mute" title="${track.muted ? "取消静音" : "静音"}">M</button>
         <button class="th-btn ${track.solo ? "on" : ""}" data-act="solo" title="${track.solo ? "取消独奏" : "独奏"}">S</button>
-        <input class="th-vol" type="range" min="0" max="1.5" step="0.01" value="${track.volume}" data-act="volume" title="音量">
+        <input class="th-vol" type="range" min="0" max="${AUDIO_SPEC.track_volume_range[1]}" step="0.01" value="${track.volume}" data-act="volume" title="音量">
+        <span class="th-vol-val" title="单击输入音量（0-${Math.round(AUDIO_SPEC.track_volume_range[1] * 100)}%）"><span class="vol-num">${Math.round((track.volume ?? 1) * 100)}</span><span class="vol-pct">%</span></span>
       </div>
       <div class="th-meta">${track.clips.length} 个片段</div>
     </div>
     `;
   }).join("");
-  const lanes = (state.lyrics && Array.isArray(state.lyrics.lanes)) ? state.lyrics.lanes : [];
-  const lyricRows = (lanes.length ? lanes : [newLyricLane("歌词", "original")])
-    .map((lane, laneIndex) => `
-      <div class="lyrics-head ${laneIndex === state.activeLyricLane ? "active" : ""}"
-           data-lyric-lane="${laneIndex}" title="点击编辑；双击重命名歌词轨">
-        <span class="lyrics-lane-name">${escapeHtml(lane.name || "歌词")}</span>
-        <span class="lyrics-lane-count">${(lane.lines || []).length} 句</span>
-        <button class="mini" data-lyric-head-action="open">编辑</button>
-      </div>
-    `).join("");
+
+  // innerHTML 会重置滚动位置，重建后恢复纵向滚动，保持与时间线对齐
+  const headerScrollTop = scrollEl.scrollTop;
   wrap.innerHTML = `
     <div class="headers-spacer"></div>
     ${lyricRows}
     ${rows}
+  `;
+  wrap.scrollTop = headerScrollTop;
+  updateLyricsPreview();
+}
+
+function isVocalStemClip(clip) {
+  if (!clip) return false;
+  const asset = state.assetMap.get(clip.asset_id);
+  if (asset && asset.stem_role === "vocals") return true;
+  const text = `${(asset && asset.name) || ""} ${clip.name || ""}`.toLowerCase();
+  return text.includes("人声") || text.includes("vocal");
+}
+
+function vocalSplitControlsHtml() {
+  const running = vocalSplitTask
+    && ["queued", "running", "cancelling"].includes(vocalSplitTask.status);
+  const uvrStatus = enginesStatus && enginesStatus.uvr;
+  const models = (uvrStatus && uvrStatus.vocal_split_models) || [
+    { id: "UVR_MDXNET_KARA_2.onnx", label: "MDX Karaoke 2 · 快（CPU）", cached: true },
+    { id: "mel_band_roformer_karaoke_gabox.ckpt", label: "Gabox Roformer · 质量最好", cached: false },
+    { id: "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt", label: "Viperx Roformer · 质量高", cached: false },
+  ];
+  if (!models.some((model) => model.id === vocalSplitModelId)) {
+    vocalSplitModelId = models.length ? models[0].id : "";
+  }
+  const options = models.map((model) => `
+    <option value="${escapeHtml(model.id)}" ${model.id === vocalSplitModelId ? "selected" : ""}>
+      ${escapeHtml(model.label)}${model.cached ? " · 已下载" : " · 首次下载"}
+    </option>
+  `).join("");
+  const selectedModel = models.find((model) => model.id === vocalSplitModelId) || models[0];
+  const modelHint = (selectedModel && selectedModel.desc)
+    || "选好模型后，把「人声」拆成「主唱 / 和声」两个推子；未下载的模型首次会自动下载。";
+  const progress = Math.round(((vocalSplitTask && vocalSplitTask.progress) || 0) * 100);
+  const stateText = vocalSplitTask ? (vocalSplitTask.message || "处理中…") : "";
+  return `
+    <div class="vocal-split-box">
+      <div class="vocal-split-row">
+        <select id="vocalSplitModel" ${running ? "disabled" : ""}>${options}</select>
+        ${running
+          ? '<button class="mini" id="btnCancelVocalSplit">取消</button>'
+          : '<button class="mini" id="btnSplitVocals">拆分人声</button>'}
+      </div>
+      ${running ? `
+        <div class="progress-bar"><div class="progress-fill" style="width:${progress}%"></div></div>
+        <div class="vocal-split-state">${escapeHtml(stateText)}</div>
+      ` : `<div class="remix-hint" id="vocalSplitHint">${escapeHtml(modelHint)}</div>`}
+    </div>
   `;
 }
 
@@ -751,18 +1197,38 @@ function renderInspector() {
         <div class="remix-row">
           <label>${escapeHtml(stem.label)}</label>
           <input type="range" min="0" max="200" step="1" value="${Math.round(gain * 100)}" data-stem="${stem.stem}">
-          <span class="remix-val">${Math.round(gain * 100)}%</span>
+          <span class="remix-val"><span class="vol-num">${Math.round(gain * 100)}</span><span class="vol-pct">%</span></span>
         </div>
       `;
     }).join("");
+    const hasVocalSplit = clip.remix.stems.some(
+      (stem) => stem.stem === "lead" || stem.stem === "backing",
+    );
+    const splitBox = hasVocalSplit ? "" : vocalSplitControlsHtml();
     remixHtml = `
       <div class="remix-section">
         <div class="remix-title">
           <span>再平衡 · 分轨音量</span>
-          <button class="mini" id="btnResetRemix">重置</button>
+          <div class="remix-title-actions">
+            <button class="mini" id="btnResetRemix">重置</button>
+          </div>
         </div>
         ${rows}
+        ${splitBox}
         <div class="remix-hint">释放推子后重新混合这一段，导出会使用同样的音量。</div>
+      </div>
+    `;
+  }
+
+  let vocalStemHtml = "";
+  if (!clip.remix && isVocalStemClip(clip)) {
+    vocalStemHtml = `
+      <div class="remix-section">
+        <div class="remix-title">
+          <span>人声再平衡 · 主唱 / 和声</span>
+        </div>
+        ${vocalSplitControlsHtml()}
+        <div class="remix-hint">这是分离出来的人声轨，拆分后会变成主唱 / 和声两个推子。</div>
       </div>
     `;
   }
@@ -784,7 +1250,7 @@ function renderInspector() {
       </div>
       <div class="field">
         <label>增益</label>
-        <input type="number" step="0.05" min="0" max="4" data-field="gain" value="${clip.gain.toFixed(2)}">
+        <input type="number" step="0.05" min="${AUDIO_SPEC.clip_gain_range[0]}" max="${AUDIO_SPEC.clip_gain_range[1]}" data-field="gain" value="${clip.gain.toFixed(2)}">
       </div>
     </div>
     <div class="field-row">
@@ -818,6 +1284,10 @@ function renderInspector() {
       </div>
     </div>
     <div class="hint">片段时长 ${formatDuration(length)} · 素材 ${asset ? formatDuration(asset.duration) : "-"}</div>
+    ${asset && (asset.stem_role || asset.origin)
+      ? `<div class="hint">分轨属性：${escapeHtml(asset.stem_role || "—")} · 来源 ${escapeHtml(asset.origin || "—")}</div>`
+      : ""}
+    ${vocalStemHtml}
     ${remixHtml}
   `;
 
@@ -866,6 +1336,12 @@ function renderInspector() {
       box.querySelectorAll("input[data-stem]").forEach((input) => {
         gains[input.dataset.stem] = Number(input.value) / 100;
       });
+      const current = clip.remix.gains || {};
+      const changed = Object.keys(gains).some(
+        (key) => Math.abs((gains[key] ?? 1) - (current[key] ?? 1)) > 0.001,
+      );
+      // 推子没变化就不重复渲染混音
+      if (!changed) return;
       busy = true;
       setStatus("正在重新混合这一段…");
       try {
@@ -883,9 +1359,26 @@ function renderInspector() {
     box.querySelectorAll("input[data-stem]").forEach((input) => {
       input.addEventListener("input", () => {
         const value = input.closest(".remix-row").querySelector(".remix-val");
-        if (value) value.textContent = `${input.value}%`;
+        setVolumeText(value, input.value);
       });
       input.addEventListener("change", applyRemix);
+    });
+
+    // 单击右侧百分比可直接输入推子的精确值（0-200%）
+    box.querySelectorAll(".remix-val").forEach((element) => {
+      element.classList.add("editable");
+      element.addEventListener("click", () => {
+        const row = element.closest(".remix-row");
+        const slider = row ? row.querySelector("input[data-stem]") : null;
+        if (!slider) return;
+        const numEl = element.querySelector(".vol-num") || element;
+        startInlineNumber(numEl, slider.value, (num) => {
+          const value = clamp(Math.round(num), 0, 200);
+          slider.value = value;
+          numEl.textContent = String(value);
+          applyRemix();
+        });
+      });
     });
 
     const reset = $("btnResetRemix");
@@ -894,11 +1387,48 @@ function renderInspector() {
         box.querySelectorAll("input[data-stem]").forEach((input) => {
           input.value = 100;
           const value = input.closest(".remix-row").querySelector(".remix-val");
-          if (value) value.textContent = "100%";
+          setVolumeText(value, 100);
         });
         applyRemix();
       });
     }
+
+  }
+
+  const splitModelSelect = $("vocalSplitModel");
+  if (splitModelSelect) {
+    splitModelSelect.addEventListener("change", (event) => {
+      vocalSplitModelId = event.target.value;
+      const hint = $("vocalSplitHint");
+      if (hint) {
+        const uvr = enginesStatus && enginesStatus.uvr;
+        const models = (uvr && uvr.vocal_split_models) || [];
+        const model = models.find((item) => item.id === vocalSplitModelId);
+        if (model && model.desc) hint.textContent = model.desc;
+      }
+    });
+  }
+  const splitVocals = $("btnSplitVocals");
+  if (splitVocals) {
+    splitVocals.addEventListener("click", () => {
+      const uvr = enginesStatus && enginesStatus.uvr;
+      if (uvr && uvr.available === false) {
+        setStatus("UVR 未就绪，无法拆分主唱 / 和声", "warn");
+        return;
+      }
+      const model = ((uvr && uvr.vocal_split_models) || [])
+        .find((item) => item.id === vocalSplitModelId);
+      if (model && model.engine === "roformer" && uvr && uvr.cuda === false) {
+        if (!window.confirm(
+          "当前 UVR 运行环境是 CPU 版 torch，Roformer 拆分可能非常慢。\n仍要继续吗？",
+        )) return;
+      }
+      startVocalSplit(clip.id, vocalSplitModelId);
+    });
+  }
+  const cancelVocalSplit = $("btnCancelVocalSplit");
+  if (cancelVocalSplit) {
+    cancelVocalSplit.addEventListener("click", () => cancelVocalSplitTask());
   }
 
   renderSidePanelIfVisible();
@@ -1070,7 +1600,7 @@ function renderProcessor() {
     <div class="fx-rack-head">
       <span>效果机架</span>
       <div class="fx-head-actions">
-        <button id="btnSaveFavorite" class="mini" title="把当前效果链保存为收藏">收藏</button>
+        <button id="btnSaveFavorite" class="mini" title="把当前效果链保存为收藏"><i class="ui-icon icon-star"></i>收藏</button>
         <button id="btnAddFx" class="mini">+ 添加效果</button>
       </div>
     </div>
@@ -1078,7 +1608,7 @@ function renderProcessor() {
       <div class="fx-favorites">
         ${favorites.map((fav) => `
           <div class="fx-favorite">
-            <button class="fx-fav-load" data-fav-load="${fav.id}" title="载入此收藏">${escapeHtml(fav.name)}</button>
+            <button class="fx-fav-load" data-fav-load="${fav.id}" title="载入此收藏"><i class="ui-icon icon-star"></i>${escapeHtml(fav.name)}</button>
             <button class="fx-fav-remove" data-fav-remove="${fav.id}" title="删除收藏">×</button>
           </div>
         `).join("")}
@@ -1216,7 +1746,11 @@ async function applyProcess() {
       setStatus(`处理完成：${result.asset.name}（${result.elapsed}s）`, "ok");
     } else {
       const ids = clips.map((clip) => clip.id);
-      const result = await api.processBatch(ids, steps);
+      const { task_id: taskId } = await api.processBatch(ids, steps);
+      const result = await waitForTask(taskId, (task) => {
+        const pct = Math.round((task.progress || 0) * 100);
+        setStatus(`${task.message || "批量处理中…"} · ${pct}%`);
+      });
       setSelection(ids, ids[0]);
       await refreshAfterEdit();
       const okCount = result.results.length;
@@ -1598,7 +2132,13 @@ document.querySelectorAll(".panel-head.tabs .tab").forEach((tab) => {
     if (target === "process") renderProcessor();
     if (target === "diagnose") renderDiagnoser();
     if (target === "analyze") renderAnalyzer();
-    if (target === "separate") renderSeparatePanel();
+    if (target === "separate") {
+      renderSeparatePanel();
+      // 每次打开分轨面板都重新检测一次，确保“已缓存 / 首次下载”提示是最新的
+      ensureEngines(true).then(() => {
+        if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
+      }).catch(() => {});
+    }
     if (target === "mixer") renderMixer();
     else stopMixerMeters();
   });
@@ -1685,9 +2225,10 @@ function updateEngineList() {
     uvrItem.querySelector(".dot").classList.toggle("ok", Boolean(uvr.available));
     const stateEl = uvrItem.querySelector(".engine-state");
     stateEl.classList.toggle("ok", Boolean(uvr.available));
-    stateEl.textContent = uvr.available ? "就绪" : "可选";
+    const uvrGpu = Boolean(uvr.cuda || uvr.onnx_cuda);
+    stateEl.textContent = uvr.available ? (uvrGpu ? "GPU 就绪" : "就绪") : "可选";
     uvrItem.querySelector(".engine-desc").textContent = uvr.available
-      ? `MDX · RoFormer${uvr.version ? ` · ${uvr.version}` : ""}`
+      ? `MDX · RoFormer${uvr.version ? ` · ${uvr.version}` : ""}${uvrGpu ? " · GPU" : " · CPU"}`
       : (uvr.error || "MDX · VR · RoFormer");
   }
 }
@@ -1705,13 +2246,20 @@ function updateTaskUI() {
   const message = $("taskMessage");
   const log = $("taskLog");
   if (fill) fill.style.width = `${Math.round((separationTask.progress || 0) * 100)}%`;
-  const labels = { queued: "排队中", running: "分离中", done: "完成", error: "失败" };
+  const labels = {
+    queued: "排队中",
+    running: "分离中",
+    cancelling: "取消中",
+    cancelled: "已取消",
+    done: "完成",
+    error: "失败",
+  };
   if (message) {
     message.textContent = `${labels[separationTask.status] || separationTask.status} · ${separationTask.message || ""}`;
   }
   if (log) log.textContent = separationTask.log || "等待分离输出…";
 
-  const running = separationTask.status === "queued" || separationTask.status === "running";
+  const running = ["queued", "running", "cancelling"].includes(separationTask.status);
   const button = $("btnSeparate");
   if (button) {
     const ready = enginesStatus && enginesStatus[
@@ -1745,7 +2293,7 @@ function renderSeparatePanel() {
   const demucs = enginesStatus.demucs || {};
   const uvr = enginesStatus.uvr || {};
   const running = separationTask
-    && (separationTask.status === "queued" || separationTask.status === "running");
+    && ["queued", "running", "cancelling"].includes(separationTask.status);
   const engineId = separationOptions.engine === "uvr" ? "uvr" : "demucs";
   const engine = engineId === "uvr" ? uvr : demucs;
   const models = engine.models || [];
@@ -1753,13 +2301,30 @@ function renderSeparatePanel() {
     separationOptions.model = models.length ? models[0].id : "";
   }
   if (engineId === "demucs" && !demucs.cuda) separationOptions.device = "cpu";
-  if (engineId === "uvr") separationOptions.device = "cpu";
+  // UVR 的 .onnx 走 onnxruntime，.ckpt 走 torch，任一加速链可用就允许选 GPU
+  const uvrCuda = Boolean(uvr.cuda || uvr.onnx_cuda);
+  const engineCuda = engineId === "uvr" ? uvrCuda : Boolean(demucs.cuda);
+  if (!engineCuda) separationOptions.device = "cpu";
 
-  const deviceOptions = engineId === "uvr"
-    ? [["cpu", "CPU"]]
-    : (demucs.cuda
-      ? [["cuda", "CUDA · GPU"], ["cpu", "CPU"]]
-      : [["cpu", "CPU"]]);
+  const deviceOptions = engineCuda
+    ? [["cuda", "CUDA · GPU"], ["cpu", "CPU"]]
+    : [["cpu", "CPU"]];
+
+  const modelInfo = models.find((item) => item.id === separationOptions.model);
+  // 模型简介来自后端预置，按“常用 → 实验”排序；这里再补充缓存状态
+  const modelDesc = (modelInfo && modelInfo.desc) || "";
+  const reusedFrom = (modelInfo && modelInfo.reused_from) || "";
+  const cacheHint = reusedFrom
+    ? `复用本地已有模型：${reusedFrom}`
+    : (modelInfo && modelInfo.cached
+      ? "模型已在本地缓存，本次直接加载，不会重复下载。"
+      : "首次使用会下载模型，之后复用本地缓存。");
+  const extraHint = separationOptions.model === "htdemucs_ft"
+    ? "进度条显示 4 个模型合并后的总进度。"
+    : "";
+  const modelHint = [modelDesc || "选择模型后这里会显示用途与速度说明。", cacheHint, extraHint]
+    .filter(Boolean)
+    .join(" ");
 
   box.innerHTML = `
     <div class="field">
@@ -1784,10 +2349,12 @@ function renderSeparatePanel() {
       <select id="sepModel" ${running ? "disabled" : ""}>
         ${models.map((model) => `<option value="${model.id}" ${model.id === separationOptions.model ? "selected" : ""}>${escapeHtml(model.label)}${model.cached ? "" : "（首次需下载）"}</option>`).join("")}
       </select>
+      <button id="btnScanModels" class="mini" ${running ? "disabled" : ""} title="重新扫描 Demucs / UVR 的常见模型目录">重新扫描本地模型</button>
     </div>
+    <div class="op-desc">${escapeHtml(modelHint)}</div>
     <div class="field">
       <label>设备</label>
-      <select id="sepDevice" ${running || engineId === "uvr" ? "disabled" : ""}>
+      <select id="sepDevice" ${running || !engineCuda ? "disabled" : ""}>
         ${deviceOptions.map(([value, label]) => `<option value="${value}" ${value === separationOptions.device ? "selected" : ""}>${label}</option>`).join("")}
       </select>
     </div>
@@ -1796,7 +2363,10 @@ function renderSeparatePanel() {
         <input type="checkbox" id="sepPlace" ${separationOptions.place ? "checked" : ""} ${running ? "disabled" : ""}>
         分离后自动放到空轨道
       </label>` : ""}
-    <button id="btnSeparate" class="primary block" ${!engine.available || running ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
+    <div class="separate-actions">
+      <button id="btnSeparate" class="primary block" ${!engine.available || running ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
+      ${running ? '<button id="btnCancelSeparate" class="block danger-outline">取消任务</button>' : ""}
+    </div>
     ${engine.available ? "" : `<div class="task-message error">${escapeHtml(engine.error || "当前引擎未就绪")}</div>`}
     <div class="task-box ${separationTask ? "" : "hidden"}" id="taskBox">
       <div class="progress-bar"><div class="progress-fill" id="taskFill"></div></div>
@@ -1817,6 +2387,30 @@ function renderSeparatePanel() {
   if (modelSelect) {
     modelSelect.addEventListener("change", (event) => {
       separationOptions.model = event.target.value;
+      renderSeparatePanel();
+    });
+  }
+  const scanModelsButton = $("btnScanModels");
+  if (scanModelsButton) {
+    scanModelsButton.addEventListener("click", async () => {
+      scanModelsButton.disabled = true;
+      scanModelsButton.textContent = "扫描中…";
+      try {
+        await api.scanModels();
+        enginesStatus = await api.getEngines(true);
+        updateEngineList();
+        renderSeparatePanel();
+        setStatus("已更新本地模型索引", "ok");
+      } catch (error) {
+        scanModelsButton.disabled = false;
+        scanModelsButton.textContent = "重新扫描本地模型";
+        setStatus(
+          error.status === 404
+            ? "后端服务还是旧版本，请重启 start.bat 后再扫描"
+            : `扫描失败：${error.message}`,
+          "error",
+        );
+      }
     });
   }
   const deviceSelect = $("sepDevice");
@@ -1840,6 +2434,8 @@ function renderSeparatePanel() {
   }
   const button = $("btnSeparate");
   if (button) button.addEventListener("click", startSeparation);
+  const cancelButton = $("btnCancelSeparate");
+  if (cancelButton) cancelButton.addEventListener("click", cancelSeparation);
 
   updateTaskUI();
 }
@@ -1888,6 +2484,16 @@ async function startSeparation() {
   }
 }
 
+async function cancelSeparation() {
+  if (!separationTask) return;
+  try {
+    await api.cancelTask(separationTask.id);
+    setStatus("正在取消分离任务…", "warn");
+  } catch (error) {
+    setStatus(`取消失败：${error.message}`, "error");
+  }
+}
+
 function pollSeparation() {
   clearTimeout(separationTimer);
   const tick = async () => {
@@ -1901,15 +2507,32 @@ function pollSeparation() {
         const count = task.result && task.result.assets ? task.result.assets.length : 0;
         const placed = task.result ? task.result.placed : 0;
         const mode = task.result ? task.result.mode : "tracks";
+        const cached = Boolean(task.result && task.result.cached);
         await refreshAfterEdit();
+        await ensureEngines(true).catch(() => {});
         renderSeparatePanel();
         if (mode === "remix") {
           const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
           if (inspectTab) inspectTab.click();
-          setStatus("分离完成：已生成原地再平衡片段，在检查器里调节各轨音量", "ok");
+          setStatus(
+            cached
+              ? "已复用上次分离结果，没有重复处理"
+              : "分离完成：已生成原地再平衡片段，在检查器里调节各轨音量",
+            "ok",
+          );
         } else {
-          setStatus(`分离完成：新增 ${count} 条音轨${placed ? `，已放入 ${placed} 条轨道` : ""}`, "ok");
+          setStatus(
+            cached
+              ? `已复用上次分离结果，放入 ${placed} 条轨道`
+              : `分离完成：新增 ${count} 条音轨${placed ? `，已放入 ${placed} 条轨道` : ""}`,
+            "ok",
+          );
         }
+        return;
+      }
+      if (task.status === "cancelled") {
+        setStatus("分离任务已取消", "warn");
+        renderSeparatePanel();
         return;
       }
       if (task.status === "error") {
@@ -1921,6 +2544,72 @@ function pollSeparation() {
     } catch (error) {
       setStatus(`任务状态获取失败：${error.message}`, "error");
       separationTimer = setTimeout(tick, 1800);
+    }
+  };
+  tick();
+}
+
+// 人声二级拆分：主唱 / 和声，结果直接并入原再平衡推子
+async function startVocalSplit(clipId, model) {
+  try {
+    setStatus("正在启动人声拆分…");
+    const result = await api.splitVocals(clipId, model);
+    vocalSplitTask = {
+      id: result.task_id,
+      status: "queued",
+      message: "排队中…",
+    };
+    renderInspector();
+    pollVocalSplit();
+  } catch (error) {
+    setStatus(`人声拆分失败：${error.message}`, "error");
+  }
+}
+
+async function cancelVocalSplitTask() {
+  if (!vocalSplitTask) return;
+  try {
+    await api.cancelTask(vocalSplitTask.id);
+    setStatus("正在取消人声拆分…", "warn");
+  } catch (error) {
+    setStatus(`取消失败：${error.message}`, "error");
+  }
+}
+
+function pollVocalSplit() {
+  clearTimeout(vocalSplitTimer);
+  const tick = async () => {
+    if (!vocalSplitTask) return;
+    try {
+      const task = await api.getTask(vocalSplitTask.id);
+      vocalSplitTask = task;
+      if (task.status === "done") {
+        vocalSplitTask = null;
+        await refreshAfterEdit();
+        await ensureEngines(true).catch(() => {});
+        const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
+        if (inspectTab) inspectTab.click();
+        setStatus("主唱 / 和声拆分完成，现在可以在再平衡里分别调节", "ok");
+        return;
+      }
+      if (task.status === "cancelled") {
+        vocalSplitTask = null;
+        setStatus("人声拆分已取消", "warn");
+        renderInspector();
+        return;
+      }
+      if (task.status === "error") {
+        vocalSplitTask = null;
+        setStatus(`人声拆分失败：${task.message}`, "error");
+        renderInspector();
+        return;
+      }
+      setStatus(`人声拆分：${task.message || "处理中…"}`);
+      renderInspector();
+      vocalSplitTimer = setTimeout(tick, 900);
+    } catch (error) {
+      setStatus(`人声拆分状态获取失败：${error.message}`, "error");
+      vocalSplitTimer = setTimeout(tick, 1800);
     }
   };
   tick();
@@ -1947,6 +2636,8 @@ function updateHeaderVolume(track) {
   if (!header) return;
   const slider = header.querySelector('input[data-act="volume"]');
   if (slider) slider.value = track.volume;
+  const label = header.querySelector(".th-vol-val");
+  setVolumeText(label, Math.round((track.volume ?? 1) * 100));
 }
 
 function updateHeaderState(track) {
@@ -1964,7 +2655,7 @@ function updateMixerFader(track) {
   const fader = strip.querySelector(".mixer-fader");
   const value = strip.querySelector(".mixer-value");
   if (fader) fader.value = Math.round(track.volume * 100);
-  if (value) value.textContent = `${Math.round(track.volume * 100)}%`;
+  setVolumeText(value, Math.round(track.volume * 100));
 }
 
 function updateMixerDimming() {
@@ -2034,8 +2725,8 @@ function renderMixer() {
             <button class="th-btn ${track.muted ? "on" : ""}" data-mix="mute" title="静音">M</button>
           </div>
           <div class="mixer-slider-row">
-            <input class="mixer-fader" type="range" min="0" max="150" step="1" value="${volume}" data-mix="volume">
-            <span class="mixer-value">${volume}%</span>
+            <input class="mixer-fader" type="range" min="0" max="${Math.round(AUDIO_SPEC.track_volume_range[1] * 100)}" step="1" value="${volume}" data-mix="volume">
+            <span class="mixer-value"><span class="vol-num">${volume}</span><span class="vol-pct">%</span></span>
           </div>
           <div class="mixer-meter"><div class="mixer-meter-fill" data-meter="${track.id}"></div></div>
         </div>
@@ -2050,7 +2741,7 @@ function renderMixer() {
       if (!track) return;
       track.volume = Number(input.value) / 100;
       const value = strip.querySelector(".mixer-value");
-      if (value) value.textContent = `${input.value}%`;
+      setVolumeText(value, input.value);
       updateHeaderVolume(track);
       player.applyMix(state);
       clearTimeout(mixerSaveTimer);
@@ -2062,6 +2753,33 @@ function renderMixer() {
           setStatus(`音量保存失败：${error.message}`, "error");
         }
       }, 180);
+    });
+  });
+
+  // 单击右侧百分比可直接输入精确音量
+  box.querySelectorAll(".mixer-value").forEach((element) => {
+    element.classList.add("editable");
+    element.addEventListener("click", () => {
+      const strip = element.closest(".mixer-strip");
+      const track = state.tracks.find((item) => item.id === strip.dataset.track);
+      if (!track) return;
+      const numEl = element.querySelector(".vol-num") || element;
+      startInlineNumber(numEl, String(Math.round((track.volume ?? 1) * 100)), async (num) => {
+        const maxPercent = Math.round(AUDIO_SPEC.track_volume_range[1] * 100);
+        const volume = clamp(num, 0, maxPercent) / 100;
+        track.volume = volume;
+        numEl.textContent = String(Math.round(volume * 100));
+        const fader = strip.querySelector(".mixer-fader");
+        if (fader) fader.value = Math.round(volume * 100);
+        updateHeaderVolume(track);
+        player.applyMix(state);
+        refreshRenderCommand();
+        try {
+          await api.patchTrack(track.id, { volume });
+        } catch (error) {
+          setStatus(`音量保存失败：${error.message}`, "error");
+        }
+      });
     });
   });
 
@@ -2120,6 +2838,18 @@ async function resetMixer() {
 // 播放控制
 // ---------------------------------------------------------------------------
 
+function reportSkippedPlaybackClips(result) {
+  const skipped = result?.skippedClips || [];
+  if (!skipped.length) return;
+  const names = [...new Set(skipped.map((clip) => clip.name))];
+  const shown = names.slice(0, 3).join("、");
+  const remaining = names.length > 3 ? `，另有 ${names.length - 3} 段` : "";
+  setStatus(
+    `有 ${skipped.length} 段素材无法读取，已静音跳过：${shown}${remaining}。其余片段继续播放。`,
+    "warn",
+  );
+}
+
 async function togglePlay() {
   const end = projectEnd();
   if (end <= 0) {
@@ -2138,8 +2868,9 @@ async function togglePlay() {
 
   try {
     if (state.playhead >= end - 0.01) state.playhead = 0;
-    await player.play(state.playhead, state);
+    const result = await player.play(state.playhead, state);
     updatePlayButton();
+    reportSkippedPlaybackClips(result);
     startTick();
   } catch (error) {
     setStatus(`播放失败：${error.message}`, "error");
@@ -2165,7 +2896,10 @@ function startTick() {
       if (state.loop && end > 0) {
         state.playhead = 0;
         player.play(0, state)
-          .then(startTick)
+          .then((result) => {
+            reportSkippedPlaybackClips(result);
+            startTick();
+          })
           .catch((error) => setStatus(`循环播放失败：${error.message}`, "error"));
         return;
       }
@@ -2178,23 +2912,17 @@ function startTick() {
     }
 
     updateTimecode();
-    draw();
+    // 先滚动/必要时重设虚拟窗口，再绘制，避免画布被清空后短暂黑屏
     autoScroll();
+    draw();
     requestAnimationFrame(run);
   };
   requestAnimationFrame(run);
 }
 
 function autoScroll() {
+  // 统一交给 ensureTimeVisible：它使用视口坐标，避免与 scrollLeft 混用导致抖动/黑屏
   ensureTimeVisible(state.playhead);
-  const x = timeline.timeToX(state.playhead);
-  const left = scrollEl.scrollLeft;
-  const right = left + scrollEl.clientWidth;
-  if (x > right - 24) {
-    scrollEl.scrollLeft = Math.max(0, x - scrollEl.clientWidth * 0.6);
-  } else if (x < left) {
-    scrollEl.scrollLeft = Math.max(0, x - 24);
-  }
 }
 
 async function seek(seconds) {
@@ -2203,7 +2931,8 @@ async function seek(seconds) {
   draw();
   if (player.playing) {
     try {
-      await player.play(state.playhead, state);
+      const result = await player.play(state.playhead, state);
+      reportSkippedPlaybackClips(result);
       startTick();
     } catch (error) {
       setStatus(`定位失败：${error.message}`, "error");
@@ -2234,8 +2963,9 @@ async function resumePlayback(position) {
   }
   state.playhead = Math.min(position, Math.max(0, end - 0.01));
   try {
-    await player.play(state.playhead, state);
+    const result = await player.play(state.playhead, state);
     updatePlayButton();
+    reportSkippedPlaybackClips(result);
     startTick();
     updateTimecode();
     draw();
@@ -2276,6 +3006,45 @@ async function deleteSelected() {
     clearSelection();
     await refreshAfterEdit();
     setStatus(`已删除 ${clips.length} 个片段`);
+  } catch (error) {
+    setStatus(`删除失败：${error.message}`, "error");
+  }
+}
+
+// 一次性删除当前选中的音频片段和歌词块
+async function deleteAllSelected() {
+  const clips = selectedClips();
+  const lyricItems = selectedLyricItems();
+  if (!clips.length && !lyricItems.length) {
+    setStatus("先选中片段或歌词", "warn");
+    return;
+  }
+  try {
+    if (lyricItems.length) {
+      const grouped = new Map();
+      for (const item of lyricItems) {
+        if (!grouped.has(item.lane)) grouped.set(item.lane, []);
+        grouped.get(item.lane).push(item.index);
+      }
+      for (const [laneIndex, indexes] of grouped) {
+        const lane = state.lyrics.lanes[laneIndex];
+        if (!lane) continue;
+        indexes.sort((a, b) => b - a).forEach((index) => lane.lines.splice(index, 1));
+      }
+      clearLyricSelection();
+      if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+      renderTrackHeaders();
+      // 先保存歌词，避免随后的项目同步把已删除歌词又拉回来
+      await persistLyrics();
+    }
+    if (clips.length) {
+      await Promise.all(clips.map((clip) => api.deleteClip(clip.id)));
+      clearSelection();
+      await refreshAfterEdit();
+    } else {
+      draw();
+    }
+    setStatus(`已删除 ${clips.length} 个片段、${lyricItems.length} 句歌词`);
   } catch (error) {
     setStatus(`删除失败：${error.message}`, "error");
   }
@@ -2641,20 +3410,128 @@ async function uploadFiles(files) {
   setStatus(`已导入 ${audioFiles.length} 个文件并放入轨道`);
 }
 
+const EXPORT_FORMATS = {
+  wav: { label: "WAV", ext: "wav", lyrics: false, lossless: true },
+  flac: { label: "FLAC", ext: "flac", lyrics: true, lossless: true },
+  mp3: { label: "MP3", ext: "mp3", lyrics: true, lossless: false },
+  m4a: { label: "M4A (AAC)", ext: "m4a", lyrics: true, lossless: false },
+  ogg: { label: "OGG (Vorbis)", ext: "ogg", lyrics: true, lossless: false },
+};
+
+function openExportDialog() {
+  if (!projectEnd()) {
+    setStatus("时间线为空，无法导出", "warn");
+    return;
+  }
+  const project = state.project || {};
+  $("exportFormat").value = "wav";
+  const rateSelect = $("exportSampleRate");
+  const projectRate = String(project.sample_rate || 48000);
+  rateSelect.value = [...rateSelect.options].some((item) => item.value === projectRate)
+    ? projectRate
+    : "48000";
+  $("exportChannels").value = String(project.channels === 1 ? 1 : 2);
+  $("exportBitDepth").value = String(project.bit_depth === 24 ? 24 : (project.bit_depth === 32 ? 32 : 16));
+  $("exportBitrate").value = "320";
+  $("exportFilename").value = "";
+  $("exportEmbedLyrics").checked = true;
+  $("exportLyricsFile").checked = false;
+  $("exportLyricsFormat").value = state.lyrics.export_format || "lrc";
+  $("exportResult").innerHTML = "";
+  updateExportForm();
+  $("exportDialog").classList.remove("hidden");
+}
+
+function exportHasLyrics() {
+  const lyrics = state.lyrics || {};
+  if (Array.isArray(lyrics.lines) && lyrics.lines.length) return true;
+  return (lyrics.lanes || []).some((lane) => (lane.lines || []).length);
+}
+
+function updateExportForm() {
+  const fmt = $("exportFormat").value;
+  const spec = EXPORT_FORMATS[fmt] || EXPORT_FORMATS.wav;
+  $("exportDepthField").style.display = spec.lossless ? "" : "none";
+  $("exportBitrateField").style.display = spec.lossless ? "none" : "";
+
+  const depth32 = $("exportBitDepth").querySelector('option[value="32"]');
+  if (depth32) depth32.disabled = fmt === "flac";
+  if (fmt === "flac" && $("exportBitDepth").value === "32") {
+    $("exportBitDepth").value = "24";
+  }
+
+  const hasLyrics = exportHasLyrics();
+  const embed = $("exportEmbedLyrics");
+  const lyricsFile = $("exportLyricsFile");
+  embed.disabled = !spec.lyrics || !hasLyrics;
+  lyricsFile.disabled = !hasLyrics;
+  if (!spec.lyrics || !hasLyrics) embed.checked = false;
+  if (!hasLyrics) lyricsFile.checked = false;
+
+  if (!hasLyrics) {
+    $("exportLyricsNote").textContent = "当前工程还没有歌词；可以先在「歌词」面板导入或编辑。";
+  } else if (spec.lyrics) {
+    $("exportLyricsNote").textContent = "MP3 / M4A / FLAC / OGG 会把当前歌词写入音频标签；WAV 不支持内嵌歌词。";
+  } else {
+    $("exportLyricsNote").textContent = "WAV 不支持内嵌歌词。可以勾选「同时导出歌词文件」，或改用 FLAC / MP3 / M4A / OGG。";
+  }
+
+  $("exportLyricsFormatField").style.display = lyricsFile.checked ? "" : "none";
+
+  const rateText = $("exportSampleRate").selectedOptions[0]
+    ? $("exportSampleRate").selectedOptions[0].textContent
+    : "";
+  $("exportSummary").textContent = `时长 ${formatDuration(projectEnd())} · ${spec.label} · ${rateText} · ${$("exportChannels").value === "1" ? "单声道" : "立体声"}`;
+}
+
 async function exportProject() {
   if (!projectEnd()) {
     setStatus("时间线为空，无法导出", "warn");
     return;
   }
-  const button = $("btnExport");
+  const options = {
+    format: $("exportFormat").value,
+    sample_rate: Number($("exportSampleRate").value),
+    channels: Number($("exportChannels").value),
+    bit_depth: Number($("exportBitDepth").value),
+    bitrate: Number($("exportBitrate").value),
+    filename: $("exportFilename").value.trim(),
+    embed_lyrics: $("exportEmbedLyrics").checked,
+    export_lyrics: $("exportLyricsFile").checked,
+    lyrics_format: $("exportLyricsFormat").value,
+  };
+  const button = $("btnExportStart");
+  const resultBox = $("exportResult");
   button.disabled = true;
-  setStatus("正在渲染…");
+  resultBox.innerHTML = '<div class="op-desc">正在准备导出…</div>';
+  setStatus("正在渲染导出…");
   try {
-    const result = await api.exportProject();
+    const { task_id: taskId } = await api.exportProject(options);
+    const result = await waitForTask(taskId, (task) => {
+      const pct = Math.round((task.progress || 0) * 100);
+      resultBox.innerHTML = `<div class="op-desc">${escapeHtml(task.message || "正在渲染…")} · ${pct}%</div>`;
+      setStatus(task.message || "正在渲染导出…");
+    });
     setStatus(`导出完成，用时 ${result.elapsed}s`, "ok");
+    const links = [
+      `<a href="${result.url}" download>下载 ${escapeHtml(result.file)}</a>`,
+    ];
+    if (result.lyrics_file && result.lyrics_url) {
+      links.push(
+        `<a href="${result.lyrics_url}" download>下载歌词 ${escapeHtml(result.lyrics_file)}</a>`
+      );
+    }
+    const lyricState = result.lyrics_embedded
+      ? "已嵌入歌词"
+      : (result.lyrics_supported ? "未嵌入歌词" : "该格式不支持内嵌歌词");
+    resultBox.innerHTML = `
+      <div class="export-done">${links.join("")}</div>
+      <div class="op-desc">${lyricState}${result.lyrics_file ? " · 已导出歌词文件" : ""}</div>
+    `;
     $("outputSlot").innerHTML = `<a href="${result.url}" download>下载 ${escapeHtml(result.file)}</a>`;
   } catch (error) {
     setStatus(`导出失败：${error.message}`, "error");
+    resultBox.innerHTML = `<div class="task-message error">${escapeHtml(error.message)}</div>`;
   } finally {
     button.disabled = false;
   }
@@ -2673,6 +3550,7 @@ function setRulerUnit(unit) {
     // 隐私模式等场景下忽略持久化失败
   }
   draw();
+  updateTimecode();
   setStatus(`时间轴单位：${RULER_UNIT_LABELS[unit]}`);
 }
 
@@ -2730,7 +3608,6 @@ function setZoom(nextPxPerSec, anchorTime = state.playhead) {
     Math.max(0, span * px - scrollEl.clientWidth),
   );
   draw();
-  scheduleDetailPeaks();
 }
 
 function fitView() {
@@ -2739,73 +3616,6 @@ function fitView() {
   timeline.layout();
   scrollEl.scrollLeft = 0;
   draw();
-  scheduleDetailPeaks();
-}
-
-// ---------------------------------------------------------------------------
-// 高倍缩放：按可见窗口取原始采样峰值
-// ---------------------------------------------------------------------------
-
-let detailTimer = null;
-let detailGeneration = 0;
-
-function scheduleDetailPeaks() {
-  clearTimeout(detailTimer);
-  detailTimer = setTimeout(loadDetailPeaks, 180);
-}
-
-async function loadDetailPeaks() {
-  const px = state.pxPerSec;
-  if (px < 2400) {
-    if (state.detailPeaks.size) {
-      state.detailPeaks.clear();
-      draw();
-    }
-    return;
-  }
-  const start = timeline.xToTime(0);
-  const end = timeline.xToTime(scrollEl.clientWidth);
-  const pad = Math.max(0.01, (end - start) * 0.2);
-  const t0 = Math.max(0, start - pad);
-  const t1 = end + pad;
-  const ids = new Set();
-  for (const track of state.tracks) {
-    for (const clip of track.clips) {
-      if (clip.start + (clip.src_out - clip.src_in) < t0 || clip.start > t1) continue;
-      ids.add(clip.asset_id);
-      if (ids.size >= 6) break;
-    }
-  }
-  const generation = ++detailGeneration;
-  const targets = [];
-  for (const id of ids) {
-    const entry = state.detailPeaks.get(id);
-    const covered = entry
-      && entry.start <= t0 + 1e-6
-      && entry.end >= t1 - 1e-6
-      && (entry.end - entry.start) <= (t1 - t0) * 2.5 + 0.05;
-    if (!covered) targets.push(id);
-  }
-  if (!targets.length) return;
-  await Promise.all(targets.map(async (id) => {
-    const asset = state.assetMap.get(id);
-    if (!asset) return;
-    const aEnd = Math.min(t1, asset.duration);
-    const aStart = Math.min(t0, aEnd);
-    if (aEnd - aStart <= 0.0005) return;
-    try {
-      const response = await fetch(
-        `/api/assets/${id}/peaks?start=${aStart.toFixed(5)}&end=${aEnd.toFixed(5)}&buckets=900`
-      );
-      if (!response.ok) return;
-      const peaks = await response.json();
-      if (generation !== detailGeneration || !Array.isArray(peaks)) return;
-      state.detailPeaks.set(id, { start: aStart, end: aEnd, peaks });
-    } catch (error) {
-      // 取细节失败时继续用粗波形
-    }
-  }));
-  if (generation === detailGeneration) draw();
 }
 
 // ---------------------------------------------------------------------------
@@ -2816,11 +3626,18 @@ function svgCursor(svg, x, y, fallback = "default") {
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${x} ${y}, ${fallback}`;
 }
 
+const CURSOR_HAND_ACTIVE = 'url("/static/assets/cursors/Drag.svg") 4 4, grabbing';
+const CURSOR_TIME = 'url("/static/assets/cursors/Scroll.svg") 8 8, ew-resize';
+const CURSOR_SELECT = 'url("/static/assets/cursors/Select.svg") 14 14, default';
+const CURSOR_COPY = 'url("/static/assets/cursors/SelectCopy.svg") 14 14, copy';
+
 const TOOL_CURSORS = {
-  razor: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 22 22"><path d="M11 1v12" stroke="#22d3ee" stroke-width="2"/><path d="M7 13h8l-2.2 7.5h-3.6z" fill="#e6edf3" stroke="#000" stroke-width="0.8"/></svg>`, 11, 2, "crosshair"),
-  glue: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M6 9l3-3 5 5-3 3z" fill="#e6edf3" stroke="#000" stroke-width="0.8"/><path d="M10 13l3 3" stroke="#22d3ee" stroke-width="2"/><path d="M13 10l3 3" stroke="#22d3ee" stroke-width="2"/></svg>`, 10, 10, "copy"),
-  eraser: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M3 13l7-9 7 5-7 9z" fill="#e6edf3" stroke="#000" stroke-width="0.8"/><path d="M6.5 16.5h5" stroke="#f87171" stroke-width="2"/></svg>`, 4, 16, "crosshair"),
-  audition: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M2 7.5h4L12 3v14l-6-4.5H2z" fill="#22d3ee" stroke="#0e1113" stroke-width="1"/><path d="M14.5 7a4 4 0 010 6" stroke="#e6edf3" stroke-width="1.5" fill="none" stroke-linecap="round"/><path d="M16.5 5a7 7 0 010 10" stroke="#e6edf3" stroke-width="1.3" fill="none" stroke-linecap="round"/></svg>`, 3, 10, "pointer"),
+  // 选择工具使用我们自己的箭头光标
+  select: CURSOR_SELECT,
+  razor: 'url("/static/assets/cursors/Cutter.svg") 1 17, crosshair',
+  glue: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0e1113" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-45 12 12)"><path d="M5.5 7a4 4 0 0 1 4-4h5a4 4 0 0 1 4 4v4.5a4 4 0 0 1-4 4H14v2.1h-4v-2.1H9.5a4 4 0 0 1-4-4z" fill="#ffffff"/><rect x="7.2" y="4.9" width="3" height="8" rx="1" fill="#0e1113" stroke="none"/><rect x="12" y="4.9" width="4.6" height="8" rx="1" fill="#0e1113" stroke="none"/><path d="M10.5 16.1h3" stroke-width="1.1"/><path d="M10.5 17h3" stroke-width="1.1"/><path d="M10 17.6h4L12 20z" fill="#ffffff" stroke="#0e1113" stroke-width="1.3"/><circle cx="12" cy="21.8" r="1.2" fill="#ffffff" stroke="#0e1113" stroke-width="0.8"/></g></svg>`, 16, 16, "pointer"),
+  eraser: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0e1113" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(45 12 12)"><rect x="5.5" y="3.75" width="13" height="16.5" rx="3.2" fill="#ffffff"/><path d="M5.6 16.1h12.8"/></g></svg>`, 6, 16, "crosshair"),
+  audition: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M1.5 6.5h3.5L11 2v16l-6-4.5H1.5z" fill="#ffffff" stroke="#0e1113" stroke-width="1" stroke-linejoin="round"/><path d="M13.4 6.3a5.2 5.2 0 010 7.4" stroke="#ffffff" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M15.7 3.9a8.6 8.6 0 010 12.2" stroke="#ffffff" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>`, 3, 10, "pointer"),
   zoom: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="#e6edf3" stroke-width="1.8"/><path d="M13 13l5 5" stroke="#e6edf3" stroke-width="2"/><path d="M6 8.5h5M8.5 6v5" stroke="#22d3ee" stroke-width="1.6"/></svg>`, 8, 8, "zoom-in"),
 };
 
@@ -2841,7 +3658,13 @@ function setTool(tool) {
   setStatus(`${names[tool] || ""}工具`);
 }
 
-scrollEl.addEventListener("scroll", scheduleDetailPeaks);
+// 纵向滚动时左侧轨道头跟随，保证歌词轨/音频轨始终对齐
+scrollEl.addEventListener("scroll", () => {
+  const headers = $("trackHeaders");
+  if (headers && Math.abs(headers.scrollTop - scrollEl.scrollTop) > 0.5) {
+    headers.scrollTop = scrollEl.scrollTop;
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 画布交互
@@ -2854,12 +3677,16 @@ canvas.addEventListener("pointerdown", (event) => {
 
   if (!hit) {
     if (state.tool !== "select") return;
-    clearLyricSelection();
+    const additive = event.ctrlKey || event.metaKey;
+    if (!additive) {
+      clearSelection();
+      clearLyricSelection();
+    }
     // 轨道下方空白区域也能拖出选框
     marqueeDrag = {
       startX: point.x,
       startY: point.y,
-      additive: event.ctrlKey || event.metaKey,
+      additive,
     };
     state.marquee = { x0: point.x, y0: point.y, x1: point.x, y1: point.y };
     canvas.setPointerCapture(event.pointerId);
@@ -2869,6 +3696,7 @@ canvas.addEventListener("pointerdown", (event) => {
 
   if (hit.type === "sample") {
     if (state.tool !== "select") return;
+    clearLyricSelection();
     selectClip(hit.clip.id);
     state.activeTrackIndex = hit.trackIndex;
     sampleDrag = {
@@ -2892,19 +3720,31 @@ canvas.addEventListener("pointerdown", (event) => {
     if (state.tool !== "select") return;
     const additive = event.ctrlKey || event.metaKey;
     const already = lyricSelected(hit.lane, hit.index);
-    setLyricSelection(hit.lane, hit.index, additive);
-    state.activeLyricLane = hit.lane;
-    if (additive && already) {
-      if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
-      draw();
-      return;
+    if (additive) {
+      setLyricSelection(hit.lane, hit.index, true);
+      state.activeLyricLane = hit.lane;
+      renderTrackHeaders();
+      // Ctrl 点击已选中的块 = 取消选中，不进入拖动
+      if (already) {
+        if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+        draw();
+        return;
+      }
+    } else if (!already) {
+      // 点在未选中的块上才重建选择；点已选中的块保留整组选择用于批量拖动
+      clearSelection();
+      setLyricSelection(hit.lane, hit.index, false);
     }
+    state.activeLyricLane = hit.lane;
+    renderTrackHeaders();
     lyricDrag = {
       primary: { lane: hit.lane, index: hit.index },
       items: selectedLyricItems().map((item) => ({
         ...item,
         originTime: Number(item.line.time) || 0,
       })),
+      // 同一选择里的音频片段也跟着走，实现歌词/音频混选拖动
+      clips: selectedClips().map((clip) => ({ clip, start: clip.start })),
       startX: point.x,
       startY: point.y,
       moved: false,
@@ -2918,11 +3758,16 @@ canvas.addEventListener("pointerdown", (event) => {
   if (hit.type === "lyricLane") {
     const additive = event.ctrlKey || event.metaKey;
     state.activeLyricLane = clamp(hit.lane || 0, 0, state.lyrics.lanes.length - 1);
-    if (!additive) clearLyricSelection();
-    lyricMarquee = {
+    if (!additive) {
+      clearSelection();
+      clearLyricSelection();
+    }
+    // 歌词轨空白处也走统一框选，可同时框住下方音频片段
+    marqueeDrag = {
       startX: point.x,
       startY: point.y,
       additive,
+      lyric: true,
       time: hit.time,
     };
     state.marquee = { x0: point.x, y0: point.y, x1: point.x, y1: point.y };
@@ -2968,17 +3813,21 @@ canvas.addEventListener("pointerdown", (event) => {
     }
     canvas.setPointerCapture(event.pointerId);
     seek(hit.time);
-    canvas.style.cursor = "ew-resize";
+    canvas.style.cursor = CURSOR_TIME;
     return;
   }
 
   if (hit.type === "track") {
-    clearLyricSelection();
+    const additive = event.ctrlKey || event.metaKey;
+    if (!additive) {
+      clearSelection();
+      clearLyricSelection();
+    }
     state.activeTrackIndex = hit.trackIndex;
     marqueeDrag = {
       startX: point.x,
       startY: point.y,
-      additive: event.ctrlKey || event.metaKey,
+      additive,
     };
     state.marquee = { x0: point.x, y0: point.y, x1: point.x, y1: point.y };
     canvas.setPointerCapture(event.pointerId);
@@ -3008,8 +3857,15 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 
   if (hit.type === "clip") {
-    clearLyricSelection();
-    selectClip(hit.clip.id, event.ctrlKey || event.metaKey);
+    const additive = event.ctrlKey || event.metaKey;
+    const already = isSelected(hit.clip.id);
+    if (additive) {
+      selectClip(hit.clip.id, true);
+    } else if (!already) {
+      // 点在已选中的片段上保留整组选择，便于多选后直接拖动
+      clearLyricSelection();
+      selectClip(hit.clip.id, false);
+    }
     state.activeTrackIndex = hit.trackIndex;
     renderInspector();
     draw();
@@ -3040,12 +3896,20 @@ canvas.addEventListener("pointerdown", (event) => {
         asset: state.assetMap.get(hit.clip.asset_id),
       };
     } else {
+      // 移动时带上同一选择里的其他音频片段与歌词块
       drag = {
         mode: "move",
         clip: hit.clip,
         trackIndex: hit.trackIndex,
         origin: { ...hit.clip },
         grabOffset: hit.time - hit.clip.start,
+        group: selectedClips()
+          .filter((item) => item.id !== hit.clip.id)
+          .map((item) => ({ clip: item, start: item.start })),
+        lyrics: selectedLyricItems().map((item) => ({
+          ...item,
+          originTime: Number(item.line.time) || 0,
+        })),
       };
     }
     canvas.setPointerCapture(event.pointerId);
@@ -3054,6 +3918,8 @@ canvas.addEventListener("pointerdown", (event) => {
 });
 
 canvas.addEventListener("pointermove", (event) => {
+  // 中键平移时不要重算光标，否则手形会被悬停逻辑改回箭头
+  if (pan) return;
   if (scrub) {
     const point = pointOf(event);
     state.playhead = clamp(
@@ -3101,31 +3967,65 @@ canvas.addEventListener("pointermove", (event) => {
       const offset = lyricLineOffset(primaryLane);
       const targetTime = Math.max(
         0,
-        snapTime(primary.originTime + offset + (point.x - lyricDrag.startX) / state.pxPerSec) - offset,
+        snapTime(
+          primary.originTime + offset + (point.x - lyricDrag.startX) / state.pxPerSec,
+          event.shiftKey,
+        ) - offset,
       );
       const delta = targetTime - primary.originTime;
       for (const item of lyricDrag.items) {
         item.line.time = Math.max(0, Math.round((item.originTime + delta) * 1000) / 1000);
       }
+      for (const entry of lyricDrag.clips || []) {
+        entry.clip.start = Math.max(
+          0,
+          Math.round((entry.start + delta) * 1000) / 1000,
+        );
+      }
 
-      // 只有单独一句时才在垂直方向换轨，避免整组歌词跨轨时索引混乱
-      if (lyricDrag.items.length === 1) {
-        const targetLane = timeline.lyricLaneAt(point.y);
-        if (targetLane !== null && targetLane !== primary.lane) {
-          const source = state.lyrics.lanes[primary.lane];
-          const target = state.lyrics.lanes[targetLane];
-          const sourceIndex = source.lines.indexOf(primary.line);
-          if (sourceIndex >= 0 && target) {
-            source.lines.splice(sourceIndex, 1);
-            target.lines.push(primary.line);
-            primary.lane = targetLane;
-            target.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
-            primary.index = target.lines.indexOf(primary.line);
-            lyricDrag.primary = { lane: targetLane, index: primary.index };
-            state.activeLyricLane = targetLane;
-            refreshLyricSelection(lyricDrag.items, primary.line);
-            renderTrackHeaders();
+      // 垂直方向按整组选中项一起换轨，保证批量拖动同步
+      const targetLane = timeline.lyricLaneAt(point.y);
+      if (targetLane !== null && targetLane !== primary.lane) {
+        const laneDelta = targetLane - primary.lane;
+        const laneTotal = state.lyrics.lanes.length;
+        const canMove = lyricDrag.items.every((item) => {
+          const dest = item.lane + laneDelta;
+          return dest >= 0 && dest < laneTotal;
+        });
+        if (canMove) {
+          const moving = lyricDrag.items.map((item) => ({
+            line: item.line,
+            from: item.lane,
+            to: item.lane + laneDelta,
+          }));
+          for (const entry of moving) {
+            const source = state.lyrics.lanes[entry.from];
+            if (!source) continue;
+            const sourceIndex = source.lines.indexOf(entry.line);
+            if (sourceIndex >= 0) source.lines.splice(sourceIndex, 1);
           }
+          for (const entry of moving) {
+            const target = state.lyrics.lanes[entry.to];
+            if (target) target.lines.push(entry.line);
+          }
+          for (const laneIndex of new Set(moving.map((entry) => entry.to))) {
+            sortLaneLines(state.lyrics.lanes[laneIndex]);
+          }
+          lyricDrag.items = lyricDrag.items.map((item) => {
+            const destLane = item.lane + laneDelta;
+            const laneObj = state.lyrics.lanes[destLane];
+            return {
+              ...item,
+              lane: destLane,
+              index: laneObj ? laneObj.lines.indexOf(item.line) : item.index,
+            };
+          });
+          const primaryItem = lyricDrag.items.find((item) => item.line === primary.line)
+            || lyricDrag.items[0];
+          lyricDrag.primary = { lane: primaryItem.lane, index: primaryItem.index };
+          state.activeLyricLane = primaryItem.lane;
+          refreshLyricSelection(lyricDrag.items, primary.line);
+          renderTrackHeaders();
         }
       }
       draw();
@@ -3175,14 +4075,14 @@ canvas.addEventListener("pointermove", (event) => {
     const hit = timeline.hitTest(point.x, point.y);
     let cursor = toolCursor();
     if (state.tool === "select") {
-      if (hit && hit.type === "ruler") cursor = "ew-resize";
+      if (hit && hit.type === "ruler") cursor = CURSOR_TIME;
       if (hit && hit.type === "marker") cursor = "pointer";
       if (hit && hit.type === "sample") cursor = "ns-resize";
-      if (hit && hit.type === "lyric") cursor = "grab";
-      if (hit && hit.type === "lyricLane") cursor = "text";
+      if (hit && hit.type === "lyric") cursor = CURSOR_SELECT;
+      if (hit && hit.type === "lyricLane") cursor = CURSOR_SELECT;
       if (hit && hit.type === "clip") {
         if (hit.envelope !== undefined) cursor = "ns-resize";
-        else cursor = hit.edge || hit.fade ? "ew-resize" : "grab";
+        else cursor = hit.edge || hit.fade ? "ew-resize" : CURSOR_SELECT;
       }
     }
     canvas.style.cursor = cursor;
@@ -3195,7 +4095,20 @@ canvas.addEventListener("pointermove", (event) => {
   const origin = drag.origin;
 
   if (drag.mode === "move") {
-    clip.start = snapTime(Math.max(0, time - drag.grabOffset));
+    clip.start = snapTime(Math.max(0, time - drag.grabOffset), event.shiftKey);
+    const moveDelta = clip.start - origin.start;
+    for (const entry of drag.group || []) {
+      entry.clip.start = Math.max(
+        0,
+        Math.round((entry.start + moveDelta) * 1000) / 1000,
+      );
+    }
+    for (const entry of drag.lyrics || []) {
+      entry.line.time = Math.max(
+        0,
+        Math.round((entry.originTime + moveDelta) * 1000) / 1000,
+      );
+    }
     const index = timeline.trackIndexAt(point.y);
     if (index !== null && index !== drag.trackIndex) {
       const fromTrack = state.tracks[drag.trackIndex];
@@ -3227,7 +4140,11 @@ canvas.addEventListener("pointermove", (event) => {
     clip.fade_out = clamp(end - time, 0, length);
   } else if (drag.mode === "trim-left") {
     const maxIn = origin.src_out - MIN_CLIP;
-    let nextIn = clamp(snapTime(origin.src_in + (time - origin.start)), 0, maxIn);
+    let nextIn = clamp(
+      snapTime(origin.src_in + (time - origin.start), event.shiftKey),
+      0,
+      maxIn,
+    );
     let nextStart = Math.max(0, origin.start + (nextIn - origin.src_in));
     nextIn = origin.src_in + (nextStart - origin.start);
     clip.src_in = Math.max(0, nextIn);
@@ -3236,7 +4153,7 @@ canvas.addEventListener("pointermove", (event) => {
     const originEnd = origin.start + (origin.src_out - origin.src_in);
     const maxOut = drag.asset ? drag.asset.duration : origin.src_out;
     clip.src_out = clamp(
-      snapTime(origin.src_out + (time - originEnd)),
+      snapTime(origin.src_out + (time - originEnd), event.shiftKey),
       origin.src_in + MIN_CLIP,
       maxOut
     );
@@ -3283,7 +4200,8 @@ async function finishDrag(event) {
   }
   if (marqueeDrag) {
     const stateMarquee = state.marquee;
-    const additive = marqueeDrag.additive;
+    const currentMarquee = marqueeDrag;
+    const additive = currentMarquee.additive;
     marqueeDrag = null;
     state.marquee = null;
     try {
@@ -3294,38 +4212,34 @@ async function finishDrag(event) {
     const boxWidth = stateMarquee ? Math.abs(stateMarquee.x1 - stateMarquee.x0) : 0;
     const boxHeight = stateMarquee ? Math.abs(stateMarquee.y1 - stateMarquee.y0) : 0;
     if (boxWidth < 4 && boxHeight < 4) {
-      if (!additive) clearSelection();
+      if (!additive) {
+        clearSelection();
+        clearLyricSelection();
+      }
+      if (currentMarquee.lyric && !additive) {
+        seek(Math.max(0, currentMarquee.time || 0));
+      }
       renderInspector();
+      renderTrackHeaders();
       draw();
       return;
     }
 
-    const left = Math.min(stateMarquee.x0, stateMarquee.x1);
-    const right = Math.max(stateMarquee.x0, stateMarquee.x1);
-    const top = Math.min(stateMarquee.y0, stateMarquee.y1);
-    const bottom = Math.max(stateMarquee.y0, stateMarquee.y1);
-    const ids = [];
-    state.tracks.forEach((track, index) => {
-      const trackTop = RULER_H + timeline.lyricsHeight() + index * TRACK_H + 8;
-      const trackBottom = trackTop + TRACK_H - 16;
-      if (trackBottom < top || trackTop > bottom) return;
-      track.clips.forEach((clip) => {
-        const x0 = timeline.timeToX(clip.start);
-        const x1 = timeline.timeToX(clip.start + clip.src_out - clip.src_in);
-        if (x1 < left || x0 > right) return;
-        ids.push(clip.id);
-      });
-    });
-
-    if (additive) {
-      ids.forEach((id) => state.selectedIds.add(id));
-      state.selection = ids[0] || state.selection;
-    } else {
-      setSelection(ids, ids[0] || null);
-    }
+    const box = {
+      left: Math.min(stateMarquee.x0, stateMarquee.x1),
+      right: Math.max(stateMarquee.x0, stateMarquee.x1),
+      top: Math.min(stateMarquee.y0, stateMarquee.y1),
+      bottom: Math.max(stateMarquee.y0, stateMarquee.y1),
+    };
+    // 框选同时覆盖音频片段与歌词块，两套选择状态一起更新
+    selectClipsAndLyricsInBox(box, additive);
     renderInspector();
+    renderTrackHeaders();
+    if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
     draw();
-    setStatus(ids.length ? `已选中 ${state.selectedIds.size} 个片段` : "未选中片段");
+    setStatus(
+      `已选中 ${state.selectedIds.size} 个片段、${state.selectedLyrics.size} 句歌词`,
+    );
     return;
   }
   if (lyricMarquee) {
@@ -3342,7 +4256,7 @@ async function finishDrag(event) {
     const boxHeight = box ? Math.abs(box.y1 - box.y0) : 0;
     if (boxWidth < 4 && boxHeight < 4) {
       if (!current.additive) clearLyricSelection();
-      seek(Math.max(0, current.time));
+      setStatus("已选中歌词轨；双击歌词块可编辑");
     } else {
       if (!state.selectedLyrics.size && !current.additive) clearLyricSelection();
       if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
@@ -3367,8 +4281,7 @@ async function finishDrag(event) {
     const lane = primaryItem ? state.lyrics.lanes[primaryItem.lane] : null;
     if (!lane || !primaryItem) return;
     if (!current.moved) {
-      // 单击：跳到这一句
-      seek(Math.max(0, timeline.lyricsTime(lane, primaryItem.line)));
+      // 单击只选中歌词块，不移动播放头
       draw();
       return;
     }
@@ -3380,7 +4293,21 @@ async function finishDrag(event) {
     if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
     renderTrackHeaders();
     draw();
-    persistLyrics();
+    const clipGroup = current.clips || [];
+    if (clipGroup.length) {
+      try {
+        await persistLyrics();
+        await Promise.all(clipGroup.map((entry) => api.patchClip(entry.clip.id, {
+          start: Math.round(entry.clip.start * 1000) / 1000,
+        })));
+        await refreshAfterEdit();
+      } catch (error) {
+        setStatus(`同步移动失败：${error.message}`, "error");
+        await syncProject({ preserveView: true });
+      }
+    } else {
+      persistLyrics();
+    }
     setStatus(
       current.items.length > 1
         ? `已移动 ${current.items.length} 句歌词`
@@ -3463,7 +4390,19 @@ async function finishDrag(event) {
         gain: Math.round(point.gain * 1000) / 1000,
       }));
     }
-    await api.patchClip(clip.id, patch);
+    const lyricGroup = current.mode === "move" ? (current.lyrics || []) : [];
+    const clipGroup = current.mode === "move" ? (current.group || []) : [];
+    // 先保存歌词，再同步项目，避免被旧数据覆盖
+    if (lyricGroup.length) await persistLyrics();
+    const requests = [api.patchClip(clip.id, patch)];
+    for (const entry of clipGroup) {
+      if (entry.clip.id === clip.id) continue;
+      requests.push(api.patchClip(entry.clip.id, {
+        start: Math.round(entry.clip.start * 1000) / 1000,
+        track_id: entry.clip.track_id,
+      }));
+    }
+    await Promise.all(requests);
     await refreshAfterEdit();
     setStatus("时间线已更新");
   } catch (error) {
@@ -3480,12 +4419,14 @@ canvas.addEventListener("pointercancel", finishDrag);
 canvas.addEventListener("mousedown", (event) => {
   if (event.button !== 1) return;
   pan = { startX: event.clientX, startLeft: scrollEl.scrollLeft };
-  canvas.style.cursor = "grabbing";
+  state.panning = true;
+  canvas.style.cursor = CURSOR_HAND_ACTIVE;
   event.preventDefault();
 });
 
 window.addEventListener("mousemove", (event) => {
   if (!pan) return;
+  event.preventDefault();
   scrollEl.scrollLeft = Math.max(0, pan.startLeft - (event.clientX - pan.startX));
   draw();
 });
@@ -3494,6 +4435,7 @@ window.addEventListener("mouseup", (event) => {
   if (!pan) return;
   if (event.button === 1) {
     pan = null;
+    state.panning = false;
     canvas.style.cursor = toolCursor();
   }
 });
@@ -3511,6 +4453,30 @@ canvas.addEventListener("wheel", (event) => {
     draw();
   }
 }, { passive: false });
+
+// 轨道管理菜单：时间线空白处与轨道头右键共用
+function trackContextItems(track, index) {
+  return [
+    { label: "重命名轨道…", action: () => renameTrack(track) },
+    { label: "复制轨道（含片段）", action: () => duplicateTrackById(track.id) },
+    { label: "选中此轨所有片段", action: () => selectTrackClips(track.id) },
+    { label: `删除轨道「${track.name}」`, danger: true, action: () => removeTrackById(track.id) },
+    { separator: true },
+    { label: "轨道均衡…", action: () => openTrackEq(track.id) },
+    track.parent_id
+      ? { label: "提升为顶层轨道", action: () => outdentTrack(track) }
+      : (index > 0 ? { label: "缩进为子轨（挂到上一条）", action: () => indentTrack(track) } : null),
+    { separator: true },
+    { label: "添加音频轨", action: addTrack },
+    { label: "添加歌词轨", action: addLyricLane },
+    { label: "管理轨道…", action: openTracksDialog },
+    { separator: true },
+    index > 0 ? { label: "上移轨道", action: () => moveTrackById(track.id, "up") } : null,
+    index < state.tracks.length - 1
+      ? { label: "下移轨道", action: () => moveTrackById(track.id, "down") }
+      : null,
+  ].filter(Boolean);
+}
 
 canvas.addEventListener("contextmenu", (event) => {
   event.preventDefault();
@@ -3572,6 +4538,13 @@ canvas.addEventListener("contextmenu", (event) => {
     ]);
     return;
   }
+  if (hit && hit.type === "track") {
+    state.activeTrackIndex = hit.trackIndex;
+    renderTrackHeaders();
+    draw();
+    showContextMenu(event.clientX, event.clientY, trackContextItems(hit.track, hit.trackIndex));
+    return;
+  }
   if (hit && hit.type === "clip" && hit.envelope !== undefined) {
     showContextMenu(event.clientX, event.clientY, [
       {
@@ -3583,7 +4556,10 @@ canvas.addEventListener("contextmenu", (event) => {
     return;
   }
   if (hit && hit.type === "clip") {
-    if (!isSelected(hit.clip.id)) selectClip(hit.clip.id);
+    if (!isSelected(hit.clip.id)) {
+      clearLyricSelection();
+      selectClip(hit.clip.id);
+    }
     renderInspector();
     draw();
     showContextMenu(event.clientX, event.clientY, [
@@ -3607,7 +4583,7 @@ canvas.addEventListener("contextmenu", (event) => {
     showContextMenu(event.clientX, event.clientY, [
       { label: "导入音频", action: () => $("fileInput").click() },
       { label: "粘贴到播放头", action: pasteClipboard },
-      { label: "全选片段", action: selectAllClips },
+      { label: "全选（片段 + 歌词）", action: selectAllItems },
       { separator: true },
       { label: "添加音频轨", action: addTrack },
       { label: "添加歌词轨", action: addLyricLane },
@@ -3679,10 +4655,10 @@ canvas.addEventListener("dragover", (event) => {
   const asset = state.draggingAssetId ? state.assetMap.get(state.draggingAssetId) : null;
   state.dropPreview = {
     trackIndex: index,
-    start: snapTime(Math.max(0, timeline.xToTime(point.x))),
+    start: snapTime(Math.max(0, timeline.xToTime(point.x)), event.shiftKey),
     duration: asset ? asset.duration : 0,
   };
-  canvas.style.cursor = "copy";
+  canvas.style.cursor = CURSOR_COPY;
   draw();
 });
 
@@ -3718,7 +4694,7 @@ canvas.addEventListener("drop", (event) => {
     draw();
     return;
   }
-  addClip(assetId, track.id, snapTime(Math.max(0, timeline.xToTime(point.x))));
+  addClip(assetId, track.id, snapTime(Math.max(0, timeline.xToTime(point.x)), event.shiftKey));
   draw();
 });
 
@@ -3769,14 +4745,173 @@ document.querySelectorAll(".tool-btn").forEach((button) => {
   button.addEventListener("click", () => setTool(button.dataset.tool));
 });
 
-$("btnToggleLibrary").addEventListener("click", () => {
-  const hidden = $("app").classList.toggle("hide-left");
-  $("btnToggleLibrary").classList.toggle("active", !hidden);
+function setLibraryVisible(visible) {
+  $("app").classList.toggle("hide-left", !visible);
+  $("btnToggleLibrary").classList.toggle("active", visible);
   requestAnimationFrame(() => {
     timeline.layout();
     draw();
   });
+}
+
+$("btnToggleLibrary").addEventListener("click", () => {
+  setLibraryVisible($("app").classList.contains("hide-left"));
 });
+
+$("btnHideLibrary").addEventListener("click", () => setLibraryVisible(false));
+
+// 素材面板宽度：默认展开，可拖动右边缘调整，可收起
+(function initSidebarResize() {
+  const appEl = $("app");
+  const resizer = $("sidebarResizer");
+  const sidebar = document.querySelector(".sidebar.left");
+  if (!appEl || !resizer || !sidebar) return;
+  try {
+    const saved = Number(localStorage.getItem("musicx.leftWidth"));
+    if (saved >= 180 && saved <= 560) {
+      appEl.style.setProperty("--left-w", `${saved}px`);
+    }
+  } catch (error) {
+    // 忽略隐私模式下的存储失败
+  }
+  let dragState = null;
+  resizer.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragState = {
+      startX: event.clientX,
+      startWidth: sidebar.getBoundingClientRect().width,
+    };
+    resizer.classList.add("dragging");
+    resizer.setPointerCapture(event.pointerId);
+  });
+  resizer.addEventListener("pointermove", (event) => {
+    if (!dragState) return;
+    const maxWidth = Math.max(220, Math.min(560, window.innerWidth - 420));
+    const width = clamp(dragState.startWidth + (event.clientX - dragState.startX), 180, maxWidth);
+    appEl.style.setProperty("--left-w", `${Math.round(width)}px`);
+    timeline.layout();
+    draw();
+  });
+  const endDrag = (event) => {
+    if (!dragState) return;
+    dragState = null;
+    resizer.classList.remove("dragging");
+    try {
+      resizer.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    const width = Math.round(sidebar.getBoundingClientRect().width);
+    try {
+      localStorage.setItem("musicx.leftWidth", String(width));
+    } catch (error) {
+      // 忽略
+    }
+    timeline.layout();
+    draw();
+  };
+  resizer.addEventListener("pointerup", endDrag);
+  resizer.addEventListener("pointercancel", endDrag);
+  setLibraryVisible(!appEl.classList.contains("hide-left"));
+})();
+
+// 轨道头宽度与右侧面板宽度：都可自由拖动
+(function initWorkspaceResize() {
+  const appEl = $("app");
+  const trackHeaders = $("trackHeaders");
+  const rightSidebar = document.querySelector(".sidebar.right");
+  const trackResizer = $("trackHeaderResizer");
+  const rightResizer = $("rightResizer");
+  if (!appEl || !trackHeaders || !rightSidebar || !trackResizer || !rightResizer) return;
+
+  let dragState = null;
+  let frame = 0;
+  const relayout = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      timeline.resize();
+      draw();
+    });
+  };
+
+  try {
+    const savedTrack = Number(localStorage.getItem("musicx.trackHeadWidth"));
+    if (savedTrack >= 120 && savedTrack <= 420) {
+      appEl.style.setProperty("--track-head-w", `${savedTrack}px`);
+    }
+    const savedRight = Number(localStorage.getItem("musicx.rightWidth"));
+    if (savedRight >= 180 && savedRight <= 560 && window.innerWidth > 900) {
+      appEl.style.setProperty("--right-w", `${savedRight}px`);
+    }
+  } catch (error) {
+    // 忽略
+  }
+
+  const begin = (kind, event) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const target = kind === "track" ? trackHeaders : rightSidebar;
+    dragState = {
+      kind,
+      startX: event.clientX,
+      startWidth: target.getBoundingClientRect().width,
+    };
+    const handle = kind === "track" ? trackResizer : rightResizer;
+    handle.classList.add("dragging");
+    handle.setPointerCapture(event.pointerId);
+  };
+
+  const move = (event) => {
+    if (!dragState) return;
+    const delta = event.clientX - dragState.startX;
+    if (dragState.kind === "track") {
+      const width = clamp(dragState.startWidth + delta, 120, 420);
+      appEl.style.setProperty("--track-head-w", `${Math.round(width)}px`);
+    } else {
+      const width = clamp(dragState.startWidth - delta, 180, 560);
+      appEl.style.setProperty("--right-w", `${Math.round(width)}px`);
+    }
+    relayout();
+  };
+
+  const end = (event) => {
+    if (!dragState) return;
+    const handle = dragState.kind === "track" ? trackResizer : rightResizer;
+    handle.classList.remove("dragging");
+    try {
+      handle.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    try {
+      if (dragState.kind === "track") {
+        localStorage.setItem(
+          "musicx.trackHeadWidth",
+          String(Math.round(trackHeaders.getBoundingClientRect().width)),
+        );
+      } else {
+        localStorage.setItem(
+          "musicx.rightWidth",
+          String(Math.round(rightSidebar.getBoundingClientRect().width)),
+        );
+      }
+    } catch (error) {
+      // 忽略
+    }
+    dragState = null;
+    relayout();
+  };
+
+  trackResizer.addEventListener("pointerdown", (event) => begin("track", event));
+  rightResizer.addEventListener("pointerdown", (event) => begin("right", event));
+  [trackResizer, rightResizer].forEach((handle) => {
+    handle.addEventListener("pointermove", move);
+    handle.addEventListener("pointerup", end);
+    handle.addEventListener("pointercancel", end);
+  });
+})();
 
 $("btnToggleCmd").addEventListener("click", () => {
   const panel = $("commandPanel");
@@ -3799,6 +4934,7 @@ $("btnProjectMenu").addEventListener("click", (event) => {
     { label: "重命名当前项目", action: renameCurrentProject },
     { label: "项目属性", action: openProjectDialog },
     { label: "清理空轨道", action: cleanupTracks },
+    { label: "清理派生文件…", action: openStorageCleanup },
     { separator: true },
     { label: "删除当前项目", danger: true, action: deleteCurrentProject },
   ]);
@@ -3826,6 +4962,14 @@ $("lyricsFileInput").addEventListener("change", async (event) => {
 });
 $("btnLyricsAdd").addEventListener("click", () => addLyricAt(state.playhead));
 $("btnLyricsAddLane").addEventListener("click", () => addLyricLane());
+$("btnLyricsPreview").addEventListener("click", () => {
+  const box = $("lyricsPreview");
+  setLyricsPreviewVisible(box.classList.contains("hidden"));
+});
+$("btnLyricsWindow").addEventListener("click", () => {
+  const box = $("lyricsPreview");
+  setLyricsPreviewVisible(box.classList.contains("hidden"));
+});
 $("btnLyricsDownload").addEventListener("click", downloadLyricsFile);
 $("lyricsFormat").addEventListener("change", () => {
   state.lyrics.export_format = $("lyricsFormat").value;
@@ -3858,8 +5002,8 @@ $("assetList").addEventListener("click", (event) => {
   if (expand) {
     event.stopPropagation();
     const assetId = expand.dataset.expand;
-    if (state.expandedAssets.has(assetId)) state.expandedAssets.delete(assetId);
-    else state.expandedAssets.add(assetId);
+    if (state.collapsedAssets.has(assetId)) state.collapsedAssets.delete(assetId);
+    else state.collapsedAssets.add(assetId);
     renderAssets();
     return;
   }
@@ -3885,7 +5029,9 @@ document.addEventListener("click", (event) => {
 });
 
 document.addEventListener("contextmenu", (event) => {
-  if (!event.target.closest("#contextMenu, canvas, .asset-item, #projectSelect, #btnProjectMenu, #btnProjectMenu")) {
+  // 局部处理器（轨道头、画布、素材等）已经 preventDefault 并弹出菜单，这里不要再把它关掉
+  if (event.defaultPrevented) return;
+  if (!event.target.closest("#contextMenu, canvas, .asset-item, #projectSelect, #btnProjectMenu")) {
     hideContextMenu();
   }
 });
@@ -3942,18 +5088,81 @@ async function removeTrackById(trackId) {
   }
 }
 
+async function duplicateTrackById(trackId) {
+  const track = state.tracks.find((item) => item.id === trackId);
+  if (!track) return;
+  try {
+    await api.duplicateTrack(trackId);
+    await syncProject({ preserveView: true });
+    setStatus(`已复制轨道「${track.name}」（含片段）`, "ok");
+  } catch (error) {
+    setStatus(`复制轨道失败：${error.message}`, "error");
+  }
+}
+
+function selectTrackClips(trackId) {
+  const ids = [];
+  state.tracks.forEach((item) => {
+    if (item.id === trackId) item.clips.forEach((clip) => ids.push(clip.id));
+  });
+  setSelection(ids, ids[0] || null);
+  state.activeTrackIndex = state.tracks.findIndex((item) => item.id === trackId);
+  renderTrackHeaders();
+  renderInspector();
+  draw();
+  setStatus(ids.length ? `已选中该轨道的 ${ids.length} 个片段` : "该轨道没有片段");
+}
+
 async function renameTrack(track) {
+  const commit = async (name) => {
+    try {
+      await api.patchTrack(track.id, { name });
+      await syncProject({ preserveView: true });
+      setStatus("轨道已重命名", "ok");
+    } catch (error) {
+      setStatus(`重命名轨道失败：${error.message}`, "error");
+    }
+  };
+  const element = document.querySelector(
+    `.track-header[data-track="${track.id}"] .th-name`,
+  );
+  if (element) {
+    startInlineRename(element, track.name, commit);
+    return;
+  }
   const input = window.prompt("重命名轨道", track.name);
   if (input === null) return;
   const name = input.trim();
   if (!name || name === track.name) return;
+  await commit(name);
+}
+
+// 一级子轨：缩进到上一条轨道下面，或提升回顶层
+async function setTrackParent(track, parentId) {
   try {
-    await api.patchTrack(track.id, { name });
+    await api.patchTrack(track.id, { parent_id: parentId || "" });
     await syncProject({ preserveView: true });
-    setStatus("轨道已重命名", "ok");
+    if (!$("tracksDialog").classList.contains("hidden")) renderTracksManage();
+    setStatus(parentId ? `「${track.name}」已成为子轨` : `「${track.name}」已提升为顶层轨道`, "ok");
   } catch (error) {
-    setStatus(`重命名轨道失败：${error.message}`, "error");
+    setStatus(`调整轨道层级失败：${error.message}`, "error");
   }
+}
+
+function indentTrack(track) {
+  const index = state.tracks.indexOf(track);
+  if (index <= 0) {
+    setStatus("第一条轨道不能缩进为子轨", "warn");
+    return;
+  }
+  const parent = state.tracks[index - 1];
+  if (parent.id === track.parent_id) return;
+  setTrackParent(track, parent.id);
+}
+
+function outdentTrack(track) {
+  if (!track.parent_id) return;
+  setTrackParent(track, "");
 }
 
 async function moveTrackById(trackId, direction) {
@@ -3978,17 +5187,23 @@ function openTracksDialog() {
 function renderTracksManage() {
   const box = $("tracksManageList");
   if (!box) return;
-  const audioRows = state.tracks.map((track, index) => `
-    <div class="track-manage-row" data-manage-track="${track.id}">
-      <span class="tm-type">音频</span>
+  const trackIds = new Set(state.tracks.map((track) => track.id));
+  const audioRows = state.tracks.map((track, index) => {
+    const isChild = Boolean(track.parent_id && trackIds.has(track.parent_id));
+    return `
+    <div class="track-manage-row ${isChild ? "child" : ""}" data-manage-track="${track.id}">
+      <span class="tm-type">${isChild ? "子轨" : "音频"}</span>
       <span class="tm-name">${escapeHtml(track.name)}</span>
       <span class="tm-meta">${track.clips.length} 片段</span>
       <button data-manage-act="up" title="上移" ${index === 0 ? "disabled" : ""}>↑</button>
       <button data-manage-act="down" title="下移" ${index === state.tracks.length - 1 ? "disabled" : ""}>↓</button>
+      <button data-manage-act="indent" title="缩进为子轨" ${isChild || index === 0 ? "disabled" : ""}>→</button>
+      <button data-manage-act="outdent" title="提升为顶层轨道" ${isChild ? "" : "disabled"}>←</button>
       <button data-manage-act="rename" title="重命名">✎</button>
       <button data-manage-act="delete" class="danger" title="删除">×</button>
     </div>
-  `).join("");
+  `;
+  }).join("");
   const lyricRows = state.lyrics.lanes.map((lane, index) => `
     <div class="track-manage-row" data-manage-lyric="${index}">
       <span class="tm-type">歌词</span>
@@ -4000,12 +5215,9 @@ function renderTracksManage() {
       <button data-lyric-manage-act="delete" class="danger" title="删除">×</button>
     </div>
   `).join("");
-  box.innerHTML = `
-    <div class="track-manage-row"><span class="tm-section">音频轨</span></div>
-    ${audioRows || '<div class="track-manage-row"><span class="tm-meta">还没有音频轨</span></div>'}
-    <div class="track-manage-row"><span class="tm-section">歌词轨</span></div>
-    ${lyricRows || '<div class="track-manage-row"><span class="tm-meta">还没有歌词轨</span></div>'}
-  `;
+  // 同一个列表按时间线顺序展示：歌词轨在上，音频轨在下
+  box.innerHTML = (lyricRows + audioRows)
+    || '<div class="track-manage-row"><span class="tm-meta">还没有轨道</span></div>';
 }
 
 async function tracksManageAction(action, trackId = null, lyricIndex = null) {
@@ -4019,28 +5231,16 @@ async function tracksManageAction(action, trackId = null, lyricIndex = null) {
     if (action === "up") await moveTrackById(track.id, "up");
     else if (action === "down") await moveTrackById(track.id, "down");
     else if (action === "rename") await renameTrack(track);
+    else if (action === "indent") indentTrack(track);
+    else if (action === "outdent") outdentTrack(track);
     else if (action === "delete") await removeTrackById(track.id);
   } else if (lyricIndex !== null) {
     const lane = state.lyrics.lanes[lyricIndex];
     if (!lane) return;
-    if (action === "up" && lyricIndex > 0) {
-      const lanes = state.lyrics.lanes;
-      [lanes[lyricIndex - 1], lanes[lyricIndex]] = [lanes[lyricIndex], lanes[lyricIndex - 1]];
-      state.activeLyricLane = lyricIndex - 1;
-      clearLyricSelection();
-      renderTrackHeaders();
-      timeline.layout();
-      draw();
-      await persistLyrics();
-    } else if (action === "down" && lyricIndex < state.lyrics.lanes.length - 1) {
-      const lanes = state.lyrics.lanes;
-      [lanes[lyricIndex + 1], lanes[lyricIndex]] = [lanes[lyricIndex], lanes[lyricIndex + 1]];
-      state.activeLyricLane = lyricIndex + 1;
-      clearLyricSelection();
-      renderTrackHeaders();
-      timeline.layout();
-      draw();
-      await persistLyrics();
+    if (action === "up") {
+      await moveLyricLane(lyricIndex, -1);
+    } else if (action === "down") {
+      await moveLyricLane(lyricIndex, 1);
     } else if (action === "rename") {
       renameLyricLane(lyricIndex);
     } else if (action === "delete") {
@@ -4083,26 +5283,56 @@ function lyricLinesInBox(box) {
   const hits = [];
   const lanes = state.lyrics.lanes;
   for (let laneIndex = 0; laneIndex < lanes.length; laneIndex += 1) {
-    const top = RULER_H + laneIndex * 34;
-    const bottom = top + 34;
+    const top = RULER_H + laneIndex * LYRIC_LANE_H;
+    const bottom = top + LYRIC_LANE_H;
     if (bottom < box.top || top > box.bottom) continue;
     const lane = lanes[laneIndex];
     lane.lines.forEach((line, index) => {
       if (line.time === null || line.time === undefined) return;
-      const x0 = timeline.timeToX(timeline.lyricsTime(lane, line));
-      let nextTime = timeline.lyricsTime(lane, line) + 4;
-      for (let next = index + 1; next < lane.lines.length; next += 1) {
-        const value = lane.lines[next].time;
-        if (value !== null && value !== undefined) {
-          nextTime = timeline.lyricsTime(lane, lane.lines[next]);
-          break;
-        }
-      }
-      const x1 = Math.max(x0 + 36, timeline.timeToX(nextTime) - 4);
+      const chip = timeline.lyricChip(lane, lane.lines, index, timeline.ctx);
+      const x0 = chip.x;
+      const x1 = chip.x + chip.width;
       if (x1 >= box.left && x0 <= box.right) hits.push({ lane: laneIndex, index });
     });
   }
   return hits;
+}
+
+// 一个选框同时命中音频片段和歌词块
+function selectClipsAndLyricsInBox(box, additive = false) {
+  const ids = [];
+  state.tracks.forEach((track, index) => {
+    const trackTop = RULER_H + timeline.lyricsHeight() + index * TRACK_H + 8;
+    const trackBottom = trackTop + TRACK_H - 16;
+    if (trackBottom < box.top || trackTop > box.bottom) return;
+    track.clips.forEach((clip) => {
+      const x0 = timeline.timeToX(clip.start);
+      const x1 = timeline.timeToX(clip.start + clip.src_out - clip.src_in);
+      if (x1 < box.left || x0 > box.right) return;
+      ids.push(clip.id);
+    });
+  });
+
+  const lyricHits = lyricLinesInBox(box);
+  if (additive) {
+    ids.forEach((id) => state.selectedIds.add(id));
+    if (!state.selection && ids.length) state.selection = ids[0];
+    lyricHits.forEach((hit) => state.selectedLyrics.add(lyricKey(hit.lane, hit.index)));
+    if (!state.selectedLyric && lyricHits.length) {
+      const last = lyricHits[lyricHits.length - 1];
+      state.selectedLyric = { lane: last.lane, index: last.index };
+    }
+  } else {
+    setSelection(ids, ids[0] || null);
+    state.selectedLyrics = new Set(lyricHits.map((hit) => lyricKey(hit.lane, hit.index)));
+    state.selectedLyric = lyricHits.length
+      ? { lane: lyricHits[lyricHits.length - 1].lane, index: lyricHits[lyricHits.length - 1].index }
+      : null;
+  }
+  if (lyricHits.length) {
+    state.activeLyricLane = lyricHits[lyricHits.length - 1].lane;
+  }
+  return { clips: ids.length, lyrics: lyricHits.length };
 }
 
 function selectedLyricItems() {  const items = [];
@@ -4165,6 +5395,18 @@ function newLyricLane(name = "歌词", kind = "custom") {
   };
 }
 
+function normalizeLyricLine(line) {
+  const normalized = {
+    time: line.time === null || line.time === undefined ? null : Number(line.time),
+    text: String(line.text || ""),
+  };
+  const duration = Number(line.duration);
+  if (Number.isFinite(duration) && duration > 0) normalized.duration = duration;
+  const end = Number(line.end);
+  if (Number.isFinite(end) && end > 0) normalized.end = end;
+  return normalized;
+}
+
 function normalizeLyrics(raw) {
   const lyrics = raw && typeof raw === "object" ? raw : {};
   let lanes = Array.isArray(lyrics.lanes) ? lyrics.lanes : [];
@@ -4178,10 +5420,7 @@ function normalizeLyrics(raw) {
       kind,
       offset_ms: Number(lane.offset_ms) || 0,
       lines: Array.isArray(lane.lines)
-        ? lane.lines.map((line) => ({
-            time: line.time === null || line.time === undefined ? null : Number(line.time),
-            text: String(line.text || ""),
-          }))
+        ? lane.lines.map(normalizeLyricLine)
         : [],
     };
   });
@@ -4191,10 +5430,7 @@ function normalizeLyrics(raw) {
       name: "歌词",
       kind: "original",
       offset_ms: 0,
-      lines: lyrics.lines.map((line) => ({
-        time: line.time === null || line.time === undefined ? null : Number(line.time),
-        text: String(line.text || ""),
-      })),
+      lines: lyrics.lines.map(normalizeLyricLine),
     }];
   }
   if (!lanes.length) lanes = [newLyricLane("原文", "original")];
@@ -4319,6 +5555,7 @@ async function persistLyrics(showStatus = false) {
     const active = state.activeLyricLane;
     state.lyrics = normalizeLyrics(await api.saveLyrics(lyricsPayload()));
     state.activeLyricLane = clamp(active, 0, state.lyrics.lanes.length - 1);
+    updateLyricsPreview();
     draw();
     if (showStatus) setStatus("歌词已保存", "ok");
   } catch (error) {
@@ -4407,15 +5644,29 @@ async function downloadLyricsFile() {
   }
 }
 
+// 歌词文本直接进入歌词面板里的输入框编辑，不再弹出浏览器 prompt
+function focusLyricLineInput(index) {
+  const input = document.querySelector(`[data-lyric-text="${index}"]`);
+  if (!input) return;
+  input.focus();
+  input.select();
+  input.scrollIntoView({ block: "nearest" });
+}
+
 function addLyricAt(time) {
-  const input = window.prompt("歌词内容", "");
-  if (input === null || !input.trim()) return;
   const lane = activeLyricLane();
-  const item = { time: Math.max(0, time - lyricLineOffset(lane)), text: input.trim() };
+  const item = {
+    time: Math.max(0, Math.round((time - lyricLineOffset(lane)) * 1000) / 1000),
+    text: "新歌词",
+  };
   lane.lines.push(item);
   sortLaneLines(lane);
-  state.selectedLyric = { lane: state.activeLyricLane, index: lane.lines.indexOf(item) };
-  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  const index = lane.lines.indexOf(item);
+  state.activeLyricLane = state.lyrics.lanes.indexOf(lane);
+  setLyricSelection(state.activeLyricLane, index, false);
+  renderTrackHeaders();
+  openLyricsDialog();
+  focusLyricLineInput(index);
   draw();
   persistLyrics();
 }
@@ -4424,13 +5675,12 @@ function editLyricLine(laneIndex, index) {
   const lane = state.lyrics.lanes[laneIndex];
   const line = lane && lane.lines[index];
   if (!line) return;
-  const input = window.prompt("编辑歌词", line.text);
-  if (input === null || !input.trim()) return;
-  line.text = input.trim();
   state.activeLyricLane = laneIndex;
-  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  setLyricSelection(laneIndex, index, false);
+  renderTrackHeaders();
+  openLyricsDialog();
+  focusLyricLineInput(index);
   draw();
-  persistLyrics();
 }
 
 // 用播放头位置精确校准当前歌词轨这一句的起始时间
@@ -4561,16 +5811,192 @@ function deleteLyricLane(index) {
   setStatus(`已删除歌词轨「${lane.name}」`, "ok");
 }
 
+async function moveLyricLane(index, direction) {
+  const lanes = state.lyrics.lanes;
+  const target = index + direction;
+  if (index < 0 || target < 0 || target >= lanes.length) return;
+  [lanes[index], lanes[target]] = [lanes[target], lanes[index]];
+  state.activeLyricLane = target;
+  clearLyricSelection();
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+  renderTrackHeaders();
+  draw();
+  await persistLyrics();
+  if (!$("tracksDialog").classList.contains("hidden")) renderTracksManage();
+}
+
 function renameLyricLane(index) {
   const lane = state.lyrics.lanes[index];
   if (!lane) return;
+  const commit = (value) => {
+    lane.name = String(value || "").trim() || lane.name;
+    renderTrackHeaders();
+    renderLyricsLines();
+    persistLyrics();
+  };
+  const element = document.querySelector(
+    `.lyric-track[data-lyric-lane="${index}"] .th-name`,
+  );
+  if (element) {
+    startInlineRename(element, lane.name, commit);
+    return;
+  }
   const name = window.prompt("歌词轨名称", lane.name);
   if (name === null) return;
-  lane.name = name.trim() || lane.name;
-  renderTrackHeaders();
-  renderLyricsLines();
-  persistLyrics();
+  commit(name);
 }
+
+// ---------------------------------------------------------------------------
+// 桌面歌词预览：可拖动浮窗，跟随播放头显示当前句 / 下一句
+// ---------------------------------------------------------------------------
+
+const LYRICS_PREVIEW_KEY = "musicx.lyricsPreview";
+let lyricsPreviewDrag = null;
+let lyricsPreviewRendered = { title: null, current: null, next: null };
+
+function lyricLineTime(lane, line) {
+  const globalOffset = Number((state.lyrics && state.lyrics.offset_ms) || 0) / 1000;
+  const laneOffset = Number((lane && lane.offset_ms) || 0) / 1000;
+  return Math.max(0, Number(line.time) + globalOffset + laneOffset);
+}
+
+function lyricsPreviewLane() {
+  const lanes = (state.lyrics && state.lyrics.lanes) || [];
+  if (!lanes.length) return null;
+  return lanes[clamp(state.activeLyricLane, 0, lanes.length - 1)] || lanes[0];
+}
+
+function updateLyricsPreview() {
+  const box = $("lyricsPreview");
+  if (!box || box.classList.contains("hidden")) return;
+  const titleEl = $("lyricsPreviewTitle");
+  const currentEl = $("lyricsPreviewCurrent");
+  const nextEl = $("lyricsPreviewNext");
+  if (!currentEl || !nextEl) return;
+  const lane = lyricsPreviewLane();
+  const title = `歌词预览${lane && lane.name ? ` · ${lane.name}` : ""}`;
+  if (title !== lyricsPreviewRendered.title) {
+    if (titleEl) titleEl.textContent = title;
+    lyricsPreviewRendered.title = title;
+  }
+  const lines = lane && Array.isArray(lane.lines)
+    ? lane.lines.filter((line) => Number.isFinite(Number(line.time)))
+    : [];
+  let current = null;
+  let next = null;
+  if (lines.length) {
+    const now = Math.max(0, state.playhead);
+    let index = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      if (lyricLineTime(lane, lines[i]) <= now + 0.03) index = i;
+      else break;
+    }
+    current = index >= 0 ? lines[index] : null;
+    next = lines[index + 1] || null;
+  }
+  const currentText = current ? (String(current.text || "").trim() || "♪") : "♪";
+  const nextText = next ? String(next.text || "").trim() : "";
+  if (currentText !== lyricsPreviewRendered.current) {
+    currentEl.textContent = currentText;
+    lyricsPreviewRendered.current = currentText;
+  }
+  if (nextText !== lyricsPreviewRendered.next) {
+    nextEl.textContent = nextText;
+    lyricsPreviewRendered.next = nextText;
+  }
+}
+
+function saveLyricsPreviewState() {
+  const box = $("lyricsPreview");
+  if (!box) return;
+  try {
+    localStorage.setItem(LYRICS_PREVIEW_KEY, JSON.stringify({
+      x: parseFloat(box.style.left),
+      y: parseFloat(box.style.top),
+      visible: !box.classList.contains("hidden"),
+    }));
+  } catch (error) {
+    // 隐私模式下忽略存储失败
+  }
+}
+
+function setLyricsPreviewVisible(visible) {
+  const box = $("lyricsPreview");
+  if (!box) return;
+  box.classList.toggle("hidden", !visible);
+  if (visible) {
+    if (!box.style.left || !box.style.top) {
+      const rect = box.getBoundingClientRect();
+      const x = Math.max(8, Math.round((window.innerWidth - rect.width) / 2));
+      const y = Math.max(8, Math.round(window.innerHeight - rect.height - 72));
+      box.style.left = `${x}px`;
+      box.style.top = `${y}px`;
+    }
+    lyricsPreviewRendered = { title: null, current: null, next: null };
+    updateLyricsPreview();
+  }
+  saveLyricsPreviewState();
+}
+
+(function initLyricsPreview() {
+  const box = $("lyricsPreview");
+  const handle = $("lyricsPreviewHandle");
+  const close = $("btnLyricsPreviewClose");
+  if (!box || !handle) return;
+  let saved = null;
+  try {
+    saved = JSON.parse(localStorage.getItem(LYRICS_PREVIEW_KEY) || "null");
+  } catch (error) {
+    saved = null;
+  }
+  if (saved && Number.isFinite(saved.x) && Number.isFinite(saved.y)) {
+    box.style.left = `${saved.x}px`;
+    box.style.top = `${saved.y}px`;
+  }
+  const clampPosition = (x, y) => ({
+    x: clamp(x, 8, Math.max(8, window.innerWidth - box.offsetWidth - 8)),
+    y: clamp(y, 8, Math.max(8, window.innerHeight - box.offsetHeight - 8)),
+  });
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || event.target.closest("button")) return;
+    event.preventDefault();
+    const rect = box.getBoundingClientRect();
+    lyricsPreviewDrag = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
+    handle.setPointerCapture(event.pointerId);
+    box.classList.add("dragging");
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (!lyricsPreviewDrag) return;
+    const point = clampPosition(
+      event.clientX - lyricsPreviewDrag.dx,
+      event.clientY - lyricsPreviewDrag.dy,
+    );
+    box.style.left = `${Math.round(point.x)}px`;
+    box.style.top = `${Math.round(point.y)}px`;
+  });
+  const endDrag = (event) => {
+    if (!lyricsPreviewDrag) return;
+    lyricsPreviewDrag = null;
+    box.classList.remove("dragging");
+    try {
+      handle.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    saveLyricsPreviewState();
+  };
+  handle.addEventListener("pointerup", endDrag);
+  handle.addEventListener("pointercancel", endDrag);
+  // 兜底：指针在窗口外释放时也要结束拖动，避免指针状态卡住影响下拉框
+  window.addEventListener("pointerup", () => {
+    if (!lyricsPreviewDrag) return;
+    lyricsPreviewDrag = null;
+    box.classList.remove("dragging");
+    saveLyricsPreviewState();
+  });
+  if (close) close.addEventListener("click", () => setLyricsPreviewVisible(false));
+  if (saved && saved.visible) setLyricsPreviewVisible(true);
+})();
 
 let eqTrackId = null;
 let eqBands = [];
@@ -4578,18 +6004,8 @@ let eqSaveTimer = null;
 let eqDragBand = null;
 
 function normalizeEqBands(raw) {
-  return TRACK_EQ_DEFAULT.map((fallback, index) => {
-    const band = Array.isArray(raw) ? raw[index] : null;
-    if (!band) return { ...fallback };
-    return {
-      type: ["lowshelf", "peaking", "highshelf"].includes(band.type)
-        ? band.type
-        : fallback.type,
-      freq: clamp(Number(band.freq) || fallback.freq, 20, 20000),
-      gain: clamp(Number(band.gain) || 0, -18, 18),
-      q: clamp(Number(band.q) || fallback.q, 0.1, 10),
-    };
-  });
+  // 频段默认值与取值范围由后端 spec 决定（audio-spec.js 负责缓存）
+  return trackEqBands({ eq: raw });
 }
 
 function formatBandsGain(value) {
@@ -4604,7 +6020,19 @@ function openTrackEq(trackId) {
   eqBands = normalizeEqBands(track.eq);
   $("trackEqTitle").textContent = `轨道均衡 · ${track.name}`;
   $("trackEqDialog").classList.remove("hidden");
+  ensureTrackEqPosition();
   renderTrackEqDialog();
+}
+
+// EQ 浮动窗口第一次打开时放到工作区右上角，之后可自由拖动
+function ensureTrackEqPosition() {
+  const dialog = $("trackEqDialog");
+  if (!dialog || dialog.dataset.positioned === "1") return;
+  const rect = dialog.getBoundingClientRect();
+  const left = Math.max(8, Math.min(window.innerWidth - rect.width - 280, window.innerWidth - rect.width - 8));
+  dialog.style.left = `${left}px`;
+  dialog.style.top = "72px";
+  dialog.dataset.positioned = "1";
 }
 
 function closeTrackEq() {
@@ -4617,6 +6045,9 @@ function closeTrackEq() {
 function renderTrackEqDialog() {
   const list = $("trackEqBands");
   if (!list) return;
+  const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
+  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
+  const [qMin, qMax] = AUDIO_SPEC.track_eq.q_range;
   list.innerHTML = eqBands.map((band, index) => `
     <div class="teq-band">
       <span class="teq-index" style="--band-color:${TRACK_EQ_COLORS[index]}">${index + 1}</span>
@@ -4626,14 +6057,14 @@ function renderTrackEqDialog() {
         <option value="highshelf" ${band.type === "highshelf" ? "selected" : ""}>高架</option>
       </select>
       <label class="teq-field">频率
-        <input type="number" min="20" max="20000" step="10" value="${Math.round(band.freq)}" data-teq-freq="${index}">
+        <input type="number" min="${freqMin}" max="${freqMax}" step="10" value="${Math.round(band.freq)}" data-teq-freq="${index}">
       </label>
       <label class="teq-field teq-gain">增益
-        <input type="range" min="-18" max="18" step="0.5" value="${band.gain}" data-teq-gain="${index}">
+        <input type="range" min="${gainMin}" max="${gainMax}" step="0.5" value="${band.gain}" data-teq-gain="${index}">
         <b data-teq-gainval="${index}">${formatBandsGain(band.gain)}</b>
       </label>
       <label class="teq-field">Q
-        <input type="number" min="0.1" max="10" step="0.1" value="${band.q}" data-teq-q="${index}">
+        <input type="number" min="${qMin}" max="${qMax}" step="0.1" value="${band.q}" data-teq-q="${index}">
       </label>
     </div>
   `).join("");
@@ -4648,7 +6079,7 @@ function renderTrackEqDialog() {
   list.querySelectorAll("[data-teq-freq]").forEach((input) => {
     input.addEventListener("input", () => {
       const index = Number(input.dataset.teqFreq);
-      eqBands[index].freq = clamp(Number(input.value) || 20, 20, 20000);
+      eqBands[index].freq = clamp(Number(input.value) || freqMin, freqMin, freqMax);
       drawTrackEqCurve();
       scheduleTrackEqSave();
     });
@@ -4656,7 +6087,7 @@ function renderTrackEqDialog() {
   list.querySelectorAll("[data-teq-gain]").forEach((input) => {
     input.addEventListener("input", () => {
       const index = Number(input.dataset.teqGain);
-      eqBands[index].gain = clamp(Number(input.value) || 0, -18, 18);
+      eqBands[index].gain = clamp(Number(input.value) || 0, gainMin, gainMax);
       updateTrackEqControls(index);
       drawTrackEqCurve();
       scheduleTrackEqSave();
@@ -4665,7 +6096,7 @@ function renderTrackEqDialog() {
   list.querySelectorAll("[data-teq-q]").forEach((input) => {
     input.addEventListener("input", () => {
       const index = Number(input.dataset.teqQ);
-      eqBands[index].q = clamp(Number(input.value) || 0.1, 0.1, 10);
+      eqBands[index].q = clamp(Number(input.value) || qMin, qMin, qMax);
       drawTrackEqCurve();
       scheduleTrackEqSave();
     });
@@ -4699,7 +6130,7 @@ function drawTrackEqCurve() {
   if (!canvas) return;
   const dpr = window.devicePixelRatio || 1;
   const width = canvas.clientWidth || 380;
-  const height = 200;
+  const height = canvas.clientHeight || 200;
   canvas.width = Math.round(width * dpr);
   canvas.height = Math.round(height * dpr);
   const ctx = canvas.getContext("2d");
@@ -4708,15 +6139,15 @@ function drawTrackEqCurve() {
 
   const padX = 12;
   const padY = 12;
-  const fMin = 20;
-  const fMax = 20000;
+  const [fMin, fMax] = AUDIO_SPEC.track_eq.freq_range;
+  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
   const px = (freq) => padX + (Math.log(freq / fMin) / Math.log(fMax / fMin)) * (width - padX * 2);
-  const py = (db) => height / 2 - (clamp(db, -18, 18) / 18) * (height / 2 - padY);
+  const py = (db) => height / 2 - (clamp(db, gainMin, gainMax) / gainMax) * (height / 2 - padY);
 
   ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
   ctx.fillStyle = "rgba(139, 152, 165, 0.75)";
   ctx.font = "9px sans-serif";
-  [-18, -9, 9, 18].forEach((db) => {
+  [gainMin, gainMin / 2, gainMax / 2, gainMax].forEach((db) => {
     const y = py(db);
     ctx.beginPath();
     ctx.moveTo(padX, y);
@@ -4759,13 +6190,20 @@ function drawTrackEqCurve() {
     const x = px(band.freq);
     const y = py(band.gain);
     ctx.beginPath();
-    ctx.arc(x, y, 4, 0, Math.PI * 2);
+    ctx.arc(x, y, eqDragBand === index ? 6 : 4.5, 0, Math.PI * 2);
     ctx.fillStyle = TRACK_EQ_COLORS[index];
     ctx.fill();
-    ctx.strokeStyle = "#0d1012";
-    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = eqDragBand === index ? "#ffffff" : "#0d1012";
+    ctx.lineWidth = eqDragBand === index ? 1.8 : 1.4;
     ctx.stroke();
+    ctx.fillStyle = "rgba(8, 11, 13, 0.85)";
+    ctx.font = "bold 9px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(String(index + 1), x, y + 0.5);
   });
+  ctx.textAlign = "start";
+  ctx.textBaseline = "alphabetic";
 }
 
 function scheduleTrackEqSave() {
@@ -4799,9 +6237,15 @@ function trackEqPosition(event) {
 function applyTrackEqPointer(x, y, width, height) {
   if (eqDragBand === null) return;
   const padX = 12;
+  const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
+  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
   const ratio = clamp((x - padX) / Math.max(1, width - padX * 2), 0, 1);
-  eqBands[eqDragBand].freq = clamp(20 * Math.pow(20000 / 20, ratio), 20, 20000);
-  eqBands[eqDragBand].gain = clamp((height / 2 - y) / (height / 2 - 12) * 18, -18, 18);
+  eqBands[eqDragBand].freq = clamp(
+    freqMin * Math.pow(freqMax / freqMin, ratio), freqMin, freqMax,
+  );
+  eqBands[eqDragBand].gain = clamp(
+    (height / 2 - y) / (height / 2 - 12) * gainMax, gainMin, gainMax,
+  );
   updateTrackEqControls(eqDragBand);
   drawTrackEqCurve();
   scheduleTrackEqSave();
@@ -4817,22 +6261,69 @@ $("btnTrackEqReset").addEventListener("click", () => {
 $("trackEqCanvas").addEventListener("pointerdown", (event) => {
   const pos = trackEqPosition(event);
   const padX = 12;
-  const px = (freq) => padX + (Math.log(freq / 20) / Math.log(20000 / 20)) * (pos.width - padX * 2);
-  const py = (db) => pos.height / 2 - (clamp(db, -18, 18) / 18) * (pos.height / 2 - 12);
-  let nearest = -1;
-  let best = 18;
+  const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
+  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
+  const px = (freq) => padX + (Math.log(freq / freqMin) / Math.log(freqMax / freqMin)) * (pos.width - padX * 2);
+  const py = (db) => pos.height / 2 - (clamp(db, gainMin, gainMax) / gainMax) * (pos.height / 2 - 12);
+  // 在曲线任意位置按下都会抓取最近的频段，而不是只能点中小圆点
+  let nearest = 0;
+  let best = Infinity;
   eqBands.forEach((band, index) => {
-    const distance = Math.hypot(px(band.freq) - pos.x, py(band.gain) - pos.y);
+    const distance = Math.abs(px(band.freq) - pos.x)
+      + Math.abs(py(band.gain) - pos.y) * 0.12;
     if (distance < best) {
       best = distance;
       nearest = index;
     }
   });
-  if (nearest < 0) return;
   eqDragBand = nearest;
   $("trackEqCanvas").setPointerCapture(event.pointerId);
   applyTrackEqPointer(pos.x, pos.y, pos.width, pos.height);
   event.preventDefault();
+});
+
+$("trackEqCanvas").addEventListener("wheel", (event) => {
+  const pos = trackEqPosition(event);
+  const padX = 12;
+  const px = (freq) => padX + (Math.log(freq / 20) / Math.log(20000 / 20)) * (pos.width - padX * 2);
+  let nearest = 0;
+  let best = Infinity;
+  eqBands.forEach((band, index) => {
+    const distance = Math.abs(px(band.freq) - pos.x);
+    if (distance < best) {
+      best = distance;
+      nearest = index;
+    }
+  });
+  const band = eqBands[nearest];
+  if (!band) return;
+  const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
+  band.q = clamp(band.q * factor, 0.1, 10);
+  updateTrackEqControls(nearest);
+  drawTrackEqCurve();
+  scheduleTrackEqSave();
+  event.preventDefault();
+}, { passive: false });
+
+$("trackEqCanvas").addEventListener("dblclick", (event) => {
+  const pos = trackEqPosition(event);
+  const padX = 12;
+  const px = (freq) => padX + (Math.log(freq / 20) / Math.log(20000 / 20)) * (pos.width - padX * 2);
+  let nearest = 0;
+  let best = Infinity;
+  eqBands.forEach((band, index) => {
+    const distance = Math.abs(px(band.freq) - pos.x);
+    if (distance < best) {
+      best = distance;
+      nearest = index;
+    }
+  });
+  const band = eqBands[nearest];
+  if (!band) return;
+  band.gain = 0;
+  updateTrackEqControls(nearest);
+  drawTrackEqCurve();
+  scheduleTrackEqSave();
 });
 
 $("trackEqCanvas").addEventListener("pointermove", (event) => {
@@ -4851,6 +6342,47 @@ $("trackEqCanvas").addEventListener("pointerup", (event) => {
   }
   flushTrackEq();
 });
+
+// 拖动 EQ 标题栏移动浮动窗口；右下角还可拖拽调整大小
+let eqWindowDrag = null;
+const eqDialogEl = $("trackEqDialog");
+const eqHeadEl = eqDialogEl ? eqDialogEl.querySelector(".eq-dialog-head") : null;
+if (eqHeadEl) {
+  eqHeadEl.addEventListener("pointerdown", (event) => {
+    if (event.target.closest("button")) return;
+    const rect = eqDialogEl.getBoundingClientRect();
+    eqWindowDrag = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
+    eqHeadEl.setPointerCapture(event.pointerId);
+    eqDialogEl.classList.add("dragging");
+    event.preventDefault();
+  });
+  eqHeadEl.addEventListener("pointermove", (event) => {
+    if (!eqWindowDrag) return;
+    const rect = eqDialogEl.getBoundingClientRect();
+    const left = clamp(event.clientX - eqWindowDrag.dx, 4, window.innerWidth - rect.width - 4);
+    const top = clamp(event.clientY - eqWindowDrag.dy, 4, window.innerHeight - 44);
+    eqDialogEl.style.left = `${left}px`;
+    eqDialogEl.style.top = `${top}px`;
+  });
+  const endEqWindowDrag = (event) => {
+    if (!eqWindowDrag) return;
+    eqWindowDrag = null;
+    eqDialogEl.classList.remove("dragging");
+    try {
+      eqHeadEl.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已释放
+    }
+  };
+  eqHeadEl.addEventListener("pointerup", endEqWindowDrag);
+  eqHeadEl.addEventListener("pointercancel", endEqWindowDrag);
+}
+if (eqDialogEl && typeof ResizeObserver !== "undefined") {
+  const eqResizeObserver = new ResizeObserver(() => {
+    if (!eqDialogEl.classList.contains("hidden")) drawTrackEqCurve();
+  });
+  eqResizeObserver.observe(eqDialogEl);
+}
 
 async function detectProjectBpm() {
   const selected = selectedClips();
@@ -4885,7 +6417,7 @@ async function detectProjectBpm() {
   setStatus(`正在检测 BPM（${source}）…`);
   try {
     const result = await api.detectBpm(clip.asset_id, clip.src_in, clip.src_out);
-    const bpm = Math.round(result.bpm);
+    const bpm = Math.round(result.bpm * 100) / 100;
     await api.updateProject(state.activeProjectId, { bpm });
     await syncProject({ preserveView: true });
     player.setMetronome(state.metronome, state);
@@ -4904,15 +6436,32 @@ async function detectProjectBpm() {
 }
 
 $("trackHeaders").addEventListener("click", async (event) => {
-  const lyricHead = event.target.closest(".lyrics-head");
+  // 正在行内输入时不要重建轨道头，否则输入框会被销毁
+  if (event.target.closest('[contenteditable="true"]')) return;
+  const lyricHead = event.target.closest(".lyric-track");
   if (lyricHead) {
-    state.activeLyricLane = clamp(
+    const laneIndex = clamp(
       Number(lyricHead.dataset.lyricLane) || 0,
       0,
       Math.max(0, state.lyrics.lanes.length - 1),
     );
+    if (event.target.closest(".th-name")) {
+      state.activeLyricLane = laneIndex;
+      renderTrackHeaders();
+      renameLyricLane(laneIndex);
+      return;
+    }
+    // 和音频轨一样：单击只选中轨道，具体操作交给按钮
+    state.activeLyricLane = laneIndex;
     renderTrackHeaders();
-    openLyricsDialog();
+    draw();
+    const button = event.target.closest("button[data-lyric-head-act]");
+    if (button) {
+      const act = button.dataset.lyricHeadAct;
+      if (act === "open") openLyricsDialog();
+      else if (act === "up") await moveLyricLane(laneIndex, -1);
+      else if (act === "down") await moveLyricLane(laneIndex, 1);
+    }
     return;
   }
   const header = event.target.closest(".track-header");
@@ -4920,6 +6469,17 @@ $("trackHeaders").addEventListener("click", async (event) => {
   const track = state.tracks.find((item) => item.id === header.dataset.track);
   if (!track) return;
   state.activeTrackIndex = state.tracks.indexOf(track);
+
+  if (event.target.closest(".th-name")) {
+    renderTrackHeaders();
+    renameTrack(track);
+    return;
+  }
+  const volumeLabel = event.target.closest(".th-vol-val");
+  if (volumeLabel) {
+    editTrackVolume(track, volumeLabel.querySelector(".vol-num") || volumeLabel);
+    return;
+  }
 
   const button = event.target.closest("button[data-act]");
   if (!button) return;
@@ -4942,34 +6502,66 @@ $("trackHeaders").addEventListener("click", async (event) => {
   }
 });
 
+// 单击轨道头右侧的百分比，直接输入精确音量
+function editTrackVolume(track, element) {
+  startInlineNumber(element, String(Math.round((track.volume ?? 1) * 100)), async (num) => {
+    const volume = clamp(num, 0, 150) / 100;
+    track.volume = volume;
+    element.textContent = String(Math.round(volume * 100));
+    const header = element.closest(".track-header");
+    const slider = header ? header.querySelector('input[data-act="volume"]') : null;
+    if (slider) slider.value = volume;
+    player.applyMix(state);
+    updateMixerFader(track);
+    refreshRenderCommand();
+    try {
+      await api.patchTrack(track.id, { volume });
+    } catch (error) {
+      setStatus(`音量更新失败：${error.message}`, "error");
+    }
+  });
+}
+
 $("trackHeaders").addEventListener("dblclick", (event) => {
-  const lyricHead = event.target.closest(".lyrics-head");
+  const nameEl = event.target.closest(".th-name");
+  if (!nameEl) return;
+  const lyricHead = nameEl.closest(".lyric-track");
   if (lyricHead) {
     renameLyricLane(Number(lyricHead.dataset.lyricLane) || 0);
     return;
   }
-  const nameEl = event.target.closest(".th-name");
-  if (!nameEl) return;
   const header = nameEl.closest(".track-header");
+  if (!header) return;
   const track = state.tracks.find((item) => item.id === header.dataset.track);
   if (track) renameTrack(track);
 });
 
 $("trackHeaders").addEventListener("contextmenu", (event) => {
-  const lyricHead = event.target.closest(".lyrics-head");
+  event.preventDefault();
+  const lyricHead = event.target.closest(".lyric-track");
   if (lyricHead) {
     event.preventDefault();
     const laneIndex = Number(lyricHead.dataset.lyricLane) || 0;
     state.activeLyricLane = clamp(laneIndex, 0, Math.max(0, state.lyrics.lanes.length - 1));
     renderTrackHeaders();
+    const laneCount = state.lyrics.lanes.length;
     showContextMenu(event.clientX, event.clientY, [
-      { label: "编辑这条歌词轨…", action: openLyricsDialog },
+      { label: "编辑歌词…", action: openLyricsDialog },
       { label: "重命名歌词轨…", action: () => renameLyricLane(laneIndex) },
-      { label: "新增歌词轨", action: addLyricLane },
+      { label: "歌词预览", action: () => setLyricsPreviewVisible(true) },
+      laneIndex > 0
+        ? { label: "上移歌词轨", action: () => moveLyricLane(laneIndex, -1) }
+        : null,
+      laneIndex < laneCount - 1
+        ? { label: "下移歌词轨", action: () => moveLyricLane(laneIndex, 1) }
+        : null,
+      { separator: true },
+      { label: "添加音频轨", action: addTrack },
+      { label: "添加歌词轨", action: addLyricLane },
       { label: "管理轨道…", action: openTracksDialog },
       { separator: true },
       { label: "删除这条歌词轨", danger: true, action: () => deleteLyricLane(laneIndex) },
-    ]);
+    ].filter(Boolean));
     return;
   }
   const header = event.target.closest(".track-header");
@@ -4988,19 +6580,8 @@ $("trackHeaders").addEventListener("contextmenu", (event) => {
   if (!track) return;
   const index = state.tracks.indexOf(track);
   state.activeTrackIndex = index;
-  showContextMenu(event.clientX, event.clientY, [
-    { label: "重命名轨道…", action: () => renameTrack(track) },
-    { label: "轨道均衡…", action: () => openTrackEq(track.id) },
-    { separator: true },
-    { label: "添加音频轨", action: addTrack },
-    { label: "添加歌词轨", action: addLyricLane },
-    { label: "管理轨道…", action: openTracksDialog },
-    { separator: true },
-    index > 0 ? { label: "上移轨道", action: () => moveTrackById(track.id, "up") } : null,
-    index < state.tracks.length - 1 ? { label: "下移轨道", action: () => moveTrackById(track.id, "down") } : null,
-    { separator: true },
-    { label: "删除轨道", danger: true, action: () => removeTrackById(track.id) },
-  ].filter(Boolean));
+  renderTrackHeaders();
+  showContextMenu(event.clientX, event.clientY, trackContextItems(track, index));
 });
 
 let volumeTimer = null;
@@ -5010,6 +6591,8 @@ $("trackHeaders").addEventListener("input", (event) => {
   const track = state.tracks.find((item) => item.id === header.dataset.track);
   if (!track) return;
   track.volume = Number(event.target.value);
+  const volumeLabel = header.querySelector(".th-vol-val");
+  setVolumeText(volumeLabel, Math.round(track.volume * 100));
   player.applyMix(state);
   updateMixerFader(track);
   refreshRenderCommand();
@@ -5049,7 +6632,7 @@ async function saveProjectTempo(patch, message) {
 
 $("bpmInput").addEventListener("change", (event) => {
   const raw = Number(event.target.value);
-  const bpm = clamp(Number.isFinite(raw) ? Math.round(raw) : 120, 20, 300);
+  const bpm = clamp(Number.isFinite(raw) ? Math.round(raw * 100) / 100 : 120, 20, 300);
   event.target.value = String(bpm);
   state.bpm = bpm;
   draw();
@@ -5084,7 +6667,15 @@ $("btnSpectrum").addEventListener("click", () => {
 });
 
 $("btnSplit").addEventListener("click", splitSelected);
-$("btnAddTrack").addEventListener("click", addTrack);
+$("btnAddTrack").addEventListener("click", (event) => {
+  const rect = event.currentTarget.getBoundingClientRect();
+  showContextMenu(rect.left, rect.bottom + 4, [
+    { label: "添加音频轨", action: addTrack },
+    { label: "添加歌词轨", action: addLyricLane },
+    { separator: true },
+    { label: "管理轨道…", action: openTracksDialog },
+  ]);
+});
 $("btnTracksClose").addEventListener("click", () => $("tracksDialog").classList.add("hidden"));
 $("btnTracksAddAudio").addEventListener("click", () => tracksManageAction("add-audio"));
 $("btnTracksAddLyrics").addEventListener("click", () => tracksManageAction("add-lyrics"));
@@ -5112,9 +6703,50 @@ $("btnMetronome").addEventListener("click", () => {
   player.setMetronome(state.metronome, state);
   setStatus(state.metronome ? "节拍器已开启（播放时按 BPM 发声）" : "节拍器已关闭");
 });
+$("timecode").addEventListener("click", (event) => {
+  const seg = event.target.closest(".tc-seg");
+  if (seg) {
+    event.stopPropagation();
+    startTimecodeEdit(seg);
+    return;
+  }
+  openGotoDialog();
+});
+$("btnGotoClose").addEventListener("click", () => $("gotoDialog").classList.add("hidden"));
+$("btnGotoApply").addEventListener("click", applyGoto);
+$("gotoUnit").addEventListener("change", () => {
+  $("gotoValue").value = formatGotoValue($("gotoUnit").value, state.playhead);
+  updateGotoPreview();
+});
+$("gotoValue").addEventListener("input", updateGotoPreview);
+$("gotoValue").addEventListener("keydown", (event) => {
+  event.stopPropagation();
+  if (event.key === "Enter") {
+    event.preventDefault();
+    applyGoto();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    $("gotoDialog").classList.add("hidden");
+  }
+});
+$("gotoDialog").addEventListener("click", (event) => {
+  if (event.target.id === "gotoDialog") $("gotoDialog").classList.add("hidden");
+});
 $("btnMarker").addEventListener("click", addMarker);
-$("btnDelete").addEventListener("click", deleteSelected);
-$("btnExport").addEventListener("click", exportProject);
+$("btnDelete").addEventListener("click", deleteAllSelected);
+$("btnExport").addEventListener("click", openExportDialog);
+$("btnExportClose").addEventListener("click", () => $("exportDialog").classList.add("hidden"));
+$("btnExportCancel").addEventListener("click", () => $("exportDialog").classList.add("hidden"));
+$("btnExportStart").addEventListener("click", exportProject);
+$("exportDialog").addEventListener("click", (event) => {
+  if (event.target.id === "exportDialog") $("exportDialog").classList.add("hidden");
+});
+$("exportFormat").addEventListener("change", updateExportForm);
+$("exportSampleRate").addEventListener("change", updateExportForm);
+$("exportChannels").addEventListener("change", updateExportForm);
+$("exportBitDepth").addEventListener("change", updateExportForm);
+$("exportBitrate").addEventListener("change", updateExportForm);
+$("exportLyricsFile").addEventListener("change", updateExportForm);
 $("btnFit").addEventListener("click", fitView);
 $("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 2, viewCenterTime()));
 $("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 2, viewCenterTime()));
@@ -5194,7 +6826,7 @@ window.addEventListener("keydown", (event) => {
       }
       if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
-        deleteSelectedLyrics();
+        deleteAllSelected();
         return;
       }
       if (event.key === "Enter") {
@@ -5238,10 +6870,15 @@ window.addEventListener("keydown", (event) => {
       duplicateSelection();
       return;
     }
+    if (combo === "g") {
+      event.preventDefault();
+      openGotoDialog();
+      return;
+    }
   }
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
     event.preventDefault();
-    selectAllClips();
+    selectAllItems();
     return;
   }
   if (!event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -5281,7 +6918,7 @@ window.addEventListener("keydown", (event) => {
     togglePlay();
   } else if (event.key === "Delete" || event.key === "Backspace") {
     event.preventDefault();
-    deleteSelected();
+    deleteAllSelected();
   } else if (event.key.toLowerCase() === "s") {
     splitSelected();
   } else if (event.key.toLowerCase() === "l") {

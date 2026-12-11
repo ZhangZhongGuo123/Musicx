@@ -7,7 +7,9 @@ async function request(url, options = {}) {
     data = await response.json();
   }
   if (!response.ok) {
-    throw new Error((data && data.error) || `请求失败 (${response.status})`);
+    const error = new Error((data && data.error) || `请求失败 (${response.status})`);
+    error.status = response.status;
+    throw error;
   }
   return data;
 }
@@ -105,6 +107,8 @@ export const api = {
 
   deleteTrack: (id) => request(`/api/tracks/${id}`, { method: "DELETE" }),
 
+  duplicateTrack: (id) => request(`/api/tracks/${id}/duplicate`, { method: "POST" }),
+
   moveTrack: (id, direction) => request(`/api/tracks/${id}/move`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -199,7 +203,31 @@ export const api = {
 
   deleteFavorite: (id) => request(`/api/favorites/${id}`, { method: "DELETE" }),
 
-  getEngines: () => request("/api/engines"),
+  getEngines: (force = false) => request(`/api/engines${force ? "?force=1" : ""}`),
+
+  getModels: () => request("/api/models"),
+
+  scanModels: () => request("/api/models/scan", { method: "POST" }),
+
+  getStorage: (minAgeHours = 6) => request(`/api/storage?min_age_hours=${minAgeHours}`),
+
+  cleanupStorage: (categories, minAgeHours = 6) => request("/api/storage/cleanup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ categories, min_age_hours: minAgeHours }),
+  }),
+
+  addModelRoot: (path, engine = "any") => request("/api/models/roots", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, engine }),
+  }),
+
+  removeModelRoot: (path) => request("/api/models/roots", {
+    method: "DELETE",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path }),
+  }),
 
   separate: (clipId, options) => request("/api/separate", {
     method: "POST",
@@ -207,7 +235,15 @@ export const api = {
     body: JSON.stringify({ clip_id: clipId, ...options }),
   }),
 
+  splitVocals: (clipId, model) => request(`/api/clips/${clipId}/vocal-split`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model }),
+  }),
+
   getTask: (id) => request(`/api/tasks/${id}`),
+
+  cancelTask: (id) => request(`/api/tasks/${id}/cancel`, { method: "POST" }),
 
   updateRemix: (id, gains) => request(`/api/remixes/${id}`, {
     method: "PATCH",
@@ -215,5 +251,9 @@ export const api = {
     body: JSON.stringify({ gains }),
   }),
 
-  exportProject: () => request("/api/export", { method: "POST" }),
+  exportProject: (options = {}) => request("/api/export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(options),
+  }),
 };

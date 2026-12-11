@@ -1,0 +1,17 @@
+<svg
+  class="ui-icon eraser"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="currentColor"
+  stroke-width="2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <g transform="rotate(45 12 12)">
+    <rect x="5.5" y="3.75" width="13" height="16.5" rx="3.2" />
+    <path d="M5.6 16.1h12.8" />
+  </g>
+</svg>

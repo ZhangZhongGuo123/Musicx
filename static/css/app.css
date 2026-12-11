@@ -22,6 +22,9 @@
   --ruler-h: 28px;
   --track-h: 72px;
   --radius: 5px;
+  /* 手形光标用 Drag.svg；时间轴双向箭头用旋转 90° 后的 Scroll.svg */
+  --cursor-grab: url("/static/assets/cursors/Drag.svg") 4 4, grab;
+  --cursor-grabbing: url("/static/assets/cursors/Drag.svg") 4 4, grabbing;
 }
 
 * {
@@ -82,12 +85,12 @@ input {
   flex: none;
 }
 
-.brand-mark {
-  width: 7px;
-  height: 7px;
-  border-radius: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 8px rgba(34, 211, 238, 0.7);
+.brand-logo {
+  width: 22px;
+  height: 22px;
+  display: block;
+  border-radius: 5px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08);
 }
 
 .project-name {
@@ -151,6 +154,63 @@ input {
   background: var(--accent-soft);
   color: var(--accent);
 }
+
+/* ---------------- SVG 资源图标 ----------------
+   用遮罩把单色 SVG 当作图标使用，颜色跟随 currentColor，
+   这样悬停/激活状态可以直接复用按钮的文字颜色。 */
+.ui-icon {
+  display: inline-block;
+  width: 13px;
+  height: 13px;
+  flex: none;
+  vertical-align: -2px;
+  background: currentColor;
+  -webkit-mask: var(--icon) center / contain no-repeat;
+  mask: var(--icon) center / contain no-repeat;
+  pointer-events: none;
+}
+
+.icon-btn .ui-icon,
+.tool-btn .ui-icon {
+  width: 14px;
+  height: 14px;
+  vertical-align: middle;
+}
+
+.chip .ui-icon,
+.primary .ui-icon,
+.mini .ui-icon {
+  margin-right: 4px;
+}
+
+.icon-btn .ui-icon,
+.tool-btn .ui-icon {
+  margin-right: 0;
+}
+
+.icon-undo { --icon: url("/static/assets/buttons/Undo.svg"); }
+.icon-redo { --icon: url("/static/assets/buttons/Redo.svg"); }
+.icon-save { --icon: url("/static/assets/buttons/Save.svg"); }
+.icon-star { --icon: url("/static/assets/buttons/Star.svg"); }
+.icon-pin { --icon: url("/static/assets/buttons/Pin.svg"); }
+.icon-grid { --icon: url("/static/assets/buttons/Grid.svg"); }
+.icon-loop { --icon: url("/static/assets/buttons/Loop.svg"); }
+.icon-zoom-in { --icon: url("/static/assets/buttons/ZoomIn.svg"); }
+.icon-zoom-out { --icon: url("/static/assets/buttons/ZoomOut.svg"); }
+.icon-zoom-fit { --icon: url("/static/assets/buttons/ZoomFit.svg"); }
+.icon-pencil { --icon: url("/static/assets/buttons/Pencil.svg"); }
+.icon-scissors { --icon: url("/static/assets/buttons/Scissors.svg"); }
+.icon-cutter { --icon: url("/static/assets/cursors/Cutter.svg"); }
+.icon-attachment { --icon: url("/static/assets/buttons/Attachment.svg"); }
+.icon-waves { --icon: url("/static/assets/buttons/Waves.svg"); }
+.icon-speaker { --icon: url("/static/assets/buttons/Speaker.svg"); }
+.icon-glue { --icon: url("/static/assets/buttons/Glue.svg"); }
+.icon-eraser { --icon: url("/static/assets/buttons/Eraser.svg"); }
+.icon-reverse { --icon: url("/static/assets/dc-reverse.svg"); }
+.icon-drag { --icon: url("/static/assets/cursors/Drag.svg"); }
+.icon-select { --icon: url("/static/assets/cursors/Select.svg"); }
+.icon-text { --icon: url("/static/assets/cursors/Text.svg"); }
+.icon-scroll { --icon: url("/static/assets/cursors/Scroll.svg"); }
 
 .project-select {
   height: 24px;
@@ -234,6 +294,17 @@ input {
   border-color: var(--accent-line);
 }
 
+.sr-badge {
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  color: var(--muted);
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
 .top-actions {
   display: flex;
   align-items: center;
@@ -311,13 +382,74 @@ input {
 }
 
 .timecode {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  min-width: 118px;
+  padding: 1px 4px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  user-select: none;
+}
+
+.timecode:hover {
+  border-color: var(--border);
+  background: var(--panel-2);
+}
+
+.tc-line {
+  display: flex;
+  align-items: baseline;
+  gap: 1px;
   font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
-  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.15;
+}
+
+.tc-seg {
+  min-width: 13px;
+  padding: 0 2px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 10px;
   color: var(--muted);
-  letter-spacing: 0.3px;
-  min-width: 132px;
-  text-align: right;
-  padding-right: 2px;
+  text-align: center;
+  cursor: url("/static/assets/cursors/Text.svg") 1 3, text;
+}
+
+.tc-bar,
+.tc-min {
+  min-width: 20px;
+}
+
+.tc-samples {
+  min-width: 64px;
+}
+
+/* 只显示当前时间轴单位对应的那一行 */
+.timecode[data-unit="bars"] [data-tc-group="seconds"],
+.timecode[data-unit="bars"] [data-tc-group="samples"],
+.timecode[data-unit="seconds"] [data-tc-group="bars"],
+.timecode[data-unit="seconds"] [data-tc-group="samples"],
+.timecode[data-unit="samples"] [data-tc-group="bars"],
+.timecode[data-unit="samples"] [data-tc-group="seconds"] {
+  display: none;
+}
+
+.tc-seg:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.timecode .tc-seg {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.tc-sep {
+  color: var(--muted-2);
+  font-size: 9px;
 }
 
 /* ---------------- 主区域 ---------------- */
@@ -360,6 +492,28 @@ main {
 .sidebar.left {
   border-right: 1px solid var(--border);
   overflow: hidden;
+  position: relative;
+}
+
+.sidebar-resizer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 8;
+}
+
+.sidebar-resizer:hover,
+.sidebar-resizer.dragging {
+  background: var(--accent-soft);
+}
+
+.panel-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .sidebar.left .panel:first-child {
@@ -447,7 +601,7 @@ main {
   align-items: center;
   padding: 5px 8px 5px 10px;
   border-left: 2px solid transparent;
-  cursor: grab;
+  cursor: var(--cursor-grab);
   user-select: none;
 }
 
@@ -465,7 +619,7 @@ main {
 }
 
 .asset-item:active {
-  cursor: grabbing;
+  cursor: var(--cursor-grabbing);
 }
 
 .asset-ext {
@@ -688,14 +842,43 @@ main {
   min-width: 0;
   min-height: 0;
   background: var(--bg);
+  position: relative;
 }
 
 .track-headers {
-  width: 190px;
+  width: var(--track-head-w, 190px);
   flex: none;
   background: var(--panel);
   border-right: 1px solid var(--border);
   overflow: hidden;
+  position: relative;
+}
+
+.workspace-resizer {
+  position: absolute;
+  top: 0;
+  width: 6px;
+  height: 100%;
+  cursor: col-resize;
+  z-index: 12;
+}
+
+.workspace-resizer:hover,
+.workspace-resizer.dragging {
+  background: var(--accent-soft);
+}
+
+.track-header-resizer {
+  left: var(--track-head-w, 190px);
+  transform: translateX(-3px);
+}
+
+.workspace-resizer.right {
+  right: 0;
+}
+
+.headers-inner {
+  will-change: transform;
 }
 
 .headers-spacer {
@@ -703,24 +886,29 @@ main {
   border-bottom: 1px solid var(--border-soft);
 }
 
-.lyrics-head {
-  height: 34px;
-  padding: 0 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+/* 歌词轨复用音频轨的轨道头结构，仅做少量类型标识 */
+.lyric-track {
   background: #121619;
-  border-bottom: 1px solid var(--border-soft);
-  color: var(--warn);
-  font-size: 10px;
-  letter-spacing: 0.06em;
 }
 
-.lyrics-head .mini {
-  height: 18px;
-  padding: 0 6px;
-  font-size: 9.5px;
+.track-header.lyric-track.active {
+  background: rgba(251, 191, 36, 0.06);
+}
+
+.lyric-track .th-kind {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted-2);
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.lyric-track .th-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .track-header {
@@ -735,6 +923,21 @@ main {
 
 .track-header:hover {
   background: var(--panel-2);
+}
+
+.track-header.child {
+  padding-left: 24px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.track-header.child::after {
+  content: "";
+  position: absolute;
+  left: 14px;
+  top: 8px;
+  bottom: 8px;
+  width: 1px;
+  background: var(--border);
 }
 
 .track-header::before {
@@ -755,6 +958,10 @@ main {
 
 .track-header.soloed {
   background: rgba(34, 211, 238, 0.06);
+}
+
+.track-header.active {
+  background: rgba(34, 211, 238, 0.05);
 }
 
 .track-header.muted .th-name,
@@ -781,6 +988,7 @@ main {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  cursor: url("/static/assets/cursors/Pencil.svg") 1 17, text;
 }
 
 .th-eq {
@@ -840,29 +1048,105 @@ main {
   cursor: pointer;
 }
 
+.th-vol-val {
+  flex: none;
+  width: 30px;
+  padding: 0 2px;
+  border-radius: 2px;
+  text-align: right;
+  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-size: 9px;
+  color: var(--muted);
+  cursor: text;
+}
+
+.th-vol-val:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .th-meta {
   font-size: 9.5px;
   color: var(--muted-2);
 }
 
-.timeline-scroll {
+/* 时间线视口：画布固定在视口上，滚动由 JS 状态驱动，不使用原生滚动容器 */
+.timeline-viewport {
   flex: 1;
   min-width: 0;
-  overflow-x: auto;
-  overflow-y: hidden;
   position: relative;
+  overflow: hidden;
+  background: var(--bg);
 }
 
-.timeline-inner {
-  position: relative;
-  min-width: 100%;
-}
-
-.timeline-scroll canvas {
-  position: sticky;
+.tl-canvas {
+  position: absolute;
   left: 0;
   top: 0;
   display: block;
+}
+
+.tl-wave {
+  z-index: 1;
+}
+
+.tl-ruler {
+  z-index: 2;
+  height: var(--ruler-h);
+}
+
+.tl-overlay {
+  z-index: 3;
+  cursor: default;
+}
+
+/* 自绘滚动条 */
+.tl-scrollbar {
+  position: absolute;
+  z-index: 4;
+  background: rgba(12, 15, 17, 0.55);
+  border-radius: 6px;
+}
+
+.tl-scrollbar.hidden {
+  display: none;
+}
+
+.tl-hbar {
+  left: 0;
+  right: 12px;
+  bottom: 0;
+  height: 10px;
+}
+
+.tl-vbar {
+  top: var(--ruler-h);
+  right: 0;
+  bottom: 12px;
+  width: 10px;
+}
+
+.tl-thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: 6px;
+  background: rgba(125, 138, 148, 0.42);
+  border: 1px solid rgba(125, 138, 148, 0.28);
+}
+
+.tl-hbar .tl-thumb {
+  height: 100%;
+  cursor: url("/static/assets/cursors/Scroll.svg") 9 9, ew-resize;
+}
+
+.tl-vbar .tl-thumb {
+  width: 100%;
+  cursor: ns-resize;
+}
+
+.tl-thumb:hover {
+  background: rgba(34, 211, 238, 0.55);
 }
 
 /* ---------------- 检查器 ---------------- */
@@ -953,6 +1237,28 @@ main {
   width: 100%;
   height: 27px;
   margin-top: 2px;
+}
+
+.separate-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.danger-outline {
+  width: 100%;
+  height: 27px;
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--danger);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.danger-outline:hover {
+  background: rgba(248, 113, 113, 0.1);
 }
 
 .mini-command {
@@ -1296,6 +1602,47 @@ main {
   color: var(--muted);
 }
 
+.remix-title-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.vocal-split-box {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-soft);
+}
+
+.vocal-split-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vocal-split-row select {
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #0f1316;
+  color: var(--text);
+  font-size: 10px;
+}
+
+.vocal-split-row button {
+  flex: none;
+}
+
+.vocal-split-state {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 9.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
 .remix-row {
   display: flex;
   align-items: center;
@@ -1325,6 +1672,31 @@ main {
   font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
   font-size: 10px;
   color: var(--muted);
+}
+
+.mixer-value.editable,
+.remix-val.editable {
+  padding: 0 2px;
+  border-radius: 2px;
+  cursor: text;
+}
+
+.mixer-value.editable:hover,
+.remix-val.editable:hover {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.vol-pct {
+  color: var(--muted-2);
+  font-size: 9px;
+  margin-left: 1px;
+}
+
+.vol-num {
+  display: inline-block;
+  min-width: 1ch;
+  text-align: right;
 }
 
 .remix-hint {
@@ -1499,22 +1871,30 @@ main {
   background: rgba(251, 191, 36, 0.12);
 }
 
-.lyrics-head.active {
-  background: #1a1c18;
+.timecode {
+  cursor: pointer;
 }
 
-.lyrics-lane-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.goto-panel {
+  width: 340px;
 }
 
-.lyrics-lane-count {
-  flex: none;
-  font-size: 9px;
-  color: var(--muted-2);
+.goto-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.goto-preview {
+  min-height: 18px;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.goto-actions {
+  display: flex;
+  justify-content: flex-end;
 }
 
 .tracks-panel {
@@ -1542,6 +1922,24 @@ main {
   padding: 6px 8px;
   border-bottom: 1px solid var(--border-soft);
   font-size: 11px;
+}
+
+.track-manage-row.child {
+  padding-left: 22px;
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.track-manage-row.child .tm-type {
+  color: var(--accent);
+}
+
+/* 原位编辑：只用内阴影提示，不改变任何尺寸/边距 */
+.inline-editing {
+  outline: none;
+  border-radius: 2px;
+  background: rgba(34, 211, 238, 0.08);
+  box-shadow: inset 0 0 0 1px var(--accent-line);
+  cursor: url("/static/assets/cursors/Text.svg") 1 3, text;
 }
 
 .track-manage-row .tm-type {
@@ -1634,6 +2032,74 @@ main {
   background: #0f1316;
   color: var(--text);
   font-size: 10.5px;
+}
+
+/* 桌面歌词：可拖动浮窗 */
+.lyrics-preview {
+  position: fixed;
+  z-index: 50;
+  min-width: 220px;
+  max-width: min(560px, calc(100vw - 16px));
+  padding: 8px 14px 12px;
+  border: 1px solid var(--accent-line);
+  border-radius: 12px;
+  background: rgba(13, 17, 20, 0.94);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+  cursor: move;
+  user-select: none;
+  /* 只让标题栏接收鼠标，避免挡住下面的下拉列表/输入框 */
+  pointer-events: none;
+}
+
+.lyrics-preview.hidden {
+  display: none;
+}
+
+.lyrics-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  pointer-events: auto;
+}
+
+.lyrics-preview-close {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.lyrics-preview-close:hover {
+  background: var(--panel-3);
+  color: var(--text);
+}
+
+.lyrics-preview-current {
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: var(--text);
+  word-break: break-word;
+}
+
+.lyrics-preview-next {
+  min-height: 1.2em;
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+  word-break: break-word;
 }
 
 .lyrics-lines {
@@ -1777,14 +2243,25 @@ main {
   position: fixed;
   z-index: 1200;
   top: 76px;
-  right: 320px;
-  width: 430px;
-  max-width: calc(100vw - 24px);
+  left: 0;
+  display: flex;
+  flex-direction: column;
+  width: 460px;
+  min-width: 340px;
+  min-height: 300px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
   padding: 10px 12px 12px;
   border: 1px solid var(--border);
   border-radius: 8px;
   background: #14181b;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.62);
+  resize: both;
+  overflow: auto;
+}
+
+.eq-dialog.dragging {
+  user-select: none;
 }
 
 .eq-dialog-head {
@@ -1794,6 +2271,12 @@ main {
   margin-bottom: 3px;
   font-size: 11px;
   color: var(--text);
+  cursor: move;
+  touch-action: none;
+}
+
+.eq-dialog-head button {
+  cursor: pointer;
 }
 
 .eq-dialog-actions {
@@ -1810,7 +2293,8 @@ main {
 .track-eq-canvas {
   display: block;
   width: 100%;
-  height: 200px;
+  flex: 1 1 200px;
+  min-height: 140px;
   margin-bottom: 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -2182,6 +2666,38 @@ main {
   border-top: 1px solid var(--border);
 }
 
+.export-panel {
+  width: 440px;
+}
+
+.export-panel .checkbox-row {
+  margin: 4px 0 8px;
+}
+
+.export-panel .op-desc {
+  margin: -4px 0 10px;
+}
+
+.export-result {
+  margin-top: 4px;
+}
+
+.export-done {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.export-done a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.export-done a:hover {
+  text-decoration: underline;
+}
+
 /* ---------------- 移动端适配 ---------------- */
 
 @media (max-width: 900px) {
@@ -2264,7 +2780,7 @@ main {
     width: 32px;
   }
 
-  .timeline-scroll canvas {
+  .tl-canvas {
     touch-action: none;
   }
 
@@ -2291,6 +2807,10 @@ main {
   }
 
   .th-vol {
+    display: none;
+  }
+
+  .th-vol-val {
     display: none;
   }
 

@@ -4,13 +4,24 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Musicx · 本地音频工作站</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='4' fill='%2322d3ee'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        if (!localStorage.getItem('musicx.setup.done')) {
+          window.location.replace('/setup');
+        }
+      } catch (err) { /* localStorage 不可用时直接进入工作区 */ }
+    })();
+  </script>
+  <link rel="icon" href="/static/assets/MusicxLogo.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/static/assets/MusicxLogo.svg">
   <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/boot.css">
 </head>
 <body>
-  <div id="app" class="hide-left">
+  <div id="app">
     <header class="topbar">
-      <div class="brand"><span class="brand-mark"></span>MUSICX</div>
+      <div class="brand"><img class="brand-logo" src="/static/assets/MusicxLogo.svg" alt="Musicx" width="22" height="22">MUSICX</div>
       <div class="project-switch">
         <select id="projectSelect" class="project-select" title="切换项目"></select>
         <button id="btnNewProject" class="icon-btn" title="新建项目">＋</button>
@@ -19,19 +30,19 @@
 
       <div class="tools">
         <button class="tool-btn active" data-tool="select" title="选择工具（V）">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.2l7.6 6.4-3.4.6 1.7 3.9-1.7.7-1.7-3.9L4 12.6z" fill="currentColor"/></svg>
+          <i class="ui-icon icon-select"></i>
         </button>
         <button class="tool-btn" data-tool="razor" title="剃刀工具（R）">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13.2L11.4 2.6l2 2L5 15.2z" fill="currentColor"/></svg>
+          <i class="ui-icon icon-cutter"></i>
         </button>
         <button class="tool-btn" data-tool="glue" title="粘合工具（G）">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6.2 2.2h3.6v2l1.2 2.2v6.4a1 1 0 01-1 1H6a1 1 0 01-1-1V6.4l1.2-2.2z" fill="none" stroke="currentColor" stroke-width="1.3"/><path d="M5.3 8.2h5.4" stroke="currentColor" stroke-width="1.3"/></svg>
+          <i class="ui-icon icon-glue"></i>
         </button>
         <button class="tool-btn" data-tool="eraser" title="橡皮擦工具（E）">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M9.6 2.6l3.8 3.8-6.4 6.4H3v-4z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M6.4 5.4l4.2 4.2" stroke="currentColor" stroke-width="1.3"/></svg>
+          <i class="ui-icon icon-eraser"></i>
         </button>
         <button class="tool-btn" data-tool="audition" title="监听工具（Y）">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 6.2h2.3L8.6 3.6v8.8L5.3 9.8H3z" fill="currentColor"/><path d="M10.8 6.1a3.2 3.2 0 010 3.8" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>
+          <i class="ui-icon icon-speaker"></i>
         </button>
         <button class="tool-btn" data-tool="zoom" title="缩放工具（Z），Alt 点击缩小">
           <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="3.6" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M9.8 9.8l3.6 3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
@@ -41,12 +52,22 @@
       <div class="transport">
         <button id="btnPlay" class="icon-btn" title="播放 / 暂停（空格）">▶</button>
         <button id="btnStop" class="icon-btn" title="停止">■</button>
-        <button id="btnLoop" class="chip" title="循环播放（L）">循环</button>
-        <div class="timecode" id="timecode">00:00.000 / 00:00.000</div>
+        <button id="btnLoop" class="chip" title="循环播放（L）"><i class="ui-icon icon-loop"></i></button>
+        <div class="timecode" id="timecode" data-unit="bars" title="单击各段直接编辑；点空白处打开定位（Ctrl+G）">
+          <div class="tc-line" data-tc-group="bars">
+            <span class="tc-seg tc-bar" data-tc="bar" title="小节">1</span><span class="tc-sep">.</span><span class="tc-seg tc-beat" data-tc="beat" title="拍">1</span><span class="tc-sep">.</span><span class="tc-seg tc-sixteenth" data-tc="sixteenth" title="十六分音符">0</span>
+          </div>
+          <div class="tc-line" data-tc-group="seconds">
+            <span class="tc-seg tc-min" data-tc="min" title="分">00</span><span class="tc-sep">:</span><span class="tc-seg tc-sec" data-tc="sec" title="秒">00</span><span class="tc-sep">.</span><span class="tc-seg tc-ms" data-tc="ms" title="毫秒">000</span>
+          </div>
+          <div class="tc-line" data-tc-group="samples">
+            <span class="tc-seg tc-samples" data-tc="samples" title="采样点">0</span><span class="tc-sep">smp</span>
+          </div>
+        </div>
         <div class="tempo">
           <label class="tempo-item" title="每分钟拍数">
             <span>BPM</span>
-            <input id="bpmInput" class="tempo-input" type="number" min="20" max="300" step="1" value="120">
+            <input id="bpmInput" class="tempo-input" type="number" min="20" max="300" step="0.01" value="120">
           </label>
           <select id="timeSigSelect" class="tempo-sig" title="拍号">
             <option value="4/4">4/4</option>
@@ -54,32 +75,34 @@
             <option value="6/8">6/8</option>
             <option value="5/4">5/4</option>
           </select>
-          <button id="btnSnap" class="chip" title="吸附到节拍网格">网格</button>
+          <span id="sampleRateBadge" class="sr-badge" title="工程采样率">48 kHz</span>
+          <button id="btnSnap" class="chip" title="吸附到节拍网格（拖动时按住 Shift 可自由移动）"><i class="ui-icon icon-grid"></i></button>
           <button id="btnDetectBpm" class="chip" title="选中片段时测选中范围；未选中时从第一条有音频的轨道自动测速">测速</button>
           <button id="btnMetronome" class="chip" title="节拍器：播放时按 BPM 与拍号发出强弱拍">节拍器</button>
         </div>
       </div>
 
       <div class="top-actions">
-        <button id="btnUndo" class="icon-btn" title="撤销（Ctrl+Z）">↶</button>
-        <button id="btnRedo" class="icon-btn" title="重做（Ctrl+Shift+Z）">↷</button>
+        <button id="btnUndo" class="icon-btn" title="撤销（Ctrl+Z）"><i class="ui-icon icon-undo"></i></button>
+        <button id="btnRedo" class="icon-btn" title="重做（Ctrl+Shift+Z）"><i class="ui-icon icon-redo"></i></button>
         <span class="divider"></span>
         <button id="btnToggleLibrary" class="chip" title="显示 / 隐藏素材库">素材</button>
-        <button id="btnImport" class="chip" title="导入音频并插入当前轨道">导入</button>
+        <button id="btnImport" class="chip" title="导入音频并插入当前轨道"><i class="ui-icon icon-attachment"></i></button>
         <span class="divider"></span>
-        <button id="btnSpectrum" class="chip" title="切换波形 / 频谱视图">频谱</button>
+        <button id="btnSpectrum" class="chip" title="切换波形 / 频谱视图"><i class="ui-icon icon-waves"></i></button>
         <span class="divider"></span>
-        <button id="btnZoomOut" class="icon-btn" title="缩小">−</button>
-        <button id="btnZoomIn" class="icon-btn" title="放大">＋</button>
-        <button id="btnFit" class="chip">适应</button>
+        <button id="btnZoomOut" class="icon-btn" title="缩小"><i class="ui-icon icon-zoom-out"></i></button>
+        <button id="btnZoomIn" class="icon-btn" title="放大"><i class="ui-icon icon-zoom-in"></i></button>
+        <button id="btnFit" class="chip" title="适应窗口"><i class="ui-icon icon-zoom-fit"></i></button>
         <span class="divider"></span>
-        <button id="btnSplit" class="chip" title="在播放头处切割（S）">切割</button>
-        <button id="btnMarker" class="chip" title="在播放头添加标记（M）">标记</button>
-        <button id="btnLyrics" class="chip" title="歌词轨与歌词格式转换">歌词</button>
-        <button id="btnAddTrack" class="chip" title="在末尾添加一条轨道">＋轨道</button>
-        <button id="btnDelete" class="chip" title="删除选中片段（Delete）">删除</button>
+        <button id="btnSplit" class="chip" title="在播放头处切割（S）"><i class="ui-icon icon-scissors"></i></button>
+        <button id="btnMarker" class="chip" title="在播放头添加标记（M）"><i class="ui-icon icon-pin"></i></button>
+        <button id="btnLyrics" class="chip" title="歌词轨与歌词格式转换"><i class="ui-icon icon-text"></i></button>
+        <button id="btnLyricsWindow" class="chip" title="桌面歌词预览"><i class="ui-icon icon-pencil"></i></button>
+        <button id="btnAddTrack" class="chip" title="添加音频轨 / 歌词轨，或管理轨道">＋轨道</button>
+        <button id="btnDelete" class="chip" title="删除选中的片段与歌词（Delete）">删除</button>
         <span class="divider"></span>
-        <button id="btnExport" class="primary" title="渲染导出为 WAV">导出</button>
+        <button id="btnExport" class="primary" title="导出音频缩混（可选格式与歌词）"><i class="ui-icon icon-save"></i>导出</button>
       </div>
     </header>
 
@@ -88,7 +111,10 @@
         <section class="panel">
           <div class="panel-head">
             <span>文件</span>
-            <button id="btnUpload" class="mini">上传</button>
+            <div class="panel-head-actions">
+              <button id="btnHideLibrary" class="mini" title="收起素材面板">×</button>
+              <button id="btnUpload" class="mini">上传</button>
+            </div>
           </div>
           <div class="asset-tools">
             <input id="assetSearch" class="asset-search" type="search" placeholder="搜索文件">
@@ -134,15 +160,20 @@
             </div>
           </div>
         </section>
+        <div id="sidebarResizer" class="sidebar-resizer" title="拖动调整素材面板宽度"></div>
       </aside>
 
       <section class="workspace">
-        <div class="track-headers" id="trackHeaders"></div>
-        <div class="timeline-scroll" id="timelineScroll">
-          <div class="timeline-inner" id="timelineInner">
-            <canvas id="timelineCanvas"></canvas>
-          </div>
+        <div class="track-headers" id="trackHeaders"><div class="headers-inner" id="trackHeadersInner"></div></div>
+        <div class="timeline-viewport" id="timelineScroll">
+          <canvas id="waveCanvas" class="tl-canvas tl-wave"></canvas>
+          <canvas id="rulerCanvas" class="tl-canvas tl-ruler"></canvas>
+          <canvas id="timelineCanvas" class="tl-canvas tl-overlay"></canvas>
+          <div class="tl-scrollbar tl-hbar hidden" id="tlHBar"><div class="tl-thumb" id="tlHThumb"></div></div>
+          <div class="tl-scrollbar tl-vbar hidden" id="tlVBar"><div class="tl-thumb" id="tlVThumb"></div></div>
         </div>
+        <div id="trackHeaderResizer" class="workspace-resizer track-header-resizer" title="拖动调整轨道头宽度"></div>
+        <div id="rightResizer" class="workspace-resizer right" title="拖动调整右侧面板宽度"></div>
       </section>
 
       <aside class="sidebar right">
@@ -172,6 +203,15 @@
         </section>
       </aside>
     </main>
+
+    <div id="lyricsPreview" class="lyrics-preview hidden">
+      <div class="lyrics-preview-head" id="lyricsPreviewHandle">
+        <span id="lyricsPreviewTitle">歌词预览</span>
+        <button id="btnLyricsPreviewClose" class="lyrics-preview-close" title="关闭预览">×</button>
+      </div>
+      <div class="lyrics-preview-current" id="lyricsPreviewCurrent">♪</div>
+      <div class="lyrics-preview-next" id="lyricsPreviewNext"></div>
+    </div>
 
     <footer class="statusbar">
       <span id="statusText">就绪</span>
@@ -224,8 +264,9 @@
           <button id="btnLyricsImport" class="mini">导入歌词文件</button>
           <button id="btnLyricsImportLane" class="mini">导入为新歌词轨</button>
           <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc,.yrc" hidden>
-          <button id="btnLyricsAdd" class="mini">在播放头添加一句</button>
+          <button id="btnLyricsAdd" class="mini"><i class="ui-icon icon-pencil"></i>在播放头添加一句</button>
           <button id="btnLyricsAddLane" class="mini">＋ 歌词轨</button>
+          <button id="btnLyricsPreview" class="mini">桌面歌词</button>
           <span class="lyrics-export">
             <select id="lyricsFormat">
               <option value="lrc">LRC</option>
@@ -240,6 +281,31 @@
         <div class="lyrics-footer">
           <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」两条歌词轨。时间线里的歌词块可直接拖动，方向键微调，Alt+↑/↓ 换轨。</span>
           <button id="btnLyricsSave" class="primary">保存歌词</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="gotoDialog" class="modal hidden">
+    <div class="modal-panel goto-panel">
+      <div class="modal-head">
+        <span>定位到</span>
+        <button id="btnGotoClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body goto-body">
+        <label class="field"><span>单位</span>
+          <select id="gotoUnit">
+            <option value="bars">小节 / 拍</option>
+            <option value="seconds">秒</option>
+            <option value="samples">采样点</option>
+          </select>
+        </label>
+        <label class="field"><span>位置</span>
+          <input id="gotoValue" type="text" placeholder="例如 17.3 / 01:23.456 / 3674880">
+        </label>
+        <div id="gotoPreview" class="goto-preview"></div>
+        <div class="goto-actions">
+          <button id="btnGotoApply" class="primary">定位</button>
         </div>
       </div>
     </div>
@@ -327,6 +393,92 @@
     </div>
   </div>
 
+  <div id="exportDialog" class="modal hidden">
+    <div class="modal-panel export-panel">
+      <div class="modal-head">
+        <span>导出音频缩混</span>
+        <button id="btnExportClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="field-row">
+          <label class="field">
+            <span>格式</span>
+            <select id="exportFormat">
+              <option value="wav">WAV</option>
+              <option value="flac">FLAC</option>
+              <option value="mp3">MP3</option>
+              <option value="m4a">M4A (AAC)</option>
+              <option value="ogg">OGG (Vorbis)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>声道</span>
+            <select id="exportChannels">
+              <option value="2">立体声</option>
+              <option value="1">单声道</option>
+            </select>
+          </label>
+        </div>
+        <div class="field-row">
+          <label class="field" id="exportDepthField">
+            <span>位深</span>
+            <select id="exportBitDepth">
+              <option value="16">16 bit</option>
+              <option value="24">24 bit</option>
+              <option value="32">32 bit</option>
+            </select>
+          </label>
+          <label class="field" id="exportBitrateField">
+            <span>码率</span>
+            <select id="exportBitrate">
+              <option value="128">128 kbps</option>
+              <option value="160">160 kbps</option>
+              <option value="192">192 kbps</option>
+              <option value="256">256 kbps</option>
+              <option value="320">320 kbps</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>采样率</span>
+          <select id="exportSampleRate">
+            <option value="44100">44.1 kHz</option>
+            <option value="48000">48 kHz</option>
+            <option value="96000">96 kHz</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>文件名</span>
+          <input id="exportFilename" type="text" maxlength="80" placeholder="留空自动生成">
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="exportEmbedLyrics" checked>
+          嵌入歌词到音频
+        </label>
+        <div id="exportLyricsNote" class="op-desc"></div>
+        <label class="checkbox-row">
+          <input type="checkbox" id="exportLyricsFile">
+          同时导出歌词文件
+        </label>
+        <label class="field" id="exportLyricsFormatField">
+          <span>歌词格式</span>
+          <select id="exportLyricsFormat">
+            <option value="lrc">LRC</option>
+            <option value="srt">SRT</option>
+            <option value="txt">纯文本</option>
+          </select>
+        </label>
+        <div id="exportSummary" class="op-desc"></div>
+        <div id="exportResult" class="export-result"></div>
+      </div>
+      <div class="modal-foot">
+        <button id="btnExportCancel" class="chip">取消</button>
+        <button id="btnExportStart" class="primary">开始导出</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/js/boot.js"></script>
   <script type="module" src="/static/js/app.js"></script>
 </body>
 </html>

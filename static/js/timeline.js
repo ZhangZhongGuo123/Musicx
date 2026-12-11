@@ -1,27 +1,31 @@
-// 时间线画布：负责坐标换算、绘制与命中测试
+// 时间线渲染器
+//
+// 与旧实现的区别：
+// 1. 画布固定在视口上，滚动/缩放只改视图状态（viewOrigin / pxPerSec / scrollY），
+//    不再依赖原生滚动容器 + sticky canvas，因此不会出现“旧画面被平移一帧”的撕扯。
+// 2. 三层画布：wave（轨道/波形/片段）、ruler（时间尺）、overlay（播放头/选框/拖拽提示）。
+//    播放时只重绘 overlay，波形层不动。
+// 3. 所有重绘走 requestAnimationFrame 合帧，一帧最多画一次。
+// 4. 波形按“每像素样本数”选金字塔级别，渲染只读缓存，永不等待网络。
+
+import { AUDIO_SPEC } from "./audio-spec.js";
+import { WaveStore } from "./waveform.js";
+
 export const RULER_H = 28;
-export const LYRIC_LANE_H = 34;
 export const TRACK_H = 72;
-// 浏览器可安全布局的最大宽度；超过后改用虚拟时间窗口
+// 歌词轨与音频轨使用相同高度，视觉上属于同一层级
+export const LYRIC_LANE_H = TRACK_H;
+export const MIN_ZOOM = 1;
+export const MAX_ZOOM = 2000000;
+// 保留导出：新实现不再依赖 DOM 宽度上限
 export const MAX_TIMELINE_WIDTH = 32000000;
 
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
+const FONT_UI = "'Inter', 'Microsoft YaHei', sans-serif";
+const FONT_MONO = "10px ui-monospace, Consolas, monospace";
 
-// 频谱视图：按素材缓存整段频谱图，绘制片段时按 src_in/src_out 裁切
-const spectrumCache = new Map();
-// 采样级视图：按素材缓存当前窗口的原始采样值
-const sampleCache = new Map();
-
-function spectrumWidth(asset) {
-  const duration = Number(asset && asset.duration) || 0;
-  const desired = Math.max(1024, Math.min(8192, Math.ceil(duration * 60)));
-  return Math.max(256, Math.round(desired / 256) * 256);
-}
-
-// 频谱图采用对数频率轴：顶部为奈奎斯特频率，底部为 20Hz
-function frequencyToY(freq, top, height, nyquist) {
-  const ratio = Math.log(Math.max(20, freq) / 20) / Math.log(Math.max(21, nyquist) / 20);
-  return top + height * (1 - clampX(ratio, 0, 1));
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
 }
 
 function roundRect(ctx, x, y, width, height, radius) {
@@ -35,190 +39,588 @@ function roundRect(ctx, x, y, width, height, radius) {
   ctx.closePath();
 }
 
-function clampX(value, min, max) {
-  return Math.max(min, Math.min(max, value));
+// 频谱视图采用对数频率轴：顶部为奈奎斯特频率，底部为 20Hz
+function frequencyToY(freq, top, height, nyquist) {
+  const ratio = Math.log(Math.max(20, freq) / 20) / Math.log(Math.max(21, nyquist) / 20);
+  return top + height * (1 - clamp(ratio, 0, 1));
+}
+
+function hline(ctx, x0, x1, y, color) {
+  ctx.strokeStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(x0, Math.round(y) + 0.5);
+  ctx.lineTo(x1, Math.round(y) + 0.5);
+  ctx.stroke();
 }
 
 export class Timeline {
-  constructor(canvas, scrollEl, innerEl, state) {
-    this.canvas = canvas;
-    this.ctx = canvas.getContext("2d");
-    this.scrollEl = scrollEl;
-    this.innerEl = innerEl;
+  constructor(layers, state) {
     this.state = state;
+    this.layers = layers;
+    this.canvas = layers.overlay;
+    this.viewportEl = layers.viewport;
+    this.ctxWave = layers.wave.getContext("2d", { alpha: false });
+    this.ctxRuler = layers.ruler.getContext("2d", { alpha: false });
+    this.ctxOverlay = layers.overlay.getContext("2d");
+    // 兼容旧引用：外部只用它做 measureText
+    this.ctx = this.ctxWave;
+
     this.width = 0;
     this.height = 0;
+    this.dpr = 1;
+    this.scrollY = 0;
+    this.hoverX = null;
+
+    this.waves = new WaveStore(() => this.requestDraw("wave"));
+    this._dirty = { wave: true, ruler: true, overlay: true };
+    this._frame = 0;
+    this._spectra = new Map();
+    this._hbar = layers.hbar || null;
+    this._hthumb = layers.hthumb || null;
+    this._vbar = layers.vbar || null;
+    this._vthumb = layers.vthumb || null;
+
+    this._bindScrollbars();
 
     this._observer = new ResizeObserver(() => this.resize());
-    this._observer.observe(scrollEl);
-    this.scrollEl.addEventListener("scroll", () => this.draw());
-    this.layout();
+    this._observer.observe(this.viewportEl);
+    this.resize();
   }
 
-  // 歌词轨高度随歌词轨数量变化
-  lyricsHeight() {
-    const lanes = this.state.lyrics && Array.isArray(this.state.lyrics.lanes)
-      ? this.state.lyrics.lanes
-      : [];
-    return Math.max(1, lanes.length) * LYRIC_LANE_H;
+  // ------------------------------------------------------------------ 视图状态
+
+  get pxPerSec() {
+    return Math.max(MIN_ZOOM, Number(this.state.pxPerSec) || 60);
   }
 
-  layout() {
-    const width = Math.max(1, this.scrollEl.clientWidth);
-    const trackCount = Math.max(1, this.state.tracks.length);
-    // 画布至少铺满工作区，轨道下方的空白区域也能接收框选
-    const height = Math.max(
-      RULER_H + this.lyricsHeight() + trackCount * TRACK_H,
-      this.scrollEl.clientHeight || 0,
-    );
-    const dpr = window.devicePixelRatio || 1;
-
-    this.width = width;
-    this.height = height;
-    this.canvas.style.width = `${width}px`;
-    this.canvas.style.height = `${height}px`;
-    this.canvas.width = Math.round(width * dpr);
-    this.canvas.height = Math.round(height * dpr);
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    // 极端放大时用虚拟时间窗口：内容宽度不超过浏览器布局上限
-    const projectSpan = Math.max(
-      this.state.viewDuration || 30,
-      width / this.state.pxPerSec
-    );
-    const windowSpan = Math.min(
-      projectSpan,
-      MAX_TIMELINE_WIDTH / Math.max(1, this.state.pxPerSec)
-    );
-    const maxOrigin = Math.max(0, projectSpan - windowSpan);
-    this.state.viewOrigin = Math.max(0, Math.min(maxOrigin, Number(this.state.viewOrigin) || 0));
-    this.windowSpan = windowSpan;
-    this.innerEl.style.width = `${Math.ceil(windowSpan * this.state.pxPerSec)}px`;
-    this.innerEl.style.height = `${height}px`;
+  get viewOrigin() {
+    return Math.max(0, Number(this.state.viewOrigin) || 0);
   }
 
-  resize() {
-    this.layout();
-    this.draw();
+  get viewSpan() {
+    return this.width / this.pxPerSec;
+  }
+
+  get scrollLeft() {
+    return this.viewOrigin * this.pxPerSec;
+  }
+
+  set scrollLeft(pixels) {
+    this.setOrigin((Number(pixels) || 0) / this.pxPerSec);
   }
 
   timeToX(seconds) {
-    return (seconds - (this.state.viewOrigin || 0)) * this.state.pxPerSec
-      - this.scrollEl.scrollLeft;
+    return (seconds - this.viewOrigin) * this.pxPerSec;
   }
 
   xToTime(x) {
-    return (this.state.viewOrigin || 0)
-      + (x + this.scrollEl.scrollLeft) / this.state.pxPerSec;
+    return this.viewOrigin + x / this.pxPerSec;
+  }
+
+  visibleRange() {
+    return [this.viewOrigin, this.viewOrigin + this.viewSpan];
+  }
+
+  // 内容总长度（秒）：片段、标记、歌词里最靠后的那个
+  contentEnd() {
+    let end = 0;
+    for (const track of this.state.tracks || []) {
+      for (const clip of track.clips || []) {
+        end = Math.max(end, clip.start + (clip.src_out - clip.src_in));
+      }
+    }
+    for (const marker of this.state.markers || []) {
+      end = Math.max(end, Number(marker.time) || 0);
+    }
+    const lanes = this.lyricLanes();
+    const globalOffset = (Number((this.state.lyrics && this.state.lyrics.offset_ms) || 0) / 1000);
+    for (const lane of lanes) {
+      const offset = globalOffset + (Number(lane.offset_ms) || 0) / 1000;
+      for (const line of lane.lines || []) {
+        if (line.time === null || line.time === undefined) continue;
+        end = Math.max(end, Number(line.time) + offset);
+      }
+    }
+    return end;
+  }
+
+  maxOrigin() {
+    const span = this.viewSpan;
+    const end = Math.max(this.contentEnd(), this.state.viewDuration || 0);
+    // 允许右侧留白半屏，方便把片段拖到末尾之外
+    return Math.max(0, end - span) + span * 0.5;
+  }
+
+  setOrigin(seconds) {
+    const next = clamp(Number(seconds) || 0, 0, this.maxOrigin());
+    if (Math.abs(next - this.viewOrigin) < 1e-9) return false;
+    this.state.viewOrigin = next;
+    this.requestDraw();
+    return true;
+  }
+
+  // ------------------------------------------------------------------ 尺寸
+
+  contentHeight() {
+    const tracks = Math.max(1, (this.state.tracks || []).length);
+    return RULER_H + this.lyricsHeight() + tracks * TRACK_H;
+  }
+
+  maxScrollTop() {
+    return Math.max(0, this.contentHeight() - this.height);
+  }
+
+  get scrollTop() {
+    return this.scrollY;
+  }
+
+  set scrollTop(pixels) {
+    this.setScrollTop(pixels);
+  }
+
+  setScrollTop(pixels) {
+    const next = clamp(Number(pixels) || 0, 0, this.maxScrollTop());
+    if (Math.abs(next - this.scrollY) < 0.01) return false;
+    this.scrollY = next;
+    this.syncHeaders();
+    this.requestDraw();
+    return true;
+  }
+
+  syncHeaders() {
+    const inner = document.getElementById("trackHeadersInner");
+    if (inner) inner.style.transform = `translateY(${-this.scrollY}px)`;
+  }
+
+  sizeLayer(canvas, ctx, width, height, dpr, opaque) {
+    // 让 CSS 尺寸与设备像素严格对应，避免 DPR 取整后四周出现 1px 缝隙/残影
+    const deviceWidth = Math.max(1, Math.round(width * dpr));
+    const deviceHeight = Math.max(1, Math.round(height * dpr));
+    canvas.style.width = `${deviceWidth / dpr}px`;
+    canvas.style.height = `${deviceHeight / dpr}px`;
+    canvas.width = deviceWidth;
+    canvas.height = deviceHeight;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    // 用设备像素清空整块画布，避免 DPR 取整后在边缘留下 1px 残影
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+  }
+
+  // 清空整块画布（按设备像素），避免滚动/框选残影
+  clearLayer(ctx) {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+    ctx.restore();
+  }
+
+  resize() {
+    const width = Math.max(1, this.viewportEl.clientWidth);
+    const height = Math.max(1, this.viewportEl.clientHeight);
+    const dpr = window.devicePixelRatio || 1;
+    this.width = width;
+    this.height = height;
+    this.dpr = dpr;
+
+    const rulerHeight = Math.min(RULER_H, height);
+    this.sizeLayer(this.layers.wave, this.ctxWave, width, height, dpr, true);
+    this.sizeLayer(this.layers.ruler, this.ctxRuler, width, rulerHeight, dpr, true);
+    this.sizeLayer(this.layers.overlay, this.ctxOverlay, width, height, dpr, false);
+
+    this.scrollY = clamp(this.scrollY, 0, this.maxScrollTop());
+    this.syncHeaders();
+    this.updateScrollbars();
+    this.requestDraw("all");
+  }
+
+  // layout() 是旧接口名，保持兼容
+  layout() {
+    this.scrollY = clamp(this.scrollY, 0, this.maxScrollTop());
+    this.state.viewOrigin = clamp(this.viewOrigin, 0, this.maxOrigin());
+    this.syncHeaders();
+    this.updateScrollbars();
+    this.requestDraw("all");
+  }
+
+  // ------------------------------------------------------------------ 调度
+
+  requestDraw(parts = "all") {
+    if (parts === "all") {
+      this._dirty.wave = true;
+      this._dirty.ruler = true;
+      this._dirty.overlay = true;
+    } else {
+      this._dirty[parts] = true;
+      if (parts === "wave" || parts === "ruler") this._dirty.overlay = true;
+    }
+    if (this._frame) return;
+    this._frame = requestAnimationFrame(() => {
+      this._frame = 0;
+      this.render();
+    });
+  }
+
+  // 兼容旧调用：draw() 等价于“全量重绘”
+  draw() {
+    this.requestDraw("all");
+  }
+
+  render() {
+    if (this._dirty.wave) {
+      this.drawWaveLayer();
+      this._dirty.wave = false;
+    }
+    if (this._dirty.ruler) {
+      this.drawRulerLayer();
+      this._dirty.ruler = false;
+      this.updateScrollbars();
+    }
+    if (this._dirty.overlay) {
+      this.drawOverlayLayer();
+      this._dirty.overlay = false;
+    }
+  }
+
+  // ------------------------------------------------------------------ 缩放/滚动
+
+  zoomTo(nextPxPerSec, anchorTime, anchorX) {
+    const px = clamp(Number(nextPxPerSec) || 60, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(px - this.state.pxPerSec) < 1e-9) return;
+    const anchor = anchorTime !== undefined && anchorTime !== null
+      ? Number(anchorTime)
+      : this.xToTime(anchorX === undefined ? this.width / 2 : anchorX);
+    const screenX = anchorX !== undefined && anchorX !== null
+      ? anchorX
+      : this.timeToX(anchor);
+    this.state.pxPerSec = px;
+    // 只有一个真值：左边缘时间。锚点在屏幕上的位置保持不变。
+    const nextOrigin = anchor - screenX / px;
+    const span = this.width / px;
+    const end = Math.max(this.contentEnd(), this.state.viewDuration || 0);
+    const maxOrigin = Math.max(0, end - span) + span * 0.5;
+    this.state.viewOrigin = clamp(nextOrigin, 0, maxOrigin);
+    this.requestDraw("all");
+  }
+
+  zoomBy(factor, anchorX) {
+    this.zoomTo(this.pxPerSec * factor, null, anchorX);
+  }
+
+  scrollByPixels(dx, dy) {
+    if (dy) this.setScrollTop(this.scrollY + dy);
+    if (dx) this.setOrigin(this.viewOrigin + dx / this.pxPerSec);
+  }
+
+  handleWheel(event, x) {
+    if (event.ctrlKey || event.metaKey) {
+      this.zoomBy(event.deltaY < 0 ? 1.18 : 1 / 1.18, x);
+      return;
+    }
+    const horizontalGesture = event.shiftKey
+      || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+    const unit = event.deltaMode === 1 ? 16 : 1;
+    if (horizontalGesture) {
+      const delta = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
+      this.scrollByPixels(delta * unit, 0);
+      return;
+    }
+    if (this.maxScrollTop() > 0) this.scrollByPixels(0, event.deltaY * unit);
+    else this.scrollByPixels(event.deltaY * unit, 0);
+  }
+
+  // ------------------------------------------------------------------ 滚动条
+
+  _bindScrollbars() {
+    const bind = (thumb, bar, axis) => {
+      if (!thumb || !bar) return;
+      thumb.addEventListener("pointerdown", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        thumb.setPointerCapture(event.pointerId);
+        const startPos = axis === "x" ? event.clientX : event.clientY;
+        const startValue = axis === "x" ? this.scrollLeft : this.scrollY;
+        const move = (moveEvent) => {
+          const delta = (axis === "x" ? moveEvent.clientX : moveEvent.clientY) - startPos;
+          const track = axis === "x" ? bar.clientWidth : bar.clientHeight;
+          const thumbSize = axis === "x" ? thumb.offsetWidth : thumb.offsetHeight;
+          const total = axis === "x" ? this.contentScrollWidth() : this.contentHeight();
+          const ratio = total / Math.max(1, track - thumbSize);
+          const value = startValue + delta * ratio;
+          if (axis === "x") this.scrollLeft = value;
+          else this.setScrollTop(value);
+        };
+        const up = () => {
+          thumb.removeEventListener("pointermove", move);
+          thumb.removeEventListener("pointerup", up);
+          thumb.removeEventListener("pointercancel", up);
+        };
+        thumb.addEventListener("pointermove", move);
+        thumb.addEventListener("pointerup", up);
+        thumb.addEventListener("pointercancel", up);
+      });
+    };
+    bind(this._hthumb, this._hbar, "x");
+    bind(this._vthumb, this._vbar, "y");
+  }
+
+  // 时间线可滚动的总宽度（像素）＝当前视口能到达的最大左边缘 + 一屏
+  contentScrollWidth() {
+    return Math.max(this.maxOrigin() * this.pxPerSec + this.width, this.width + 1);
+  }
+
+  updateScrollbars() {
+    const hbar = this._hbar;
+    const hthumb = this._hthumb;
+    if (hbar && hthumb) {
+      const track = hbar.clientWidth;
+      const total = this.contentScrollWidth();
+      if (track <= 0 || total <= track + 1) {
+        hbar.classList.add("hidden");
+      } else {
+        hbar.classList.remove("hidden");
+        const thumbWidth = Math.max(28, Math.round(track * (track / total)));
+        const maxScroll = Math.max(1, total - track);
+        const left = (this.scrollLeft / maxScroll) * (track - thumbWidth);
+        hthumb.style.width = `${thumbWidth}px`;
+        hthumb.style.transform = `translateX(${clamp(left, 0, track - thumbWidth)}px)`;
+      }
+    }
+    const vbar = this._vbar;
+    const vthumb = this._vthumb;
+    if (vbar && vthumb) {
+      const track = vbar.clientHeight;
+      const total = this.contentHeight();
+      if (track <= 0 || total <= this.height + 1) {
+        vbar.classList.add("hidden");
+      } else {
+        vbar.classList.remove("hidden");
+        const thumbHeight = Math.max(28, Math.round(track * (this.height / total)));
+        const maxScroll = Math.max(1, total - this.height);
+        const top = (this.scrollY / maxScroll) * (track - thumbHeight);
+        vthumb.style.height = `${thumbHeight}px`;
+        vthumb.style.transform = `translateY(${clamp(top, 0, track - thumbHeight)}px)`;
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ 行/轨几何
+
+  lyricLanes() {
+    const lyrics = this.state.lyrics || {};
+    return Array.isArray(lyrics.lanes) ? lyrics.lanes : [];
+  }
+
+  lyricsHeight() {
+    const lanes = this.lyricLanes();
+    return Math.max(1, lanes.length) * LYRIC_LANE_H;
+  }
+
+  lyricLaneTopY(index) {
+    return RULER_H - this.scrollY + index * LYRIC_LANE_H;
+  }
+
+  trackTopY(index) {
+    return RULER_H + this.lyricsHeight() - this.scrollY + index * TRACK_H;
   }
 
   trackIndexAt(y) {
-    if (y < RULER_H + this.lyricsHeight()) return null;
-    const index = Math.floor((y - RULER_H - this.lyricsHeight()) / TRACK_H);
-    return index >= 0 && index < this.state.tracks.length ? index : null;
+    const contentY = y + this.scrollY - RULER_H - this.lyricsHeight();
+    if (contentY < 0) return null;
+    const index = Math.floor(contentY / TRACK_H);
+    return index >= 0 && index < (this.state.tracks || []).length ? index : null;
   }
 
-  // 音量包络的纵向坐标：0 在片段底部，2（200%）在顶部
+  lyricLaneAt(y) {
+    const lanes = this.lyricLanes();
+    if (!lanes.length) return null;
+    const contentY = y + this.scrollY - RULER_H;
+    if (contentY < 0 || contentY >= this.lyricsHeight()) return null;
+    return Math.min(lanes.length - 1, Math.floor(contentY / LYRIC_LANE_H));
+  }
+
+  // 音量包络的纵向坐标：0 在片段底部，上限（默认 2）在顶部
   envelopeY(trackIndex, gain) {
-    const top = RULER_H + this.lyricsHeight() + trackIndex * TRACK_H + 8;
+    const top = this.trackTopY(trackIndex) + 8;
     const height = TRACK_H - 16;
-    const value = Math.max(0, Math.min(2, Number(gain) || 0));
-    return top + height - 5 - (value / 2) * (height - 10);
+    const [, gainMax] = AUDIO_SPEC.envelope.gain_range;
+    const value = clamp(Number(gain) || 0, 0, gainMax);
+    return top + height - 5 - (value / gainMax) * (height - 10);
   }
 
   envelopeGain(trackIndex, y) {
-    const top = RULER_H + this.lyricsHeight() + trackIndex * TRACK_H + 8;
+    const top = this.trackTopY(trackIndex) + 8;
     const height = TRACK_H - 16;
-    return Math.max(0, Math.min(2, ((top + height - 5 - y) / (height - 10)) * 2));
+    const [, gainMax] = AUDIO_SPEC.envelope.gain_range;
+    return clamp(((top + height - 5 - y) / (height - 10)) * gainMax, 0, gainMax);
   }
 
-  draw() {
-    const ctx = this.ctx;
+  // ------------------------------------------------------------------ 波形层
+
+  drawWaveLayer() {
+    const ctx = this.ctxWave;
     const state = this.state;
     const width = this.width;
     const height = this.height;
-    const pxPerSec = state.pxPerSec;
 
-    ctx.clearRect(0, 0, width, height);
+    this.clearLayer(ctx);
     ctx.fillStyle = "#0e1113";
     ctx.fillRect(0, 0, width, height);
 
-    // 轨道背景
-    state.tracks.forEach((track, index) => {
-      const y = RULER_H + this.lyricsHeight() + index * TRACK_H;
+    const trackCount = Math.max(1, (state.tracks || []).length);
+    const lyricsHeight = this.lyricsHeight();
+    const contentTop = RULER_H + lyricsHeight - this.scrollY;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, RULER_H, width, Math.max(0, height - RULER_H));
+    ctx.clip();
+
+    (state.tracks || []).forEach((track, index) => {
+      const y = contentTop + index * TRACK_H;
+      if (y > height || y + TRACK_H < RULER_H) return;
       ctx.fillStyle = index % 2 === 0 ? "#101417" : "#12161a";
       ctx.fillRect(0, y, width, TRACK_H);
-      ctx.strokeStyle = "#1c2328";
-      ctx.beginPath();
-      ctx.moveTo(0, y + TRACK_H - 0.5);
-      ctx.lineTo(width, y + TRACK_H - 0.5);
-      ctx.stroke();
+      hline(ctx, 0, width, y + TRACK_H, "#1c2328");
     });
 
     // 节拍网格（按 BPM 与拍号计算小节，Cubase 风格）
-    const bpm = Math.max(20, Math.min(300, Number(state.bpm) || 120));
+    this.drawGrid(ctx, width, height);
+
+    // 歌词轨
+    this.drawLyricsLane(ctx);
+
+    // 标记点：贯穿轨道的虚线（旗标画在时间尺层）
+    if (Array.isArray(state.markers)) {
+      state.markers.forEach((marker) => {
+        const x = Math.round(this.timeToX(marker.time)) + 0.5;
+        if (x < 0 || x > width) return;
+        ctx.save();
+        ctx.strokeStyle = "rgba(251, 191, 36, 0.28)";
+        ctx.setLineDash([3, 4]);
+        ctx.beginPath();
+        ctx.moveTo(x, RULER_H);
+        ctx.lineTo(x, height);
+        ctx.stroke();
+        ctx.restore();
+      });
+    }
+
+    // 片段
+    const soloMode = (state.tracks || []).some((track) => track.solo);
+    (state.tracks || []).forEach((track, index) => {
+      const dim = track.muted || (soloMode && !track.solo);
+      track.clips.forEach((clip) => {
+        this.drawClip(ctx, clip, index, dim);
+      });
+    });
+
+    // 空状态提示
+    const hasClips = (state.tracks || []).some((track) => track.clips.length > 0);
+    if (!hasClips) {
+      ctx.fillStyle = "#4d5a63";
+      ctx.font = `12px ${FONT_UI}`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(
+        "从左侧素材库拖入音频，或点击「上传」添加文件",
+        width / 2,
+        clamp(
+          RULER_H + lyricsHeight + (trackCount * TRACK_H) / 2 - this.scrollY,
+          RULER_H + 40,
+          height - 20,
+        ),
+      );
+      ctx.textAlign = "left";
+    }
+    ctx.restore();
+  }
+
+  drawGrid(ctx, width, height) {
+    const state = this.state;
+    if (!state.snapGrid) return;
+    const bpm = clamp(Number(state.bpm) || 120, 20, 300);
     const beatsPerBar = Math.max(1, parseInt(String(state.timeSig || "4/4"), 10) || 4);
     const secondsPerBeat = 60 / bpm;
     const secondsPerBar = secondsPerBeat * beatsPerBar;
-    const beatPx = secondsPerBeat * pxPerSec;
-    const barPx = secondsPerBar * pxPerSec;
-    const showBeats = Boolean(state.snapGrid) && beatPx >= 12;
-    const showBeatLabels = showBeats && beatPx >= 46;
+    const beatPx = secondsPerBeat * this.pxPerSec;
+    const barPx = secondsPerBar * this.pxPerSec;
+    const showBeats = beatPx >= 12;
     const gridBarStep = barPx >= 14 ? 1 : Math.ceil(14 / Math.max(barPx, 1e-6));
-    let labelBarStep = barPx >= 56 ? 1 : Math.ceil(56 / Math.max(barPx, 1e-6));
-    labelBarStep = Math.ceil(labelBarStep / gridBarStep) * gridBarStep;
 
-    const startTime = this.xToTime(0);
-    const endTime = this.xToTime(width);
+    const [startTime, endTime] = this.visibleRange();
     const firstBar = Math.max(0, Math.floor(startTime / secondsPerBar));
     const lastBar = Math.ceil(endTime / secondsPerBar);
 
-    if (state.snapGrid) {
-      for (let bar = firstBar; bar <= lastBar; bar += gridBarStep) {
-        const barStart = bar * secondsPerBar;
-        const barX = Math.round(this.timeToX(barStart)) + 0.5;
-        if (barX >= 0 && barX <= width) {
-          ctx.strokeStyle = "#232b30";
-          ctx.beginPath();
-          ctx.moveTo(barX, RULER_H);
-          ctx.lineTo(barX, height);
-          ctx.stroke();
-        }
-        if (!showBeats) continue;
-        for (let beat = 1; beat < beatsPerBar; beat += 1) {
-          const x = Math.round(this.timeToX(barStart + beat * secondsPerBeat)) + 0.5;
-          if (x < 0 || x > width) continue;
-          ctx.strokeStyle = "#191f23";
-          ctx.beginPath();
-          ctx.moveTo(x, RULER_H);
-          ctx.lineTo(x, height);
-          ctx.stroke();
-        }
-      }
-    }
-
-    // 时间尺
-    ctx.fillStyle = "#111518";
-    ctx.fillRect(0, 0, width, RULER_H);
-    ctx.strokeStyle = "#262d32";
+    ctx.strokeStyle = "#232b30";
     ctx.beginPath();
-    ctx.moveTo(0, RULER_H - 0.5);
-    ctx.lineTo(width, RULER_H - 0.5);
+    for (let bar = firstBar; bar <= lastBar; bar += gridBarStep) {
+      const x = Math.round(this.timeToX(bar * secondsPerBar)) + 0.5;
+      if (x < 0 || x > width) continue;
+      ctx.moveTo(x, RULER_H);
+      ctx.lineTo(x, height);
+    }
     ctx.stroke();
 
-    ctx.font = "10px ui-monospace, Consolas, monospace";
+    if (!showBeats) return;
+    ctx.strokeStyle = "#191f23";
+    ctx.beginPath();
+    for (let bar = firstBar; bar <= lastBar; bar += gridBarStep) {
+      const barStart = bar * secondsPerBar;
+      for (let beat = 1; beat < beatsPerBar; beat += 1) {
+        const x = Math.round(this.timeToX(barStart + beat * secondsPerBeat)) + 0.5;
+        if (x < 0 || x > width) continue;
+        ctx.moveTo(x, RULER_H);
+        ctx.lineTo(x, height);
+      }
+    }
+    ctx.stroke();
+  }
+
+  // ------------------------------------------------------------------ 时间尺层
+
+  drawRulerLayer() {
+    const ctx = this.ctxRuler;
+    const state = this.state;
+    const width = this.width;
+    const height = Math.min(RULER_H, this.height);
+    if (height <= 0) return;
+
+    this.clearLayer(ctx);
+    ctx.fillStyle = "#111518";
+    ctx.fillRect(0, 0, width, height);
+
+    ctx.font = FONT_MONO;
     ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+
+    const [startTime, endTime] = this.visibleRange();
     const rulerUnit = state.rulerUnit || "bars";
+
     if (rulerUnit === "bars") {
+      const bpm = clamp(Number(state.bpm) || 120, 20, 300);
+      const beatsPerBar = Math.max(1, parseInt(String(state.timeSig || "4/4"), 10) || 4);
+      const secondsPerBeat = 60 / bpm;
+      const secondsPerBar = secondsPerBeat * beatsPerBar;
+      const beatPx = secondsPerBeat * this.pxPerSec;
+      const barPx = secondsPerBar * this.pxPerSec;
+      const showBeats = beatPx >= 12;
+      const showBeatLabels = showBeats && beatPx >= 46;
+      const gridBarStep = barPx >= 14 ? 1 : Math.ceil(14 / Math.max(barPx, 1e-6));
+      let labelBarStep = barPx >= 56 ? 1 : Math.ceil(56 / Math.max(barPx, 1e-6));
+      labelBarStep = Math.ceil(labelBarStep / gridBarStep) * gridBarStep;
+
+      const firstBar = Math.max(0, Math.floor(startTime / secondsPerBar));
+      const lastBar = Math.ceil(endTime / secondsPerBar);
       for (let bar = firstBar; bar <= lastBar; bar += 1) {
-        const barStart = bar * secondsPerBar;
-        const x = Math.round(this.timeToX(barStart)) + 0.5;
+        const x = Math.round(this.timeToX(bar * secondsPerBar)) + 0.5;
         if (x < -40 || x > width + 40) continue;
         const labeled = bar % labelBarStep === 0;
         ctx.strokeStyle = labeled ? "#4a565e" : "#2c353b";
         ctx.beginPath();
         ctx.moveTo(x, labeled ? 6 : 14);
-        ctx.lineTo(x, RULER_H - 1);
+        ctx.lineTo(x, height - 1);
         ctx.stroke();
         if (labeled) {
           ctx.fillStyle = "#7d8a94";
@@ -226,18 +628,18 @@ export class Timeline {
         }
         if (!showBeats) continue;
         for (let beat = 1; beat < beatsPerBar; beat += 1) {
-          const beatX = Math.round(this.timeToX(barStart + beat * secondsPerBeat)) + 0.5;
+          const beatX = Math.round(this.timeToX(bar * secondsPerBar + beat * secondsPerBeat)) + 0.5;
           if (beatX < -20 || beatX > width + 20) continue;
           ctx.strokeStyle = "#2c353b";
           ctx.beginPath();
           ctx.moveTo(beatX, 20);
-          ctx.lineTo(beatX, RULER_H - 1);
+          ctx.lineTo(beatX, height - 1);
           ctx.stroke();
           if (showBeatLabels) {
             ctx.fillStyle = "#55616a";
             ctx.font = "9px ui-monospace, Consolas, monospace";
             ctx.fillText(`${bar + 1}.${beat + 1}`, beatX + 3, 24);
-            ctx.font = "10px ui-monospace, Consolas, monospace";
+            ctx.font = FONT_MONO;
           }
         }
       }
@@ -250,15 +652,16 @@ export class Timeline {
           1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000,
           20000, 50000, 100000, 200000, 500000, 1000000, 2000000, 5000000,
         ];
-        const samples = steps.find((value) => (value / sampleRate) * pxPerSec >= minPx)
+        const samples = steps.find((value) => (value / sampleRate) * this.pxPerSec >= minPx)
           || steps[steps.length - 1];
         step = samples / sampleRate;
       } else {
         const steps = [
+          0.00001, 0.00002, 0.00005, 0.0001, 0.0002, 0.0005,
           0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5,
           1, 2, 5, 10, 15, 30, 60, 120, 300, 600,
         ];
-        step = steps.find((value) => value * pxPerSec >= minPx) || 600;
+        step = steps.find((value) => value * this.pxPerSec >= minPx) || 600;
       }
       const first = Math.floor(startTime / step) * step;
       for (let value = first; value <= endTime + step; value += step) {
@@ -267,10 +670,9 @@ export class Timeline {
         ctx.strokeStyle = "#4a565e";
         ctx.beginPath();
         ctx.moveTo(x, 6);
-        ctx.lineTo(x, RULER_H - 1);
+        ctx.lineTo(x, height - 1);
         ctx.stroke();
         ctx.fillStyle = "#7d8a94";
-        ctx.font = "10px ui-monospace, Consolas, monospace";
         const label = rulerUnit === "samples"
           ? String(Math.round(value * sampleRate))
           : this.formatRulerTime(value, step);
@@ -281,30 +683,18 @@ export class Timeline {
           ctx.strokeStyle = "#2c353b";
           ctx.beginPath();
           ctx.moveTo(minorX, 18);
-          ctx.lineTo(minorX, RULER_H - 1);
+          ctx.lineTo(minorX, height - 1);
           ctx.stroke();
         }
       }
     }
 
-    // 歌词轨
-    this.drawLyricsLane(ctx);
-
-    // 标记点：旗标 + 贯穿轨道的虚线
+    // 标记旗标
     if (Array.isArray(state.markers)) {
       ctx.font = "9px 'Inter', 'Microsoft YaHei', sans-serif";
       state.markers.forEach((marker) => {
         const x = Math.round(this.timeToX(marker.time)) + 0.5;
         if (x < -80 || x > width + 80) return;
-        ctx.save();
-        ctx.strokeStyle = "rgba(251, 191, 36, 0.35)";
-        ctx.setLineDash([3, 4]);
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, height);
-        ctx.stroke();
-        ctx.setLineDash([]);
-
         ctx.fillStyle = "#fbbf24";
         ctx.beginPath();
         ctx.moveTo(x, 1);
@@ -312,84 +702,75 @@ export class Timeline {
         ctx.lineTo(x, 11);
         ctx.closePath();
         ctx.fill();
-
         const label = marker.name || "标记";
         const labelWidth = ctx.measureText(label).width;
         if (x + 14 + labelWidth < width) {
           ctx.fillStyle = "rgba(14, 17, 19, 0.88)";
           ctx.fillRect(x + 12, 1, labelWidth + 8, 11);
           ctx.fillStyle = "#fbbf24";
-          ctx.textBaseline = "middle";
           ctx.fillText(label, x + 16, 7);
         }
-        ctx.restore();
       });
     }
 
-    // 片段
-    const soloMode = state.tracks.some((track) => track.solo);
-    state.tracks.forEach((track, index) => {
-      const top = RULER_H + this.lyricsHeight() + index * TRACK_H;
-      const dim = track.muted || (soloMode && !track.solo);
-      track.clips.forEach((clip) => {
-        this.drawClip(ctx, clip, top, index, dim);
-      });
-    });
+    hline(ctx, 0, width, height - 0.5, "#262d32");
+  }
 
-    // 空状态提示
-    const hasClips = state.tracks.some((track) => track.clips.length > 0);
-    if (!hasClips) {
-      ctx.fillStyle = "#4d5a63";
-      ctx.font = "12px 'Inter', 'Microsoft YaHei', sans-serif";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(
-        "从左侧素材库拖入音频，或点击「上传」添加文件",
-        width / 2,
-        RULER_H + this.lyricsHeight() + (Math.max(1, state.tracks.length) * TRACK_H) / 2
-      );
-      ctx.textAlign = "left";
+  formatRulerTime(seconds, step) {
+    const total = Math.max(0, seconds);
+    const minutes = Math.floor(total / 60);
+    const secs = total % 60;
+    if (step < 0.001) return `${minutes}:${secs.toFixed(4).padStart(7, "0")}`;
+    if (step < 0.1) return `${minutes}:${secs.toFixed(3).padStart(6, "0")}`;
+    if (step < 1) return `${minutes}:${secs.toFixed(2).padStart(5, "0")}`;
+    return `${minutes}:${String(Math.floor(secs)).padStart(2, "0")}`;
+  }
+
+  // ------------------------------------------------------------------ 覆盖层
+
+  drawOverlayLayer() {
+    const ctx = this.ctxOverlay;
+    const state = this.state;
+    const width = this.width;
+    const height = this.height;
+    this.clearLayer(ctx);
+    ctx.save();
+    ctx.beginPath();
+    // 预留右下角滚动条槽位，避免播放头/框选透过半透明滚动条留下蓝色痕迹
+    ctx.rect(0, 0, Math.max(0, width - 12), Math.max(0, height - 12));
+    ctx.clip();
+
+    // 鼠标纵向参考线
+    if (this.hoverX !== null && !state.marquee) {
+      ctx.strokeStyle = "rgba(125, 138, 148, 0.18)";
+      ctx.beginPath();
+      ctx.moveTo(Math.round(this.hoverX) + 0.5, RULER_H);
+      ctx.lineTo(Math.round(this.hoverX) + 0.5, height);
+      ctx.stroke();
     }
 
     // 拖放预览：高亮目标轨道并画出落点幽灵片段
     if (state.dropPreview) {
       const { trackIndex, start, duration } = state.dropPreview;
-      if (trackIndex >= 0 && trackIndex < state.tracks.length) {
-        const top = RULER_H + this.lyricsHeight() + trackIndex * TRACK_H;
-        ctx.fillStyle = "rgba(34, 211, 238, 0.07)";
-        ctx.fillRect(0, top, width, TRACK_H);
-        const x = this.timeToX(start);
-        const w = Math.max(4, duration * pxPerSec);
-        ctx.fillStyle = "rgba(34, 211, 238, 0.1)";
-        ctx.fillRect(x, top + 8, w, TRACK_H - 16);
-        ctx.strokeStyle = "rgba(34, 211, 238, 0.8)";
-        ctx.setLineDash([5, 4]);
-        ctx.strokeRect(x + 0.5, top + 8.5, w, TRACK_H - 16);
-        ctx.setLineDash([]);
-        ctx.fillStyle = "#22d3ee";
-        ctx.font = "600 14px 'Inter', 'Microsoft YaHei', sans-serif";
-        ctx.textBaseline = "middle";
-        ctx.fillText("+", x + 6, top + TRACK_H / 2);
+      if (trackIndex >= 0 && trackIndex < (state.tracks || []).length) {
+        const top = this.trackTopY(trackIndex);
+        if (top < height && top + TRACK_H > RULER_H) {
+          ctx.fillStyle = "rgba(34, 211, 238, 0.07)";
+          ctx.fillRect(0, top, width, TRACK_H);
+          const x = this.timeToX(start);
+          const w = Math.max(4, duration * this.pxPerSec);
+          ctx.fillStyle = "rgba(34, 211, 238, 0.1)";
+          ctx.fillRect(x, top + 8, w, TRACK_H - 16);
+          ctx.strokeStyle = "rgba(34, 211, 238, 0.8)";
+          ctx.setLineDash([5, 4]);
+          ctx.strokeRect(x + 0.5, top + 8.5, w, TRACK_H - 16);
+          ctx.setLineDash([]);
+          ctx.fillStyle = "#22d3ee";
+          ctx.font = `600 14px ${FONT_UI}`;
+          ctx.textBaseline = "middle";
+          ctx.fillText("+", x + 6, top + TRACK_H / 2);
+        }
       }
-    }
-
-    // 播放头
-    const playheadX = this.timeToX(state.playhead);
-    if (playheadX >= -1 && playheadX <= width + 1) {
-      ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(playheadX + 0.5, 0);
-      ctx.lineTo(playheadX + 0.5, height);
-      ctx.stroke();
-      ctx.fillStyle = "#22d3ee";
-      ctx.beginPath();
-      ctx.moveTo(playheadX - 5, 0);
-      ctx.lineTo(playheadX + 5, 0);
-      ctx.lineTo(playheadX, 7);
-      ctx.closePath();
-      ctx.fill();
-      ctx.lineWidth = 1;
     }
 
     // 框选
@@ -404,19 +785,36 @@ export class Timeline {
       ctx.strokeStyle = "rgba(34, 211, 238, 0.75)";
       ctx.strokeRect(left + 0.5, top + 0.5, boxWidth, boxHeight);
     }
+
+    // 采样点拖拽指示
+    if (state.sampleDragHint) {
+      const hint = state.sampleDragHint;
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+      ctx.beginPath();
+      ctx.arc(hint.x, hint.y, 4.5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // 播放头
+    const playheadX = this.timeToX(state.playhead);
+    if (playheadX >= -1 && playheadX <= width + 1) {
+      ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+      ctx.beginPath();
+      ctx.moveTo(playheadX + 0.5, 0);
+      ctx.lineTo(playheadX + 0.5, height);
+      ctx.stroke();
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.moveTo(playheadX - 5, 0);
+      ctx.lineTo(playheadX + 5, 0);
+      ctx.lineTo(playheadX, 8);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
   }
 
-  lyricLanes() {
-    const lyrics = this.state.lyrics || {};
-    return Array.isArray(lyrics.lanes) ? lyrics.lanes : [];
-  }
-
-  lyricLaneAt(y) {
-    const lanes = this.lyricLanes();
-    if (!lanes.length) return null;
-    if (y < RULER_H || y >= RULER_H + this.lyricsHeight()) return null;
-    return Math.min(lanes.length - 1, Math.floor((y - RULER_H) / LYRIC_LANE_H));
-  }
+  // ------------------------------------------------------------------ 歌词轨
 
   lyricsTime(lane, line) {
     const global = Number((this.state.lyrics && this.state.lyrics.offset_ms) || 0) / 1000;
@@ -424,34 +822,69 @@ export class Timeline {
     return Math.max(0, Number(line.time) + global + local);
   }
 
+  // 歌词块几何：长度严格取歌词实际时长（下一句开始时间或格式自带的结束时间）
+  lyricChip(lane, lines, index, ctx) {
+    const line = lines[index];
+    const time = this.lyricsTime(lane, line);
+    const x = this.timeToX(time);
+    let nextTime = null;
+    // SRT / 逐字歌词等格式自带时长，优先使用
+    const duration = Number(line.duration);
+    if (Number.isFinite(duration) && duration > 0) {
+      nextTime = time + duration;
+    } else if (line.end !== null && line.end !== undefined) {
+      const endTime = this.lyricsTime(lane, { time: line.end });
+      if (Number.isFinite(endTime) && endTime > time) nextTime = endTime;
+    }
+    if (nextTime === null) {
+      for (let next = index + 1; next < lines.length; next += 1) {
+        const value = lines[next].time;
+        if (value !== null && value !== undefined) {
+          nextTime = this.lyricsTime(lane, lines[next]);
+          break;
+        }
+      }
+    }
+    // 普通 LRC 没有结束时间：这一句一直持续到下一句；最后一句兜底 4 秒
+    if (nextTime === null || nextTime <= time) nextTime = time + 4;
+    const span = Math.max(24, this.timeToX(nextTime) - x);
+    // 不再按文字宽度截短，块的长度就是这句歌词的实际时长
+    return { x: x + 1, width: Math.max(40, span - 2), time, nextTime };
+  }
+
   drawLyricsLane(ctx) {
     const width = this.width;
+    const height = this.height;
     const lanes = this.lyricLanes();
-    const totalHeight = this.lyricsHeight();
-
-    // 每条歌词轨单独一层背景
     const laneCount = Math.max(1, lanes.length);
+
     for (let index = 0; index < laneCount; index += 1) {
-      const top = RULER_H + index * LYRIC_LANE_H;
-      ctx.fillStyle = index % 2 === 0 ? "#121619" : "#111518";
+      const top = this.lyricLaneTopY(index);
+      if (top > height || top + LYRIC_LANE_H < RULER_H) continue;
+      ctx.fillStyle = index % 2 === 0 ? "#101417" : "#12161a";
       ctx.fillRect(0, top, width, LYRIC_LANE_H);
-      ctx.strokeStyle = "#262d32";
-      ctx.beginPath();
-      ctx.moveTo(0, top + LYRIC_LANE_H - 0.5);
-      ctx.lineTo(width, top + LYRIC_LANE_H - 0.5);
-      ctx.stroke();
+      if (index === (this.state.activeLyricLane || 0)) {
+        ctx.fillStyle = "rgba(251, 191, 36, 0.06)";
+        ctx.fillRect(0, top, width, LYRIC_LANE_H);
+        ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
+        ctx.fillRect(0, top, 3, LYRIC_LANE_H);
+      }
+      hline(ctx, 0, width, top + LYRIC_LANE_H, "#1c2328");
     }
 
     if (!lanes.length) {
-      ctx.font = "10.5px 'Inter', 'Microsoft YaHei', sans-serif";
-      ctx.textBaseline = "middle";
-      ctx.textAlign = "left";
-      ctx.fillStyle = "#4d5a63";
-      ctx.fillText(
-        "双击此处导入或添加歌词（支持 LRC / SRT / KRC / QRC / TXT）",
-        10,
-        RULER_H + totalHeight / 2,
-      );
+      const top = this.lyricLaneTopY(0);
+      if (top + LYRIC_LANE_H > RULER_H) {
+        ctx.font = "10.5px 'Inter', 'Microsoft YaHei', sans-serif";
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "left";
+        ctx.fillStyle = "#4d5a63";
+        ctx.fillText(
+          "双击此处导入或添加歌词（支持 LRC / SRT / KRC / QRC / TXT）",
+          10,
+          top + LYRIC_LANE_H / 2,
+        );
+      }
       return;
     }
 
@@ -462,183 +895,64 @@ export class Timeline {
       custom: { fill: "rgba(96, 165, 250, 0.10)", active: "rgba(96, 165, 250, 0.26)", stroke: "rgba(96, 165, 250, 0.3)", activeStroke: "rgba(96, 165, 250, 0.9)", text: "#9dc0f5", activeText: "#dbeafe" },
     };
 
-    ctx.font = "10.5px 'Inter', 'Microsoft YaHei', sans-serif";
+    ctx.font = `12px ${FONT_UI}`;
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
     lanes.forEach((lane, laneIndex) => {
-      const top = RULER_H + laneIndex * LYRIC_LANE_H;
-      const height = LYRIC_LANE_H;
+      const top = this.lyricLaneTopY(laneIndex);
+      if (top > height || top + LYRIC_LANE_H < RULER_H) return;
       const lines = Array.isArray(lane.lines) ? lane.lines : [];
       const colors = palette[lane.kind] || palette.custom;
       lines.forEach((line, index) => {
         if (line.time === null || line.time === undefined) return;
-        const time = this.lyricsTime(lane, line);
-        const x = this.timeToX(time);
-        if (x < -300 || x > width + 300) return;
-        let nextTime = time + 4;
-        for (let next = index + 1; next < lines.length; next += 1) {
-          const value = lines[next].time;
-          if (value !== null && value !== undefined) {
-            nextTime = this.lyricsTime(lane, lines[next]);
-            break;
-          }
-        }
-        const span = Math.max(24, this.timeToX(nextTime) - x - 4);
-        const chipWidth = Math.min(Math.max(36, ctx.measureText(line.text).width + 12), span, 420);
+        const chip = this.lyricChip(lane, lines, index, ctx);
+        if (chip.x < -640 || chip.x > width + 320) return;
         const selected = this.state.selectedLyrics
           && this.state.selectedLyrics.has(`${laneIndex}:${index}`);
-        roundRect(ctx, x + 1, top + 5, chipWidth, height - 10, 3);
+        const boxTop = top + 6;
+        const boxHeight = LYRIC_LANE_H - 12;
+        roundRect(ctx, chip.x, boxTop, chip.width, boxHeight, 5);
         ctx.fillStyle = selected ? colors.active : colors.fill;
         ctx.fill();
         ctx.strokeStyle = selected ? colors.activeStroke : colors.stroke;
+        ctx.lineWidth = selected ? 1.6 : 1;
         ctx.stroke();
+        ctx.lineWidth = 1;
+        ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;
+        ctx.fillRect(chip.x + 1, boxTop + 1, 3, boxHeight - 2);
         ctx.save();
-        roundRect(ctx, x + 1, top + 5, chipWidth, height - 10, 3);
+        roundRect(ctx, chip.x + 5, boxTop, Math.max(0, chip.width - 7), boxHeight, 5);
         ctx.clip();
         ctx.fillStyle = selected ? colors.activeText : colors.text;
-        ctx.fillText(line.text, x + 6, top + height / 2);
+        ctx.fillText(line.text, chip.x + 9, top + LYRIC_LANE_H / 2);
         ctx.restore();
       });
     });
   }
 
-  formatRulerTime(seconds, step) {
-    const total = Math.max(0, seconds);
-    const minutes = Math.floor(total / 60);
-    const secs = total % 60;
-    if (step < 0.1) return `${minutes}:${secs.toFixed(3).padStart(6, "0")}`;
-    if (step < 1) return `${minutes}:${secs.toFixed(2).padStart(5, "0")}`;
-    return `${minutes}:${String(Math.floor(secs)).padStart(2, "0")}`;
+  // ------------------------------------------------------------------ 片段
+
+  // 按宽度裁剪文字并加省略号，避免 fillText 的 maxWidth 把字压扁
+  fitText(ctx, text, maxWidth) {
+    const value = String(text || "");
+    if (!value || maxWidth <= 0) return "";
+    if (ctx.measureText(value).width <= maxWidth) return value;
+    const ellipsis = "…";
+    let result = value;
+    while (result.length > 1 && ctx.measureText(result + ellipsis).width > maxWidth) {
+      result = result.slice(0, -1);
+    }
+    return result + ellipsis;
   }
 
-  // 当前视口内片段对应的素材时间范围
-  visibleSrcRange(clip) {
-    const inTime = clip.src_in + (this.xToTime(0) - clip.start);
-    const outTime = clip.src_in + (this.xToTime(this.width) - clip.start);
-    return {
-      start: Math.max(clip.src_in, Math.min(inTime, outTime)),
-      end: Math.min(clip.src_out, Math.max(inTime, outTime)),
-    };
-  }
-
-  sampleEntry(asset, srcStart, srcEnd) {
-    if (!asset || srcEnd <= srcStart) return null;
-    const rate = Number(asset.sample_rate) || 48000;
-    if (this.state.pxPerSec < rate * 0.9) return null;
-    let entry = sampleCache.get(asset.id);
-    if (!entry) {
-      entry = { loaded: false, failed: false, pending: false, start: 0, rate, values: [] };
-      sampleCache.set(asset.id, entry);
-    }
-    if (entry.failed) return null;
-    const covered = entry.loaded
-      && srcStart >= entry.start - 1e-6
-      && srcEnd <= entry.start + entry.values.length / entry.rate + 1e-6;
-    if (!covered && !entry.pending) {
-      entry.pending = true;
-      const pad = 0.15;
-      const start = Math.max(0, srcStart - pad);
-      const duration = Number(asset.duration) || srcEnd + pad;
-      // 接口单次最多返回 1 秒，窗口过大时截断
-      const end = Math.min(duration, srcEnd + pad, start + 1.0);
-      fetch(`/api/assets/${asset.id}/samples?start=${start.toFixed(6)}&end=${end.toFixed(6)}`)
-        .then((response) => response.json())
-        .then((data) => {
-          entry.start = Number(data.start) || 0;
-          entry.rate = Number(data.rate) || rate;
-          entry.values = Array.isArray(data.values) ? data.values : [];
-          entry.loaded = true;
-          entry.pending = false;
-          this.draw();
-        })
-        .catch(() => {
-          entry.failed = true;
-          entry.pending = false;
-        });
-    }
-    return entry;
-  }
-
-  drawSampleCurve(ctx, clip, asset, entry, x0, x1, top, height) {
-    if (!entry.loaded || !entry.values.length) return;
-    const rate = entry.rate;
-    // 只绘制可见范围内的采样，避免深度放大时遍历整段素材
-    const visibleIn = Math.max(clip.src_in, clip.src_in + (this.xToTime(0) - clip.start));
-    const visibleOut = Math.min(clip.src_out, clip.src_in + (this.xToTime(this.width) - clip.start));
-    if (visibleOut <= visibleIn) return;
-    const first = Math.max(0, Math.floor((visibleIn - entry.start) * rate) - 1);
-    const last = Math.min(
-      entry.values.length,
-      Math.ceil((visibleOut - entry.start) * rate) + 1,
-    );
-    if (last <= first) return;
-    const spacing = this.state.pxPerSec / rate;
-    const overrides = this.state.sampleOverrides;
-    ctx.save();
-    roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
-    ctx.clip();
-    ctx.strokeStyle = "rgba(34, 211, 238, 0.92)";
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    let started = false;
-    for (let index = first; index < last; index += 1) {
-      const srcTime = entry.start + index / rate;
-      const key = `${asset.id}:${index}`;
-      const value = overrides && overrides.has(key) ? overrides.get(key) : entry.values[index];
-      const x = this.timeToX(clip.start + srcTime - clip.src_in);
-      const y = top + height / 2 - clampX(value, -1, 1) * (height / 2 - 3);
-      if (!started) {
-        ctx.moveTo(x, y);
-        started = true;
-      } else {
-        ctx.lineTo(x, y);
-      }
-    }
-    ctx.stroke();
-    if (spacing >= 4) {
-      for (let index = first; index < last; index += 1) {
-        const srcTime = entry.start + index / rate;
-        const key = `${asset.id}:${index}`;
-        const value = overrides && overrides.has(key) ? overrides.get(key) : entry.values[index];
-        const x = this.timeToX(clip.start + srcTime - clip.src_in);
-        const y = top + height / 2 - clampX(value, -1, 1) * (height / 2 - 3);
-        ctx.beginPath();
-        ctx.arc(x, y, 2.0, 0, Math.PI * 2);
-        ctx.fillStyle = "rgba(34, 211, 238, 0.95)";
-        ctx.fill();
-      }
-    }
-    ctx.restore();
-  }
-
-  spectrumEntry(asset) {
-    if (!asset) return null;
-    const width = spectrumWidth(asset);
-    const key = `${asset.id}:${width}`;
-    let entry = spectrumCache.get(key);
-    if (!entry) {
-      const img = new Image();
-      entry = { img, loaded: false, failed: false };
-      img.onload = () => {
-        entry.loaded = true;
-        this.draw();
-      };
-      img.onerror = () => {
-        entry.failed = true;
-      };
-      img.src = `/api/assets/${asset.id}/spectrum?width=${width}&height=240`;
-      spectrumCache.set(key, entry);
-    }
-    return entry;
-  }
-
-  drawClip(ctx, clip, trackTop, trackIndex, dim) {
+  drawClip(ctx, clip, trackIndex, dim) {
     const state = this.state;
-    const pxPerSec = state.pxPerSec;
     const length = clip.src_out - clip.src_in;
     const x0 = this.timeToX(clip.start);
     const x1 = this.timeToX(clip.start + length);
-    if (x1 < -20 || x0 > this.width + 20) return;
+    if (x1 < -8 || x0 > this.width + 8) return;
+    const trackTop = this.trackTopY(trackIndex);
+    if (trackTop > this.height || trackTop + TRACK_H < RULER_H) return;
 
     ctx.save();
     if (dim) ctx.globalAlpha = 0.32;
@@ -652,137 +966,37 @@ export class Timeline {
     ctx.fillStyle = selected ? "#172b31" : "#1a2226";
     ctx.fill();
     ctx.strokeStyle = selected ? "#22d3ee" : "#2b353b";
+    ctx.lineWidth = 1;
     ctx.stroke();
 
-    // 波形 / 频谱
     const asset = state.assetMap.get(clip.asset_id);
-    const detail = state.detailPeaks ? state.detailPeaks.get(clip.asset_id) : null;
-    const coarse = asset && asset.peaks && asset.peaks.length;
-    const fine = detail && detail.peaks && detail.peaks.length;
-    const spectrum = state.spectralView ? this.spectrumEntry(asset) : null;
-    const spectrumReady = Boolean(spectrum && spectrum.loaded && Number(asset.duration) > 0);
-    const sampleRange = this.visibleSrcRange(clip);
-    const sampleEntry = this.sampleEntry(asset, sampleRange.start, sampleRange.end);
-    const sampleSpacing = asset
-      ? this.state.pxPerSec / (Number(asset.sample_rate) || 48000)
-      : 0;
-    // 采样点已经能明显分开时，只画采样曲线，避免和轮廓叠在一起显得很粗
-    const sampleView = Boolean(sampleEntry && sampleEntry.loaded && sampleSpacing >= 4);
-    if (spectrumReady) {
-      const duration = Number(asset.duration) || 0;
-      if (duration > 0) {
-        ctx.save();
-        roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
-        ctx.clip();
+    if (state.spectralView) {
+      this.drawClipSpectrum(ctx, clip, asset, x0, x1, top, height, selected);
+    } else {
+      this.drawClipWave(ctx, clip, asset, x0, x1, top, height, selected);
+    }
 
-        const img = spectrum.img;
-        const sx = clampX(
-          (clip.src_in / duration) * img.width,
-          0,
-          Math.max(0, img.width - 1),
-        );
-        const sw = Math.max(1, ((clip.src_out - clip.src_in) / duration) * img.width);
-        ctx.imageSmoothingEnabled = true;
-        ctx.drawImage(
-          img,
-          sx, 0, Math.min(sw, img.width - sx), img.height,
-          x0, top, x1 - x0, height,
-        );
-
-        // 淡入淡出示意
-        const fadeIn = Math.min(clip.fade_in || 0, length);
-        const fadeOut = Math.min(clip.fade_out || 0, length);
-        ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
-        if (fadeIn > 0.01) {
-          ctx.beginPath();
-          ctx.moveTo(x0, top + height);
-          ctx.lineTo(x0 + fadeIn * pxPerSec, top);
-          ctx.stroke();
-        }
-        if (fadeOut > 0.01) {
-          ctx.beginPath();
-          ctx.moveTo(x1 - fadeOut * pxPerSec, top);
-          ctx.lineTo(x1, top + height);
-          ctx.stroke();
-        }
-        ctx.restore();
-      }
-    } else if (!sampleView && (fine || coarse)) {
+    // 淡入淡出
+    const fadeIn = Math.min(clip.fade_in || 0, length);
+    const fadeOut = Math.min(clip.fade_out || 0, length);
+    if (fadeIn > 0.01 || fadeOut > 0.01) {
       ctx.save();
       roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
       ctx.clip();
-
-      const peaks = coarse ? asset.peaks : [];
-      const peaksPerSec = asset.peaks_per_sec || 300;
-      const centerY = top + height / 2;
-      const half = height / 2 - 5;
-      const startX = Math.max(0, Math.floor(x0));
-      const endX = Math.min(this.width, Math.ceil(x1));
-
-      const color = selected ? "rgba(34, 211, 238, 0.78)" : "rgba(126, 160, 172, 0.55)";
-      // 只要拿到细节峰值就用连续轮廓绘制，避免放大时突然切换成另一种视图
-      const points = [];
-      if (fine) {
-        const span = detail.end - detail.start;
-        const rate = detail.peaks.length / span;
-        const from = Math.max(0, Math.floor((this.xToTime(startX) - detail.start) * rate));
-        const to = Math.min(detail.peaks.length, Math.ceil((this.xToTime(endX) - detail.start) * rate));
-        for (let i = from; i < to; i += 1) {
-          const seconds = detail.start + i / rate;
-          if (seconds < clip.src_in || seconds > clip.src_in + length) continue;
-          points.push([seconds, Math.max(0, detail.peaks[i]) * half]);
-        }
-      }
-
-      if (points.length > 1) {
-        // 高倍缩放：画连续波形轮廓
-        ctx.fillStyle = color;
-        ctx.beginPath();
-        for (let i = 0; i < points.length; i += 1) {
-          const x = this.timeToX(points[i][0]);
-          const y = centerY - points[i][1];
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        }
-        for (let i = points.length - 1; i >= 0; i -= 1) {
-          ctx.lineTo(this.timeToX(points[i][0]), centerY + points[i][1]);
-        }
-        ctx.closePath();
-        ctx.fill();
-      } else {
-        ctx.fillStyle = color;
-        for (let x = startX; x < endX; x += 1) {
-          const seconds = clip.src_in + (x - x0) / pxPerSec;
-          const index = Math.floor(seconds * peaksPerSec);
-          if (index < 0 || index >= peaks.length) continue;
-          const amplitude = peaks[index] * half;
-          if (amplitude <= 0.1) continue;
-          ctx.fillRect(x, centerY - amplitude, 1, amplitude * 2);
-        }
-      }
-
-      // 淡入淡出示意
-      const fadeIn = Math.min(clip.fade_in || 0, length);
-      const fadeOut = Math.min(clip.fade_out || 0, length);
       ctx.strokeStyle = "rgba(255, 255, 255, 0.28)";
       if (fadeIn > 0.01) {
         ctx.beginPath();
         ctx.moveTo(x0, top + height);
-        ctx.lineTo(x0 + fadeIn * pxPerSec, top);
+        ctx.lineTo(x0 + fadeIn * this.pxPerSec, top);
         ctx.stroke();
       }
       if (fadeOut > 0.01) {
         ctx.beginPath();
-        ctx.moveTo(x1 - fadeOut * pxPerSec, top);
+        ctx.moveTo(x1 - fadeOut * this.pxPerSec, top);
         ctx.lineTo(x1, top + height);
         ctx.stroke();
       }
       ctx.restore();
-    }
-
-    // 采样级视图：深度放大后绘制逐采样曲线并可拖动采样点
-    if (sampleEntry && sampleEntry.loaded) {
-      this.drawSampleCurve(ctx, clip, asset, sampleEntry, x0, x1, top, height);
     }
 
     // 频谱修复选区
@@ -809,13 +1023,16 @@ export class Timeline {
       ctx.fillStyle = selected ? "#d9f7fc" : "#b7c4cc";
       ctx.font = "10.5px 'Inter', 'Microsoft YaHei', sans-serif";
       ctx.textBaseline = "top";
-      ctx.fillText(clip.name, Math.max(6, x0 + 7), top + 5, Math.max(20, x1 - x0 - 14));
+      const labelWidth = Math.max(0, x1 - x0 - 14);
+      if (labelWidth >= 8) {
+        const label = this.fitText(ctx, clip.name, labelWidth);
+        if (label) ctx.fillText(label, Math.max(6, x0 + 7), top + 5);
+      }
       ctx.restore();
     }
 
-    // 选中时显示裁剪把手
+    // 选中态：包络、裁剪把手、淡入淡出把手
     if (selected) {
-      // 音量包络折线与控制点
       if (Array.isArray(clip.envelope) && clip.envelope.length) {
         const points = clip.envelope
           .filter((point) => point.t <= length + 1e-6)
@@ -825,21 +1042,19 @@ export class Timeline {
           ctx.beginPath();
           ctx.rect(x0, top, Math.max(1, x1 - x0), height);
           ctx.clip();
-
           ctx.strokeStyle = "rgba(244, 114, 182, 0.9)";
           ctx.lineWidth = 1.4;
           ctx.beginPath();
           points.forEach((point, index) => {
-            const px = x0 + point.t * pxPerSec;
+            const px = x0 + point.t * this.pxPerSec;
             const py = this.envelopeY(trackIndex, point.gain);
             if (index === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
           });
           ctx.stroke();
-
           ctx.fillStyle = "#f472b6";
           points.forEach((point) => {
-            const px = x0 + point.t * pxPerSec;
+            const px = x0 + point.t * this.pxPerSec;
             const py = this.envelopeY(trackIndex, point.gain);
             ctx.beginPath();
             ctx.arc(px, py, 3.2, 0, Math.PI * 2);
@@ -857,13 +1072,10 @@ export class Timeline {
       ctx.fillRect(x0, top + 4, 3, height - 8);
       ctx.fillRect(x1 - 3, top + 4, 3, height - 8);
 
-      // 淡入淡出把手（顶部圆点，拖动调整长度）
-      const fadeIn = Math.min(clip.fade_in || 0, length);
-      const fadeOut = Math.min(clip.fade_out || 0, length);
       const handleY = top + 6;
       const handles = [
-        clampX(x0 + fadeIn * pxPerSec, x0 + 4, x1 - 4),
-        clampX(x1 - fadeOut * pxPerSec, x0 + 4, x1 - 4),
+        clamp(x0 + fadeIn * this.pxPerSec, x0 + 4, x1 - 4),
+        clamp(x1 - fadeOut * this.pxPerSec, x0 + 4, x1 - 4),
       ];
       handles.forEach((hx) => {
         ctx.beginPath();
@@ -886,50 +1098,353 @@ export class Timeline {
     ctx.restore();
   }
 
-  // 采样级命中：返回离鼠标最近的采样点；只有在放大到采样可分辨时才启用
-  sampleHit(clip, track, trackIndex, asset, x, y) {
-    if (!asset) return null;
-    const range = this.visibleSrcRange(clip);
-    const entry = this.sampleEntry(asset, range.start, range.end);
-    if (!entry || !entry.loaded || !entry.values.length) return null;
-    const rate = entry.rate;
-    const spacing = this.state.pxPerSec / rate;
-    if (spacing < 1.0) return null;
-    const srcTime = clip.src_in + (this.xToTime(x) - clip.start);
-    if (srcTime < clip.src_in - 1e-6 || srcTime > clip.src_out + 1e-6) return null;
-    const index = Math.round((srcTime - entry.start) * rate);
-    if (index < 0 || index >= entry.values.length) return null;
-    const sampleTime = entry.start + index / rate;
-    const top = RULER_H + this.lyricsHeight() + trackIndex * TRACK_H + 8;
-    const height = TRACK_H - 16;
+  // ------------------------------------------------------------------ 波形
+
+  drawClipWave(ctx, clip, asset, x0, x1, top, height, selected) {
+    if (!asset) return;
+    const store = this.waves;
+    const meta = store.meta(asset.id);
+    const centerY = top + height / 2;
+    const half = height / 2 - 3;
+
+    ctx.save();
+    roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
+    ctx.clip();
+
+    if (!meta) {
+      this.drawWavePlaceholder(ctx, x0, x1, centerY);
+      ctx.restore();
+      return;
+    }
+
+    const leftX = Math.max(0, Math.floor(x0));
+    const rightX = Math.min(this.width, Math.ceil(x1));
+    if (rightX <= leftX) {
+      ctx.restore();
+      return;
+    }
+
+    const rate = meta.rate;
+    const gain = meta.gain > 0 ? meta.gain : 1;
+    const length = clip.src_out - clip.src_in;
+    const srcAt = (x) => clamp(
+      clip.src_in + (this.xToTime(x) - clip.start),
+      clip.src_in,
+      clip.src_in + length,
+    );
+    const samplesPerPixel = rate / this.pxPerSec;
+    const levelIndex = store.pickLevel(meta, samplesPerPixel);
+    const color = selected ? "rgba(34, 211, 238, 0.82)" : "rgba(126, 160, 172, 0.6)";
+    const peakColor = selected ? "rgba(34, 211, 238, 0.95)" : "rgba(160, 196, 208, 0.75)";
+
+    // 零线
+    ctx.strokeStyle = selected ? "rgba(34, 211, 238, 0.18)" : "rgba(126, 160, 172, 0.16)";
+    ctx.beginPath();
+    ctx.moveTo(leftX, Math.round(centerY) + 0.5);
+    ctx.lineTo(rightX, Math.round(centerY) + 0.5);
+    ctx.stroke();
+
+    if (levelIndex < 0) {
+      // 采样级：原始 PCM 窗口
+      const tA = srcAt(leftX);
+      const tB = srcAt(rightX);
+      const firstSample = Math.floor(tA * rate);
+      const lastSample = Math.max(firstSample + 1, Math.ceil(tB * rate));
+      const pad = Math.round(rate * 0.12);
+      store.ensureSamples(asset.id, firstSample - pad, lastSample + pad);
+      const slice = store.sampleSlice(asset.id, firstSample, lastSample);
+      if (!slice) {
+        this.drawWavePlaceholder(ctx, x0, x1, centerY);
+        ctx.restore();
+        return;
+      }
+      this.drawSampleDetail(ctx, {
+        clip, slice, rate, gain, leftX, rightX, centerY, half,
+        color, peakColor, srcAt,
+      });
+      ctx.restore();
+      return;
+    }
+
+    // 金字塔级：按像素聚合 min/max
+    let activeLevel = levelIndex;
+    const tA = srcAt(leftX);
+    const tB = srcAt(rightX);
+    let level = meta.levels[activeLevel];
+    let fromBucket = Math.floor((tA * rate) / level.bucket);
+    let toBucket = Math.max(fromBucket + 1, Math.ceil((tB * rate) / level.bucket));
+    const pad = Math.max(64, Math.round((toBucket - fromBucket) * 0.5));
+    store.ensureLevel(asset.id, activeLevel, fromBucket - pad, toBucket + pad);
+    let slice = store.levelSlice(asset.id, activeLevel, fromBucket, toBucket);
+
+    // 目标级别还没到位时，先用更粗的已缓存级别顶上（仍是同一段素材的真实数据）
+    if (!slice) {
+      for (let index = activeLevel + 1; index < meta.levels.length; index += 1) {
+        const coarse = meta.levels[index];
+        const coarseFrom = Math.floor((tA * rate) / coarse.bucket);
+        const coarseTo = Math.max(coarseFrom + 1, Math.ceil((tB * rate) / coarse.bucket));
+        if (coarseTo - coarseFrom > 400000) break;
+        store.ensureLevel(asset.id, index, coarseFrom - 32, coarseTo + 32);
+        const coarseSlice = store.levelSlice(asset.id, index, coarseFrom, coarseTo);
+        if (coarseSlice) {
+          activeLevel = index;
+          level = coarse;
+          fromBucket = coarseFrom;
+          toBucket = coarseTo;
+          slice = coarseSlice;
+          break;
+        }
+      }
+    }
+
+    if (!slice) {
+      this.drawWavePlaceholder(ctx, x0, x1, centerY);
+      ctx.restore();
+      return;
+    }
+
+    const bucket = slice.bucket;
+    const scale = half / (32768 * gain);
+    const count = rightX - leftX;
+    const xs = new Float32Array(count);
+    const tops = new Float32Array(count);
+    const bots = new Float32Array(count);
+    let used = 0;
+    for (let x = leftX; x < rightX; x += 1) {
+      const a = (srcAt(x) * rate) / bucket - slice.from;
+      const b = (srcAt(x + 1) * rate) / bucket - slice.from;
+      let index0 = Math.floor(a);
+      let index1 = Math.ceil(b);
+      if (index1 <= index0) index1 = index0 + 1;
+      index0 = clamp(index0, 0, slice.count - 1);
+      index1 = clamp(index1, index0 + 1, slice.count);
+      let lo = 32767;
+      let hi = -32768;
+      for (let index = index0; index < index1; index += 1) {
+        const min = slice.mins[index];
+        const max = slice.maxs[index];
+        if (min < lo) lo = min;
+        if (max > hi) hi = max;
+      }
+      if (hi < lo) continue;
+      xs[used] = x;
+      tops[used] = centerY - hi * scale;
+      bots[used] = centerY - lo * scale;
+      used += 1;
+    }
+    if (used) this.fillColumns(ctx, xs, tops, bots, used, color);
+    ctx.restore();
+  }
+
+  // 采样级：折线 + 采样点（放大到采样明显分开时）
+  drawSampleDetail(ctx, options) {
+    const { clip, slice, rate, gain, leftX, rightX, centerY, half, color, peakColor, srcAt } = options;
+    const store = this.waves;
+    const assetId = clip.asset_id;
     const overrides = this.state.sampleOverrides;
-    const key = `${asset.id}:${index}`;
-    const value = overrides && overrides.has(key) ? overrides.get(key) : entry.values[index];
-    const px = this.timeToX(clip.start + sampleTime - clip.src_in);
-    const py = top + height / 2 - clampX(value, -1, 1) * (height / 2 - 3);
-    const radius = Math.max(4, spacing / 2);
-    if (Math.abs(x - px) <= radius && Math.abs(y - py) <= 9) {
+    const pxPerSample = this.pxPerSec / rate;
+    const valueOf = (index) => {
+      const override = overrides && overrides.get(`${assetId}:${index}`);
+      if (override !== undefined) return clamp(override, -1, 1);
+      return clamp(store.sampleValue(slice, index) / 32768 / gain, -1, 1);
+    };
+
+    // 每像素样本数还大于 1 时，按像素列取 min/max，轮廓最准确
+    if (pxPerSample < 2) {
+      const count = rightX - leftX;
+      const xs = new Float32Array(count);
+      const tops = new Float32Array(count);
+      const bots = new Float32Array(count);
+      let used = 0;
+      for (let x = leftX; x < rightX; x += 1) {
+        const a = srcAt(x) * rate;
+        const b = srcAt(x + 1) * rate;
+        let index0 = Math.floor(a);
+        let index1 = Math.ceil(b);
+        if (index1 <= index0) index1 = index0 + 1;
+        let lo = 1;
+        let hi = -1;
+        for (let index = index0; index < index1; index += 1) {
+          const value = valueOf(index);
+          if (value < lo) lo = value;
+          if (value > hi) hi = value;
+        }
+        if (hi < lo) continue;
+        xs[used] = x;
+        tops[used] = centerY - hi * half;
+        bots[used] = centerY - lo * half;
+        used += 1;
+      }
+      if (used) this.fillColumns(ctx, xs, tops, bots, used, color);
+      return;
+    }
+
+    // 采样点足够分开：折线 + 竖线 + 圆点
+    const first = Math.max(slice.from, Math.floor(srcAt(leftX) * rate) - 1);
+    const last = Math.min(slice.from + slice.count, Math.ceil(srcAt(rightX) * rate) + 1);
+    if (last <= first) return;
+
+    ctx.strokeStyle = peakColor;
+    ctx.lineWidth = Math.max(1, Math.min(2, pxPerSample * 0.18));
+    ctx.beginPath();
+    let started = false;
+    for (let index = first; index <= last; index += 1) {
+      const x = this.timeToX(clip.start + index / rate - clip.src_in);
+      const y = centerY - valueOf(index) * half;
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
+    ctx.stroke();
+
+    if (pxPerSample >= 5) {
+      ctx.strokeStyle = "rgba(126, 160, 172, 0.35)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (let index = first; index <= last; index += 1) {
+        const x = this.timeToX(clip.start + index / rate - clip.src_in);
+        const y = centerY - valueOf(index) * half;
+        ctx.moveTo(x, centerY);
+        ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      ctx.fillStyle = peakColor;
+      const radius = clamp(pxPerSample * 0.18, 1.6, 3.4);
+      for (let index = first; index <= last; index += 1) {
+        const x = this.timeToX(clip.start + index / rate - clip.src_in);
+        const y = centerY - valueOf(index) * half;
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.lineWidth = 1;
+  }
+
+  // 一次 fill 画出所有像素列，避免上千次 fillRect
+  fillColumns(ctx, xs, tops, bots, count, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(xs[0], tops[0]);
+    for (let index = 1; index < count; index += 1) ctx.lineTo(xs[index], tops[index]);
+    for (let index = count - 1; index >= 0; index -= 1) ctx.lineTo(xs[index], bots[index]);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  drawWavePlaceholder(ctx, x0, x1, centerY) {
+    const left = Math.max(0, x0);
+    const right = Math.min(this.width, x1);
+    if (right <= left) return;
+    ctx.strokeStyle = "rgba(126, 160, 172, 0.22)";
+    ctx.setLineDash([2, 3]);
+    ctx.beginPath();
+    ctx.moveTo(left, Math.round(centerY) + 0.5);
+    ctx.lineTo(right, Math.round(centerY) + 0.5);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // ------------------------------------------------------------------ 频谱
+
+  drawClipSpectrum(ctx, clip, asset, x0, x1, top, height, selected) {
+    const entry = this.spectrumEntry(asset);
+    const duration = Number(asset && asset.duration) || 0;
+    if (!entry || !entry.loaded || duration <= 0) {
+      this.drawClipWave(ctx, clip, asset, x0, x1, top, height, selected);
+      return;
+    }
+    const img = entry.img;
+    const sx = clamp((clip.src_in / duration) * img.width, 0, Math.max(0, img.width - 1));
+    const sw = Math.max(1, ((clip.src_out - clip.src_in) / duration) * img.width);
+    ctx.save();
+    roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
+    ctx.clip();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(
+      img,
+      sx, 0, Math.min(sw, img.width - sx), img.height,
+      x0, top, x1 - x0, height,
+    );
+    ctx.restore();
+  }
+
+  spectrumEntry(asset) {
+    if (!asset) return null;
+    const duration = Number(asset.duration) || 0;
+    const desired = Math.max(1024, Math.min(8192, Math.ceil(duration * 60)));
+    const width = Math.max(256, Math.round(desired / 256) * 256);
+    const key = `${asset.id}:${width}`;
+    let entry = this._spectra.get(key);
+    if (!entry) {
+      const img = new Image();
+      entry = { img, loaded: false, failed: false };
+      img.onload = () => {
+        entry.loaded = true;
+        this.requestDraw("wave");
+      };
+      img.onerror = () => {
+        entry.failed = true;
+      };
+      img.src = `/api/assets/${asset.id}/spectrum?width=${width}&height=240`;
+      this._spectra.set(key, entry);
+    }
+    return entry;
+  }
+
+  // ------------------------------------------------------------------ 命中测试
+
+  // 采样级命中：返回离鼠标最近的采样点；只有在放大到采样可分辨时才启用
+  sampleHit(clip, trackIndex, x, y) {
+    const asset = this.state.assetMap.get(clip.asset_id);
+    if (!asset) return null;
+    const meta = this.waves.meta(asset.id);
+    if (!meta) return null;
+    const pxPerSample = this.pxPerSec / meta.rate;
+    if (pxPerSample < 1.5) return null;
+    const srcTime = clip.src_in + (this.xToTime(x) - clip.start);
+    if (srcTime < clip.src_in - 1e-9 || srcTime > clip.src_out + 1e-9) return null;
+    const index = Math.round(srcTime * meta.rate);
+    const slice = this.waves.sampleSlice(asset.id, index - 2, index + 3);
+    if (!slice) return null;
+    const gain = meta.gain > 0 ? meta.gain : 1;
+    const overrides = this.state.sampleOverrides;
+    const override = overrides && overrides.get(`${asset.id}:${index}`);
+    const value = override !== undefined
+      ? clamp(override, -1, 1)
+      : clamp(this.waves.sampleValue(slice, index) / 32768 / gain, -1, 1);
+    const top = this.trackTopY(trackIndex) + 8;
+    const height = TRACK_H - 16;
+    const px = this.timeToX(clip.start + index / meta.rate - clip.src_in);
+    const py = top + height / 2 - value * (height / 2 - 3);
+    const radius = Math.max(6, pxPerSample * 0.45);
+    if (Math.abs(x - px) <= radius && Math.abs(y - py) <= Math.max(7, radius * 0.8)) {
       return {
         type: "sample",
         clip,
-        track,
         trackIndex,
         asset,
-        entry,
         index,
-        srcTime: sampleTime,
+        srcTime: index / meta.rate,
         value,
+        px,
+        py,
       };
     }
     return null;
   }
 
   hitTest(x, y) {
+    const state = this.state;
     if (y < RULER_H) {
       const time = this.xToTime(x);
       let nearest = null;
       let best = 6;
-      for (const marker of this.state.markers || []) {
+      for (const marker of state.markers || []) {
         const distance = Math.abs(this.timeToX(marker.time) - x);
         if (distance <= best) {
           nearest = marker;
@@ -939,7 +1454,9 @@ export class Timeline {
       if (nearest) return { type: "marker", marker: nearest, time };
       return { type: "ruler", time };
     }
-    if (y < RULER_H + this.lyricsHeight()) {
+
+    const laneY = y + this.scrollY - RULER_H;
+    if (laneY >= 0 && laneY < this.lyricsHeight()) {
       const lanes = this.lyricLanes();
       const laneIndex = this.lyricLaneAt(y);
       const time = this.xToTime(x);
@@ -951,32 +1468,18 @@ export class Timeline {
       for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
         if (line.time === null || line.time === undefined) continue;
-        const x0 = this.timeToX(this.lyricsTime(lane, line));
-        let nextTime = this.lyricsTime(lane, line) + 4;
-        for (let next = index + 1; next < lines.length; next += 1) {
-          const value = lines[next].time;
-          if (value !== null && value !== undefined) {
-            nextTime = this.lyricsTime(lane, lines[next]);
-            break;
-          }
-        }
-        const x1 = Math.max(x0 + 36, this.timeToX(nextTime) - 4);
-        if (x >= x0 - 2 && x <= x1) {
-          return {
-            type: "lyric",
-            lane: laneIndex,
-            index,
-            line,
-            time,
-          };
+        const chip = this.lyricChip(lane, lines, index, this.ctx);
+        if (x >= chip.x - 1 && x <= chip.x + chip.width + 1) {
+          return { type: "lyric", lane: laneIndex, index, line, time };
         }
       }
       return { type: "lyricLane", lane: laneIndex, time };
     }
+
     const trackIndex = this.trackIndexAt(y);
     if (trackIndex === null) return null;
-    const track = this.state.tracks[trackIndex];
-    const top = RULER_H + this.lyricsHeight() + trackIndex * TRACK_H + 8;
+    const track = state.tracks[trackIndex];
+    const top = this.trackTopY(trackIndex) + 8;
 
     for (let index = track.clips.length - 1; index >= 0; index -= 1) {
       const clip = track.clips[index];
@@ -985,14 +1488,13 @@ export class Timeline {
       const x1 = this.timeToX(clip.start + length);
       if (x >= x0 - 4 && x <= x1 + 4) {
         // 采样级视图：优先命中波形曲线上的单个采样点，便于上下拖动改值
-        const asset = this.state.assetMap ? this.state.assetMap.get(clip.asset_id) : null;
-        const sample = this.sampleHit(clip, track, trackIndex, asset, x, y);
+        const sample = this.sampleHit(clip, trackIndex, x, y);
         if (sample) return sample;
-        if (this.state.selectedIds.has(clip.id)) {
+        if (state.selectedIds.has(clip.id)) {
           const fadeIn = Math.min(clip.fade_in || 0, length);
           const fadeOut = Math.min(clip.fade_out || 0, length);
-          const hIn = clampX(x0 + fadeIn * this.state.pxPerSec, x0 + 4, x1 - 4);
-          const hOut = clampX(x1 - fadeOut * this.state.pxPerSec, x0 + 4, x1 - 4);
+          const hIn = clamp(x0 + fadeIn * this.pxPerSec, x0 + 4, x1 - 4);
+          const hOut = clamp(x1 - fadeOut * this.pxPerSec, x0 + 4, x1 - 4);
           const nearHandle = Math.abs(y - (top + 6)) <= 8;
           if (nearHandle && Math.abs(x - hIn) <= 6) {
             return { type: "clip", clip, track, trackIndex, fade: "in", time: this.xToTime(x) };
@@ -1000,21 +1502,16 @@ export class Timeline {
           if (nearHandle && Math.abs(x - hOut) <= 6) {
             return { type: "clip", clip, track, trackIndex, fade: "out", time: this.xToTime(x) };
           }
-          // 包络控制点优先于片段主体，方便拖动调整
           if (Array.isArray(clip.envelope) && clip.envelope.length) {
             for (let envIndex = clip.envelope.length - 1; envIndex >= 0; envIndex -= 1) {
               const point = clip.envelope[envIndex];
               if (point.t > length + 1e-6) continue;
-              const px = x0 + point.t * this.state.pxPerSec;
+              const px = x0 + point.t * this.pxPerSec;
               const py = this.envelopeY(trackIndex, point.gain);
               if (Math.abs(x - px) <= 6 && Math.abs(y - py) <= 6) {
                 return {
-                  type: "clip",
-                  clip,
-                  track,
-                  trackIndex,
-                  envelope: envIndex,
-                  time: this.xToTime(x),
+                  type: "clip", clip, track, trackIndex,
+                  envelope: envIndex, time: this.xToTime(x),
                 };
               }
             }

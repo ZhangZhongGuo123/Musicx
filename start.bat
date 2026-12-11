@@ -3,23 +3,23 @@ setlocal
 cd /d "%~dp0"
 
 if not exist ".venv\Scripts\python.exe" (
-  echo [Musicx] åˆ›å»ºè™šæ‹Ÿç¯å¢ƒ...
+  echo [Musicx] ´´½¨ĞéÄâ»·¾³...
   python -m venv .venv || goto :error
 )
 
-echo [Musicx] å®‰è£…ä¾èµ–...
+echo [Musicx] °²×°ÒÀÀµ...
 ".venv\Scripts\python.exe" -m pip install -q --disable-pip-version-check -r requirements.txt || goto :error
 
 where ffmpeg >nul 2>nul
 if errorlevel 1 (
-  echo [Musicx] æœªæ£€æµ‹åˆ° FFmpegï¼Œå¯¼å…¥ã€æ³¢å½¢ã€è¯•å¬å’Œå¯¼å‡ºéƒ½éœ€è¦å®ƒã€‚
-  echo [Musicx] å®‰è£…å‘½ä»¤ï¼šwinget install Gyan.FFmpeg
+  echo [Musicx] Î´¼ì²âµ½ FFmpeg£¬µ¼Èë¡¢²¨ĞÎ¡¢ÊÔÌıºÍµ¼³ö¶¼ĞèÒªËü¡£
+  echo [Musicx] °²×°ÃüÁî£ºwinget install Gyan.FFmpeg
 )
 
-echo [Musicx] å¯åŠ¨æœåŠ¡...
+echo [Musicx] Æô¶¯·şÎñ...
 ".venv\Scripts\python.exe" app.py %*
 goto :eof
 
 :error
-echo [Musicx] å¯åŠ¨å¤±è´¥ï¼Œè¯·ç¡®è®¤å·²å®‰è£… Python 3.10 åŠä»¥ä¸Šç‰ˆæœ¬ã€‚
+echo [Musicx] Æô¶¯Ê§°Ü£¬ÇëÈ·ÈÏÒÑ°²×° Python 3.10 ¼°ÒÔÉÏ°æ±¾¡£
 pause
