@@ -14,6 +14,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 import app as musicx
 
@@ -67,6 +68,77 @@ class ApiCase(unittest.TestCase):
         response = self.client.post("/api/clips", json=payload)
         self.assertEqual(response.status_code, 201, response.get_json())
         return response.get_json()
+
+
+class SetupApiTest(ApiCase):
+    def setUp(self):
+        super().setUp()
+        musicx.execute(
+            "DELETE FROM app_state WHERE key = ?", (musicx.SETUP_STATE_KEY,)
+        )
+
+    def test_setup_gate_and_completion(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/setup")
+
+        state = self.client.get("/api/setup/state").get_json()
+        self.assertFalse(state["done"])
+        self.assertTrue(state["environment"]["python"]["ok"])
+
+        with patch.object(musicx.separation, "ensure_model_index"):
+            saved = self.client.post(
+                "/api/setup/complete",
+                json={"engine": "demucs", "profile": "normal"},
+            )
+        self.assertEqual(saved.status_code, 200)
+        self.assertTrue(saved.get_json()["done"])
+        self.assertEqual(saved.get_json()["engine"], "demucs")
+
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        response.close()
+
+
+class ToolsApiTest(ApiCase):
+    def test_tools_page_and_catalog(self):
+        page = self.client.get("/tools")
+        self.assertEqual(page.status_code, 200)
+        page.close()
+
+        catalog = self.client.get("/api/tools").get_json()
+        ids = [item["id"] for item in catalog["tools"]]
+        for tool_id in (
+            "ffmpeg",
+            "demucs",
+            "uvr",
+            "pymss",
+            "deepfilter",
+            "matchering",
+            "whisper",
+            "librosa",
+            "ytdlp",
+        ):
+            self.assertIn(tool_id, ids)
+        ffmpeg = next(item for item in catalog["tools"] if item["id"] == "ffmpeg")
+        self.assertTrue(ffmpeg["required"])
+        self.assertIn("status", ffmpeg)
+
+        demucs = self.client.get("/api/models/catalog?engine=demucs")
+        self.assertEqual(demucs.status_code, 200)
+        self.assertTrue(demucs.get_json()["models"])
+
+    def test_tools_validation(self):
+        bad_install = self.client.post("/api/tools/install", json={"id": "unknown"})
+        self.assertEqual(bad_install.status_code, 400)
+
+        bad_catalog = self.client.get("/api/models/catalog?engine=unknown")
+        self.assertEqual(bad_catalog.status_code, 400)
+
+        bad_download = self.client.post(
+            "/api/models/download", json={"engine": "uvr", "model": "not-a-model"}
+        )
+        self.assertEqual(bad_download.status_code, 400)
 
 
 class ProjectApiTest(ApiCase):
@@ -205,8 +277,8 @@ class AssetApiTest(ApiCase):
         import io
         import wave
 
-        import media as media_module
-        import waveform_cache
+        from musicx.core import media as media_module
+        from musicx.audio import waveform_cache
 
         assets = self.tmp / "assets"
         spec = self.tmp / "spectra"

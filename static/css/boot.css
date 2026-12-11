@@ -59,50 +59,20 @@ body.boot-lock { overflow: hidden; }
   color: #8b98a3;
 }
 
+#bootStatus {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
 .boot-pct {
+  flex: none;
   font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   font-size: 13px;
   color: #22d3ee;
 }
-
-.boot-actions {
-  display: flex;
-  justify-content: center;
-  height: 40px;
-  margin-top: 16px;
-}
-
-.boot-btn {
-  padding: 8px 18px;
-  border: 1px solid #2a353d;
-  border-radius: 8px;
-  background: transparent;
-  color: #c9d5de;
-  font-family: inherit;
-  font-size: 14px;
-  line-height: 20px;
-  cursor: pointer;
-}
-
-.boot-btn.primary {
-  background: #22d3ee;
-  border-color: #22d3ee;
-  color: #06232a;
-  font-weight: 600;
-}
-
-#bootEnter {
-  opacity: 0;
-  visibility: hidden;
-  transition: opacity 160ms ease;
-}
-
-.boot-screen.is-ready #bootEnter {
-  opacity: 1;
-  visibility: visible;
-}
-
-#bootEnter[disabled] { cursor: default; }
 
 .boot-skip {
   position: absolute;

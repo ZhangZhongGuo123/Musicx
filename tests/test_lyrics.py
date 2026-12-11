@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-import lyrics
+from musicx.lyrics import lyrics
 
 
 def lyric_data(lines, fmt="lrc", **extra):

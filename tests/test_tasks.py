@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import tasks
+from musicx.core import tasks
 
 
 class TaskRegistryTest(unittest.TestCase):

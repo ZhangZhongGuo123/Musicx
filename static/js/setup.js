@@ -165,7 +165,14 @@
   var summary = document.querySelector('[data-role="summary-engine"]');
   var engines = Array.prototype.slice.call(document.querySelectorAll('.engine'));
   var skipLink = document.getElementById('skipSetup');
-  var selected = 'Demucs';
+  var selected = 'demucs';
+  var setupModels = document.getElementById('setupModels');
+  var setupLog = document.querySelector('[data-role="setup-log"]');
+  var setupTaskState = document.querySelector('[data-role="setup-task-state"]');
+  var summaryModelRoot = document.querySelector('[data-role="summary-model-root"]');
+  var summaryEnv = document.querySelector('[data-role="pill-summary-env"]');
+  var refreshEnvBtn = document.querySelector('[data-action="refresh-env"]');
+  var toolsMounted = false;
 
   // ---------------------------------------------------------------------
   // 本机模型搜索：运行时 + 已有模型目录
@@ -224,6 +231,10 @@
     if (modelTotal) modelTotal.textContent = total + ' 个';
     if (modelSplit) modelSplit.textContent = demucsCount + ' / ' + uvrCount;
     if (summaryModels) summaryModels.textContent = total + ' 个';
+    if (status.model_root) {
+      if (setupModels && !setupModels.value) setupModels.value = status.model_root;
+      if (summaryModelRoot) summaryModelRoot.textContent = status.model_root;
+    }
 
     if (!discoverList) return;
     discoverList.innerHTML = '';
@@ -252,7 +263,7 @@
         makeItem(
           (root.engine === 'demucs' ? 'Demucs' : root.engine === 'uvr' ? 'UVR' : '通用') + ' 模型目录',
           root.path,
-          root.source === 'discovered' ? '自动搜到' : '已登记',
+          root.source === 'managed' ? '总库' : root.source === 'discovered' ? '自动搜到' : '已登记',
           true
         )
       );
@@ -313,49 +324,216 @@
   if (discoverDeep) {
     discoverDeep.addEventListener('click', function () { runDiscover(true); });
   }
-  loadStatus().catch(function () { /* 页面独立打开时忽略 */ });
 
-  function setPill(selector, text, ok) {
+  function setPill(selector, text, level) {
     var element = document.querySelector(selector);
     if (!element) return;
     element.textContent = text;
-    element.className = 'pill' + (ok ? ' ok' : '');
+    var kind = level === true ? 'ok' : level;
+    element.className = 'pill' + (kind === 'ok' ? ' ok' : kind === 'warn' ? ' warn' : '');
   }
 
-  function loadEngines() {
-    api('/api/engines').then(function (data) {
+  function formatBytes(bytes) {
+    var value = Number(bytes || 0);
+    if (value >= 1024 * 1024 * 1024) return (value / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+    if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(0) + ' MB';
+    return Math.round(value / 1024) + ' KB';
+  }
+
+  function renderSetupState(state) {
+    var environment = state.environment || {};
+    var python = environment.python || {};
+    var pythonMeta = document.querySelector('[data-role="meta-python"]');
+    if (pythonMeta) {
+      pythonMeta.textContent = (python.version || '未知版本') + ' · ' + (python.executable || '');
+    }
+    setPill('[data-role="pill-python"]', python.ok ? '就绪' : '版本过低', python.ok ? 'ok' : 'warn');
+
+    var dependencies = environment.dependencies || {};
+    var depsMeta = document.querySelector('[data-role="meta-deps"]');
+    if (depsMeta) {
+      depsMeta.textContent = 'Flask ' + (dependencies.flask || '?')
+        + ' · numpy ' + (dependencies.numpy || '?') + ' · SQLite';
+    }
+    setPill('[data-role="pill-deps"]', '就绪', 'ok');
+
+    var disk = environment.disk || {};
+    var diskMeta = document.querySelector('[data-role="meta-disk"]');
+    if (diskMeta) {
+      var paths = environment.paths || {};
+      diskMeta.textContent = (paths.data ? paths.data + ' · ' : '')
+        + '剩余 ' + formatBytes(disk.free) + ' / 共 ' + formatBytes(disk.total);
+    }
+    setPill(
+      '[data-role="pill-disk"]',
+      disk.free > 2 * 1024 * 1024 * 1024 ? '充足' : '空间偏少',
+      disk.free > 2 * 1024 * 1024 * 1024 ? 'ok' : 'warn'
+    );
+
+    if (setupModels && !setupModels.value && state.model_root) {
+      setupModels.value = state.model_root;
+    }
+    if (summaryModelRoot) {
+      summaryModelRoot.textContent = state.model_root || '未设置（使用默认目录）';
+    }
+  }
+
+  function loadSetupState() {
+    return api('/api/setup/state').then(function (state) {
+      renderSetupState(state);
+      return state;
+    });
+  }
+
+  function loadEngines(force) {
+    return api('/api/engines' + (force ? '?force=1' : '')).then(function (data) {
       var ffmpeg = data.ffmpeg || {};
-      setPill('[data-role="pill-ffmpeg"]', ffmpeg.available ? '就绪' : '缺失', !!ffmpeg.available);
+      setPill(
+        '[data-role="pill-ffmpeg"]',
+        ffmpeg.available ? '就绪' : '缺失',
+        ffmpeg.available ? 'ok' : 'warn'
+      );
+      var ffmpegMeta = document.querySelector('[data-role="meta-ffmpeg"]');
+      if (ffmpegMeta) {
+        ffmpegMeta.textContent = ffmpeg.available
+          ? (ffmpeg.version || '可用') + ' · ' + (ffmpeg.path || 'ffmpeg')
+          : (ffmpeg.error || '未找到 FFmpeg');
+      }
 
       var demucs = data.demucs || {};
-      setPill('[data-role="pill-demucs"]', demucs.available ? '就绪' : '可选未装', !!demucs.available);
+      setPill(
+        '[data-role="pill-demucs"]',
+        demucs.available ? '就绪' : '可选未装',
+        demucs.available ? 'ok' : ''
+      );
       var demucsMeta = document.querySelector('[data-role="meta-demucs"]');
       if (demucsMeta) {
         demucsMeta.textContent = demucs.available
-          ? '人声分离 · ' + (demucs.device || 'CPU')
-          : '未找到 Demucs 运行环境';
+          ? (demucs.device || 'CPU') + ' · ' + (demucs.python || '')
+          : (demucs.error || '未找到 Demucs 运行环境');
       }
 
       var uvr = data.uvr || {};
-      setPill('[data-role="pill-uvr"]', uvr.available ? '就绪' : '可选未装', !!uvr.available);
+      setPill(
+        '[data-role="pill-uvr"]',
+        uvr.available ? '就绪' : '可选未装',
+        uvr.available ? 'ok' : ''
+      );
       var uvrMeta = document.querySelector('[data-role="meta-uvr"]');
       if (uvrMeta) {
         uvrMeta.textContent = uvr.available
-          ? '独立环境 · ' + (uvr.device || 'CPU')
-          : '未找到 audio-separator 环境';
+          ? (uvr.device || 'CPU') + ' · UVR6 ' + (uvr.version || '') + ' · ' + (uvr.models_dir || '')
+          : (uvr.error || '未检测到 UVR6（装好即自动启用）');
       }
-    }).catch(function () { /* 离线打开时保留静态文案 */ });
+
+      if (summaryEnv) {
+        var pymss = data.pymss || {};
+        var ready = !!(ffmpeg.available && (demucs.available || uvr.available || pymss.available));
+        summaryEnv.textContent = ready ? '就绪' : '基础可用';
+        summaryEnv.className = 'pill' + (ready ? ' ok' : ' warn');
+      }
+      return data;
+    }).catch(function () {
+      if (summaryEnv) {
+        summaryEnv.textContent = '检测失败';
+        summaryEnv.className = 'pill warn';
+      }
+    });
   }
 
-  loadEngines();
-
-  function finish() {
-    try {
-      localStorage.setItem('musicx.setup.done', '1');
-      localStorage.setItem('musicx.setup.engine', selected);
-    } catch (err) { /* 隐私模式下忽略 */ }
-    window.location.href = '/';
+  function renderProcessSummary(state, engines, status) {
+    if (!setupLog) return;
+    var lines = [];
+    var environment = (state && state.environment) || {};
+    var python = environment.python || {};
+    lines.push('Python ' + (python.version || '未知') + ' · ' + (python.ok ? '就绪' : '版本过低'));
+    var dependencies = environment.dependencies || {};
+    lines.push('依赖 Flask ' + (dependencies.flask || '?') + ' · numpy ' + (dependencies.numpy || '?'));
+    if (engines) {
+      lines.push('FFmpeg ' + (engines.ffmpeg && engines.ffmpeg.available ? '就绪' : '缺失'));
+      if (engines.demucs) {
+        lines.push('Demucs ' + (engines.demucs.available ? '就绪 · ' + (engines.demucs.device || 'CPU') : '未安装'));
+      }
+      if (engines.uvr) {
+        lines.push('UVR ' + (engines.uvr.available ? '就绪 · ' + (engines.uvr.device || 'CPU') : '未安装'));
+      }
+      if (engines.pymss) {
+        lines.push('PyMSS ' + (engines.pymss.available ? '就绪 · ' + (engines.pymss.device || 'CPU') : '未安装'));
+      }
+    }
+    if (status) {
+      var byEngine = status.by_engine || {};
+      lines.push(
+        '模型索引 ' + Number(status.total || 0) + ' 个（Demucs ' + Number(byEngine.demucs || 0)
+        + ' / UVR ' + Number(byEngine.uvr || 0) + '）'
+      );
+    }
+    setupLog.textContent = lines.join('\n');
   }
+
+  function refreshEnvironment() {
+    if (setupTaskState) setupTaskState.textContent = '重新检测中…';
+    if (setupLog) setupLog.textContent = '正在重新检测本机环境…';
+    var statePromise = loadSetupState().catch(function () { return null; });
+    var enginesPromise = loadEngines(true).catch(function () { return null; });
+    var modelsPromise = loadStatus().catch(function () { return null; });
+    Promise.all([statePromise, enginesPromise, modelsPromise]).then(function (results) {
+      renderProcessSummary(results[0], results[1], results[2]);
+      if (setupTaskState) setupTaskState.textContent = '检测完成';
+    }).catch(function (error) {
+      if (setupTaskState) setupTaskState.textContent = error.message;
+    });
+  }
+
+  function mountTools() {
+    if (toolsMounted || !window.MusicxTools) return;
+    toolsMounted = true;
+    window.MusicxTools.mount(document.getElementById('setupTools'), { compact: true });
+  }
+
+  if (refreshEnvBtn) {
+    refreshEnvBtn.addEventListener('click', refreshEnvironment);
+  }
+
+  var initialPython = loadSetupState().catch(function () { return null; });
+  var initialEngines = loadEngines().catch(function () { return null; });
+  var initialModels = loadStatus().catch(function () { return null; });
+  Promise.all([initialPython, initialEngines, initialModels]).then(function (results) {
+    renderProcessSummary(results[0], results[1], results[2]);
+    if (setupTaskState) setupTaskState.textContent = '检测完成';
+  }).catch(function (error) {
+    if (setupTaskState) setupTaskState.textContent = error.message;
+  });
+
+  function finish(skipped) {
+    var payload = {
+      skipped: !!skipped,
+      engine: selected,
+      model_root: setupModels ? setupModels.value.trim() : ''
+    };
+    if (note) note.textContent = '正在保存配置…';
+    api('/api/setup/complete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function () {
+      try {
+        localStorage.setItem('musicx.setup.done', '1');
+        localStorage.setItem('musicx.setup.engine', selected);
+      } catch (err) { /* 隐私模式下忽略 */ }
+      window.location.href = '/';
+    }).catch(function (error) {
+      if (note) note.textContent = error.message;
+    });
+  }
+
+  function engineLabel() {
+    if (selected === 'uvr') return 'UVR / RoFormer';
+    if (selected === 'pymss') return 'PyMSS';
+    return 'Demucs';
+  }
+
+  var stepCount = nodes.length || 5;
 
   function render() {
     nodes.forEach(function (node, i) {
@@ -366,9 +544,10 @@
       panel.classList.toggle('is-active', Number(panel.getAttribute('data-panel')) === stepIdx);
     });
     backBtn.disabled = stepIdx === 1;
-    nextBtn.textContent = stepIdx === 4 ? '进入工作区' : '继续';
-    if (summary) summary.textContent = selected;
-    if (stepIdx === 2 && !autoSearched) {
+    nextBtn.textContent = stepIdx === stepCount ? '进入工作区' : '继续';
+    if (summary) summary.textContent = engineLabel();
+    if (stepIdx === 2) mountTools();
+    if (stepIdx === 3 && !autoSearched) {
       autoSearched = true;
       runDiscover(false);
     }
@@ -383,14 +562,14 @@
       }
     });
     nextBtn.addEventListener('click', function () {
-      if (stepIdx < 4) {
+      if (stepIdx < stepCount) {
         stepIdx++;
         if (note) note.textContent = '';
         render();
         return;
       }
       if (note) note.textContent = '配置已保存';
-      finish();
+      finish(false);
     });
   }
 
@@ -400,14 +579,14 @@
       engines.forEach(function (item) {
         item.setAttribute('aria-pressed', item === btn ? 'true' : 'false');
       });
-      if (summary) summary.textContent = selected;
+      if (summary) summary.textContent = engineLabel();
     });
   });
 
   if (skipLink) {
     skipLink.addEventListener('click', function (e) {
       e.preventDefault();
-      finish();
+      finish(true);
     });
   }
 

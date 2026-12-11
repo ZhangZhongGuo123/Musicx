@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import db
+from musicx.core import db
 
 
 class DbConnectionTest(unittest.TestCase):

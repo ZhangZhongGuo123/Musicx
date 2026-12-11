@@ -4,6 +4,84 @@ import { Player } from "./player.js";
 import { Timeline, RULER_H, TRACK_H, LYRIC_LANE_H, MAX_TIMELINE_WIDTH } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
+
+// ---------------------------------------------------------------------------
+// 应用内输入 / 确认弹窗（替代浏览器原生 prompt / confirm）
+// ---------------------------------------------------------------------------
+
+let promptDialogState = null;
+
+function openPromptDialog(options = {}) {
+  const hasInput = options.input !== false;
+  return new Promise((resolve) => {
+    promptDialogState = { resolve, hasInput };
+    $("promptTitle").textContent = options.title || "输入";
+    $("promptLabel").textContent = options.label || "名称";
+    $("promptInputField").classList.toggle("hidden", !hasInput);
+    $("promptInput").value = options.value == null ? "" : String(options.value);
+    const message = String(options.message || "");
+    $("promptMessage").textContent = message;
+    $("promptMessage").classList.toggle("hidden", !message);
+    const ok = $("btnPromptOk");
+    ok.textContent = options.confirmText || "确定";
+    ok.classList.toggle("danger", Boolean(options.danger));
+    $("promptDialog").classList.remove("hidden");
+    requestAnimationFrame(() => {
+      if (hasInput) {
+        const input = $("promptInput");
+        input.focus();
+        input.select();
+      } else {
+        ok.focus();
+      }
+    });
+  });
+}
+
+function resolvePromptDialog(value) {
+  if (!promptDialogState) return;
+  const { resolve } = promptDialogState;
+  promptDialogState = null;
+  $("promptDialog").classList.add("hidden");
+  resolve(value);
+}
+
+function askText(title, value = "", options = {}) {
+  return openPromptDialog({ ...options, title, value, input: true })
+    .then((result) => (result === null ? null : String(result).trim()));
+}
+
+function askConfirm(title, message, options = {}) {
+  return openPromptDialog({ ...options, title, message, input: false })
+    .then((result) => result !== null);
+}
+
+$("btnPromptOk").addEventListener("click", () => {
+  resolvePromptDialog(
+    promptDialogState && promptDialogState.hasInput ? $("promptInput").value : true,
+  );
+});
+$("btnPromptCancel").addEventListener("click", () => resolvePromptDialog(null));
+$("btnPromptClose").addEventListener("click", () => resolvePromptDialog(null));
+$("promptDialog").addEventListener("click", (event) => {
+  if (event.target.id === "promptDialog") resolvePromptDialog(null);
+});
+$("promptInput").addEventListener("keydown", (event) => {
+  event.stopPropagation();
+  if (event.key === "Enter") {
+    event.preventDefault();
+    $("btnPromptOk").click();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    resolvePromptDialog(null);
+  }
+});
+$("promptDialog").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    resolvePromptDialog(null);
+  }
+});
 const MIN_CLIP = 0.05;
 const MAX_ZOOM = 2000000;
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
@@ -67,6 +145,14 @@ const state = {
 
 const player = new Player();
 
+// 第一次点击界面时顺便解锁音频上下文：预加载已创建但处于 suspended，
+// 用户真正点播放时就不用再等音频设备启动。
+window.addEventListener("pointerdown", () => {
+  if (player.ctx && player.ctx.state === "suspended") {
+    player.ctx.resume().catch(() => {});
+  }
+}, { passive: true });
+
 const viewportEl = $("timelineScroll");
 const canvas = $("timelineCanvas");
 
@@ -123,11 +209,36 @@ let processPreviewTimer = null;
 let enginesStatus = null;
 let enginesPromise = null;
 let separationTask = null;
+let separationTaskClipId = null;
 let separationTimer = null;
 let vocalSplitTask = null;
 let vocalSplitTimer = null;
 let vocalSplitModelId = "UVR_MDXNET_KARA_2.onnx";
-const separationOptions = { engine: "demucs", model: null, device: "cuda", place: true, mode: "remix" };
+let separationShowPicker = false;
+let separationModelScroll = 0;
+const fullCatalogState = {
+  uvr: { loaded: false, loading: false },
+  pymss: { loaded: false, loading: false },
+};
+function normalizeEngine(value) {
+  return value === "uvr" || value === "pymss" ? value : "demucs";
+}
+
+function savedSetupEngine() {
+  try {
+    return normalizeEngine(localStorage.getItem("musicx.setup.engine"));
+  } catch (err) {
+    return "demucs";
+  }
+}
+const separationOptions = {
+  engine: savedSetupEngine(),
+  model: null,
+  modelByEngine: { demucs: null, uvr: null, pymss: null },
+  device: "cuda",
+  place: true,
+  mode: "remix",
+};
 let mixerMeterTimer = null;
 let mixerSaveTimer = null;
 let renderRefreshTimer = null;
@@ -443,7 +554,7 @@ async function newProject() {
     setStatus("分离任务进行中，完成后才能新建项目", "warn");
     return;
   }
-  const input = window.prompt("新项目名称", "新项目");
+  const input = await askText("新建项目", "新项目", { label: "项目名称" });
   if (input === null) return;
   try {
     player.stop();
@@ -459,7 +570,7 @@ async function newProject() {
 
 async function renameCurrentProject() {
   const current = state.projects.find((item) => item.id === state.activeProjectId);
-  const input = window.prompt("重命名项目", current ? current.name : "");
+  const input = await askText("重命名项目", current ? current.name : "", { label: "项目名称" });
   if (input === null || !input.trim()) return;
   try {
     await api.renameProject(state.activeProjectId, input.trim());
@@ -476,9 +587,12 @@ async function deleteCurrentProject() {
     return;
   }
   const current = state.projects.find((item) => item.id === state.activeProjectId);
-  if (!window.confirm(`删除项目「${current ? current.name : ""}」？其中的音频和素材会一起删除。`)) {
-    return;
-  }
+  const ok = await askConfirm(
+    "删除项目",
+    `删除项目「${current ? current.name : ""}」？其中的音频和素材会一起删除。`,
+    { confirmText: "删除项目", danger: true },
+  );
+  if (!ok) return;
   try {
     player.stop();
     state.playhead = 0;
@@ -520,9 +634,11 @@ async function openStorageCleanup() {
       .map(([key, value]) => `${names[key] || key} ${value.count} 个`)
       .join("，");
     const mega = (total.bytes / 1048576).toFixed(1);
-    const ok = window.confirm(
+    const ok = await askConfirm(
+      "清理未引用文件",
       `发现 ${total.count} 个未被引用的文件（约 ${mega} MB）：${detail}\n\n`
       + "不会删除导出成品、正在使用的素材和最近 6 小时内的文件。继续清理？",
+      { confirmText: "开始清理" },
     );
     if (!ok) {
       setStatus("已取消清理");
@@ -562,9 +678,10 @@ async function saveProjectDialog() {
     setStatus("项目名不能为空", "warn");
     return;
   }
+  const bpmValue = clamp(Number($("propBpm").value) || 120, 20, 300);
   const patch = {
     name,
-    bpm: Math.round(clamp(Number($("propBpm").value) || 120, 20, 300)),
+    bpm: Math.round(bpmValue * 100) / 100,
     time_sig: $("propTimeSig").value,
     sample_rate: Number($("propSampleRate").value),
     bit_depth: Number($("propBitDepth").value),
@@ -863,7 +980,11 @@ function startTimecodeEdit(seg) {
 }
 
 function updatePlayButton() {
-  $("btnPlay").textContent = player.playing ? "Ⅱ" : "▶";
+  const button = $("btnPlay");
+  button.innerHTML = player.playing
+    ? '<i class="ui-icon icon-pause"></i>'
+    : '<i class="ui-icon icon-play"></i>';
+  button.classList.toggle("playing", Boolean(player.playing));
 }
 
 function draw() {
@@ -900,6 +1021,11 @@ function applyProject(data, options = {}) {
   if (previousProjectId !== null && previousProjectId !== state.project.id) {
     clearLyricSelection();
     state.activeLyricLane = 0;
+    // 切换项目时清掉上一个工程的素材搜索和折叠状态
+    state.assetFilter = "";
+    state.collapsedAssets.clear();
+    const searchInput = $("assetSearch");
+    if (searchInput) searchInput.value = "";
   }
   if (state.selectedAssetId && !state.assetMap.has(state.selectedAssetId)) {
     state.selectedAssetId = null;
@@ -989,75 +1115,160 @@ function buildRemixIndex() {
   return { groups, hidden };
 }
 
+const STEM_DOT_COLORS = {
+  vocals: "#22d3ee",
+  lead: "#f472b6",
+  backing: "#fbbf24",
+  drums: "#60a5fa",
+  bass: "#a78bfa",
+  other: "#fbbf24",
+  guitar: "#34d399",
+  piano: "#fb7185",
+  instrumental: "#8b98a5",
+};
+
+function assetExtLabel(name) {
+  return (String(name || "").match(/\.([a-z0-9]{2,4})$/i) || [null, "AUD"])[1].toUpperCase();
+}
+
+function highlightMatch(text, keyword) {
+  const source = String(text || "");
+  if (!keyword) return escapeHtml(source);
+  const index = source.toLowerCase().indexOf(keyword);
+  if (index < 0) return escapeHtml(source);
+  return `${escapeHtml(source.slice(0, index))}<mark>${escapeHtml(source.slice(index, index + keyword.length))}</mark>${escapeHtml(source.slice(index + keyword.length))}`;
+}
+
+function renderAssetEmpty(list, keyword) {
+  if (!state.assets.length) {
+    list.innerHTML = `
+      <div class="asset-empty">
+        <i class="ui-icon icon-waves"></i>
+        <p>还没有素材</p>
+        <span>点击「上传」或把音频拖进窗口</span>
+      </div>`;
+    return;
+  }
+  list.innerHTML = `
+    <div class="asset-empty">
+      <i class="ui-icon icon-search"></i>
+      <p>没有匹配的素材</p>
+      <span>${keyword ? "换个关键词，或清除当前搜索" : "素材列表为空"}</span>
+      ${keyword ? '<button type="button" data-clear-search>清除搜索</button>' : ""}
+    </div>`;
+}
+
 function renderAssets() {
   const list = $("assetList");
+  if (!list) return;
   const keyword = state.assetFilter.trim().toLowerCase();
+  const summaryEl = $("assetSummary");
+  const countEl = $("assetCount");
+  const clearButton = $("btnAssetSearchClear");
+  if (clearButton) clearButton.classList.toggle("hidden", !keyword);
+
   if (!state.assets.length) {
-    list.innerHTML = '<div class="empty">还没有文件。点击「上传」或把音频拖进窗口。</div>';
+    if (summaryEl) summaryEl.textContent = "全部素材";
+    if (countEl) countEl.textContent = "0 个";
+    renderAssetEmpty(list, keyword);
     return;
   }
 
   const { groups, hidden } = buildRemixIndex();
-  const assets = state.assets.filter((asset) => {
-    const visible = !hidden.has(asset.id) || groups.has(asset.id);
-    if (!visible) return false;
+  const visibleAssets = state.assets.filter(
+    (asset) => !hidden.has(asset.id) || groups.has(asset.id),
+  );
+  const assets = visibleAssets.filter((asset) => {
     if (!keyword) return true;
     if (asset.name.toLowerCase().includes(keyword)) return true;
     return (groups.get(asset.id) || []).some(({ remix }) => (
       remix.stems.some((stem) => (stem.label || stem.name).toLowerCase().includes(keyword))
     ));
   });
+
+  if (summaryEl) summaryEl.textContent = keyword ? "搜索结果" : "全部素材";
+  if (countEl) {
+    countEl.textContent = keyword
+      ? `${assets.length} / ${visibleAssets.length}`
+      : `${assets.length} 个`;
+  }
   if (!assets.length) {
-    list.innerHTML = '<div class="empty">没有匹配的文件。</div>';
+    renderAssetEmpty(list, keyword);
     return;
   }
 
-  list.innerHTML = assets.map((asset) => {
-    const ext = (asset.name.match(/\.([a-z0-9]{2,4})$/i) || [null, "AUD"])[1].toUpperCase();
+  const html = assets.map((asset) => {
+    const ext = assetExtLabel(asset.name);
+    const extClass = `ext-${ext.toLowerCase()}`;
     const meta = `${(asset.sample_rate / 1000).toFixed(1)} kHz · ${asset.channels === 2 ? "立体声" : "单声道"}`;
     const selected = state.selectedAssetId === asset.id ? " selected" : "";
+    const nameHtml = highlightMatch(asset.name, keyword);
     const group = groups.get(asset.id);
 
     if (!group) {
       return `
-        <div class="asset-item${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)}">
-          <span class="asset-ext">${escapeHtml(ext)}</span>
+        <div class="asset-item${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)} · 双击插入，或拖到轨道">
+          <span class="asset-ext ${extClass}">${escapeHtml(ext)}</span>
           <div class="asset-main">
-            <div class="asset-name">${escapeHtml(asset.name)}</div>
+            <div class="asset-name-row">
+              <span class="asset-name">${nameHtml}</span>
+            </div>
             <div class="asset-meta">${meta}</div>
           </div>
-          <span class="asset-dur">${formatDuration(asset.duration)}</span>
-          <button class="asset-delete" data-delete="${asset.id}" title="删除素材">×</button>
+          <div class="asset-tail">
+            <span class="asset-dur">${formatDuration(asset.duration)}</span>
+            <div class="asset-actions">
+              <button class="asset-act" data-insert="${asset.id}" title="插入到当前轨道"><i class="ui-icon icon-track-add"></i></button>
+              <button class="asset-act danger" data-delete="${asset.id}" title="删除素材"><i class="ui-icon icon-trash"></i></button>
+            </div>
+          </div>
         </div>
       `;
     }
 
     const remix = group[0].remix;
-    const expanded = !state.collapsedAssets.has(asset.id);
+    const expanded = keyword ? true : !state.collapsedAssets.has(asset.id);
     const stems = expanded ? `
       <div class="asset-stems">
-        ${remix.stems.map((stem) => `
-          <div class="asset-stem" title="${escapeHtml(stem.name)}">
-            <span class="stem-name">${escapeHtml(stem.label || stem.name)}</span>
-            <span class="stem-gain">${Math.round((remix.gains[stem.stem] ?? 1) * 100)}%</span>
-          </div>
-        `).join("")}
+        ${remix.stems.map((stem) => {
+          const label = stem.label || stem.name;
+          const stemSelected = state.selectedAssetId === stem.asset_id ? " selected" : "";
+          const matched = keyword && String(label).toLowerCase().includes(keyword) ? " matched" : "";
+          const color = STEM_DOT_COLORS[stem.stem] || "var(--muted-2)";
+          return `
+            <div class="asset-stem${stemSelected}${matched}" draggable="true" data-id="${stem.asset_id}" title="${escapeHtml(stem.name)} · 双击插入，或拖到轨道">
+              <span class="stem-dot" style="--stem-color:${color}"></span>
+              <span class="stem-name">${highlightMatch(label, keyword)}</span>
+              <span class="stem-gain">${Math.round((remix.gains[stem.stem] ?? 1) * 100)}%</span>
+            </div>
+          `;
+        }).join("")}
       </div>
     ` : "";
     return `
       <div class="asset-group-block">
-        <div class="asset-item grouped${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)}">
-          <span class="asset-ext">${escapeHtml(ext)}</span>
+        <div class="asset-item grouped${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)} · 双击插入，或拖到轨道">
+          <span class="asset-ext ${extClass}">${escapeHtml(ext)}</span>
           <div class="asset-main">
-            <div class="asset-name">${escapeHtml(asset.name)}<span class="asset-tag">再平衡</span></div>
+            <div class="asset-name-row">
+              <span class="asset-name">${nameHtml}</span>
+              <span class="asset-tag">再平衡</span>
+            </div>
             <div class="asset-meta">${meta} · ${remix.stems.length} 个分轨</div>
           </div>
-          <button class="asset-expand${expanded ? " open" : ""}" data-expand="${asset.id}" title="${expanded ? "收起分轨" : "展开分轨"}">${expanded ? "▾" : "▸"}</button>
+          <div class="asset-tail">
+            <span class="asset-dur">${formatDuration(asset.duration)}</span>
+            <button class="asset-expand${expanded ? " open" : ""}" data-expand="${asset.id}" title="${expanded ? "收起分轨" : "展开分轨"}">${expanded ? "▾" : "▸"}</button>
+          </div>
         </div>
         ${stems}
       </div>
     `;
   }).join("");
+
+  const scrollTop = list.scrollTop;
+  list.innerHTML = html;
+  list.scrollTop = scrollTop;
 }
 
 function renderTrackHeaders() {
@@ -1410,7 +1621,7 @@ function renderInspector() {
   }
   const splitVocals = $("btnSplitVocals");
   if (splitVocals) {
-    splitVocals.addEventListener("click", () => {
+    splitVocals.addEventListener("click", async () => {
       const uvr = enginesStatus && enginesStatus.uvr;
       if (uvr && uvr.available === false) {
         setStatus("UVR 未就绪，无法拆分主唱 / 和声", "warn");
@@ -1419,9 +1630,12 @@ function renderInspector() {
       const model = ((uvr && uvr.vocal_split_models) || [])
         .find((item) => item.id === vocalSplitModelId);
       if (model && model.engine === "roformer" && uvr && uvr.cuda === false) {
-        if (!window.confirm(
+        const ok = await askConfirm(
+          "CPU 环境提示",
           "当前 UVR 运行环境是 CPU 版 torch，Roformer 拆分可能非常慢。\n仍要继续吗？",
-        )) return;
+          { confirmText: "继续拆分" },
+        );
+        if (!ok) return;
       }
       startVocalSplit(clip.id, vocalSplitModelId);
     });
@@ -1529,7 +1743,7 @@ async function saveFavorite() {
   if (!operations) return;
   const steps = rackSteps();
   if (!steps.length) return;
-  const input = window.prompt("收藏名称", "我的效果链");
+  const input = await askText("收藏效果链", "我的效果链", { label: "收藏名称" });
   if (input === null) return;
   try {
     const favorite = await api.createFavorite(input.trim() || "未命名收藏", steps);
@@ -1544,7 +1758,11 @@ async function saveFavorite() {
 async function removeFavorite(favoriteId) {
   const favorite = (favorites || []).find((item) => item.id === favoriteId);
   if (!favorite) return;
-  if (!window.confirm(`删除收藏「${favorite.name}」？`)) return;
+  const ok = await askConfirm("删除收藏", `删除收藏「${favorite.name}」？`, {
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api.deleteFavorite(favoriteId);
     favorites = (favorites || []).filter((item) => item.id !== favoriteId);
@@ -1597,6 +1815,10 @@ function renderProcessor() {
 
   ensureRack();
   box.innerHTML = `
+    <div class="ai-actions">
+      <button id="btnAiDenoise" class="mini" title="DeepFilterNet3 AI 降噪">AI 降噪</button>
+      <button id="btnMasterRef" class="mini" title="用一首参考成品做母带匹配">参考母带</button>
+    </div>
     <div class="fx-rack-head">
       <span>效果机架</span>
       <div class="fx-head-actions">
@@ -1649,6 +1871,9 @@ function renderProcessor() {
     });
     renderProcessor();
   });
+
+  $("btnAiDenoise").addEventListener("click", () => runAiDenoise(clip.id));
+  $("btnMasterRef").addEventListener("click", () => startMastering(clip.id));
 
   $("btnSaveFavorite").addEventListener("click", saveFavorite);
 
@@ -1775,6 +2000,81 @@ let diagnosis = null;
 let loudnessReport = null;
 let loudnessTargetValue = -16;
 let frequencyReport = null;
+let musicAnalysis = null;
+let pendingMasterClipId = null;
+
+function pollUtilityTask(taskId, label, onDone) {
+  return waitForTask(taskId, (task) => {
+    const progress = Math.round((task.progress || 0) * 100);
+    setStatus(`${label}：${task.message || "处理中"} ${progress}%`);
+  }).then(async (result) => {
+    setStatus(`${label}完成`, "ok");
+    if (onDone) await onDone(result);
+  }).catch((error) => {
+    setStatus(`${label}失败：${error.message}`, "error");
+  });
+}
+
+async function runAiDenoise(clipId) {
+  setStatus("正在启动 AI 降噪…");
+  try {
+    const { task_id: taskId } = await api.aiDenoise(clipId);
+    await pollUtilityTask(taskId, "AI 降噪", async () => {
+      selectClip(clipId);
+      await refreshAfterEdit();
+      renderProcessor();
+      renderInspector();
+    });
+  } catch (error) {
+    setStatus(`AI 降噪失败：${error.message}`, "error");
+  }
+}
+
+function startMastering(clipId) {
+  pendingMasterClipId = clipId;
+  const input = $("masterRefInput");
+  if (!input) return;
+  input.value = "";
+  input.click();
+}
+
+async function runMusicAnalysis(clipId) {
+  setStatus("正在启动音乐分析…");
+  try {
+    const { task_id: taskId } = await api.analyzeMusic(clipId);
+    await pollUtilityTask(taskId, "音乐分析", (result) => {
+      musicAnalysis = { clipId, data: result };
+      renderAnalyzer();
+    });
+  } catch (error) {
+    setStatus(`音乐分析失败：${error.message}`, "error");
+  }
+}
+
+async function transcribeSelectedLyrics() {
+  const clip = findClip(state.selection);
+  if (!clip) {
+    setStatus("先选中一个音频片段，再识别歌词", "warn");
+    return;
+  }
+  setStatus("正在启动歌词识别…");
+  try {
+    const { task_id: taskId } = await api.transcribeClip(clip.id, { model: "small" });
+    await pollUtilityTask(taskId, "歌词识别", async (result) => {
+      const lines = (result && result.lines) || [];
+      if (!lines.length) return;
+      const lane = activeLyricLane();
+      lane.lines = (lane.lines || []).concat(lines);
+      lane.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+      renderLyricsLines();
+      draw();
+      await persistLyrics(true);
+      setStatus(`已写入 ${lines.length} 句歌词`, "ok");
+    });
+  } catch (error) {
+    setStatus(`歌词识别失败：${error.message}`, "error");
+  }
+}
 
 function renderDiagnoser() {
   const box = $("diagnoser");
@@ -1911,6 +2211,9 @@ function renderAnalyzer() {
   const report = frequencyReport && frequencyReport.clipId === clip.id
     ? frequencyReport.data
     : null;
+  const music = musicAnalysis && musicAnalysis.clipId === clip.id
+    ? musicAnalysis.data
+    : null;
 
   box.innerHTML = `
     <div class="fx-rack-head">
@@ -1930,9 +2233,23 @@ function renderAnalyzer() {
       <div class="diag-sub">分析前 ${report.analyzed_seconds.toFixed(1)} 秒 · 对数频率轴 20 Hz–20 kHz</div>
     ` : '<div class="empty">计算片段平均频谱，并列出主要峰值频率。</div>'}
     <button id="btnAnalyze" class="primary block">${report ? "重新分析" : "开始分析"}</button>
+
+    <div class="fx-rack-head music-analysis-head">
+      <span>调性 / 和弦 / 节拍</span>
+    </div>
+    ${music ? `
+      <div class="diag-row"><span>调性</span><b>${escapeHtml(music.key)} ${escapeHtml(music.scale)}</b></div>
+      <div class="diag-row"><span>BPM</span><b>${Number(music.bpm || 0).toFixed(1)}</b></div>
+      <div class="diag-sub">节拍 ${music.beats ? music.beats.length : 0} 个 · 和弦 ${music.chords ? music.chords.length : 0} 段</div>
+      <div class="chord-strip">
+        ${(music.chords || []).slice(0, 16).map((chord) => `<span class="chord-chip">${escapeHtml(chord.label)}</span>`).join("") || '<span class="diag-sub">未检测到和弦</span>'}
+      </div>
+    ` : '<div class="diag-sub">检测调性、大小调、BPM、节拍位置与和弦进行。</div>'}
+    <button id="btnMusicAnalysis" class="mini block">${music ? "重新分析音乐" : "开始音乐分析"}</button>
   `;
   if (report) drawFrequencyChart($("freqCanvas"), report);
   $("btnAnalyze").addEventListener("click", () => runFrequencyAnalysis(clip.id));
+  $("btnMusicAnalysis").addEventListener("click", () => runMusicAnalysis(clip.id));
 }
 
 function drawFrequencyChart(canvas, data) {
@@ -2134,8 +2451,8 @@ document.querySelectorAll(".panel-head.tabs .tab").forEach((tab) => {
     if (target === "analyze") renderAnalyzer();
     if (target === "separate") {
       renderSeparatePanel();
-      // 每次打开分轨面板都重新检测一次，确保“已缓存 / 首次下载”提示是最新的
-      ensureEngines(true).then(() => {
+      // 首次打开时才检测；后续复用后端缓存，避免每次切页都跑一遍环境探测
+      ensureEngines().then(() => {
         if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
       }).catch(() => {});
     }
@@ -2161,6 +2478,51 @@ async function ensureEngines(force = false) {
       });
   }
   return enginesPromise;
+}
+
+// 官方目录有上百个模型；打开分离面板时按需合并，避免每次检测环境都拉全量列表。
+function ensureFullCatalog(engineId) {
+  if (engineId === "demucs") return;
+  const entry = fullCatalogState[engineId];
+  if (!entry || entry.loaded || entry.loading) return;
+  if (!enginesStatus || !enginesStatus[engineId] || !enginesStatus[engineId].available) return;
+  entry.loading = true;
+  api.getModelCatalog(engineId)
+    .then((data) => {
+      const engine = enginesStatus && enginesStatus[engineId];
+      if (!engine) return;
+      const current = engine.models || [];
+      const seen = new Set();
+      const merged = [];
+      // 内置推荐模型排在最前，官方目录里的其余模型追加在后面。
+      current.forEach((item) => {
+        if (!item || !item.id || seen.has(item.id)) return;
+        seen.add(item.id);
+        merged.push(item);
+      });
+      (data.models || []).forEach((item) => {
+        if (!item.id || item.supported === false || seen.has(item.id)) return;
+        seen.add(item.id);
+        merged.push({
+          id: item.id,
+          label: item.label || item.id,
+          desc: item.desc || "",
+          group: item.group || "更多模型",
+          cached: Boolean(item.cached),
+          reused_from: "",
+          stems: Array.isArray(item.stems) ? item.stems.length : 0,
+        });
+      });
+      engine.models = merged;
+      entry.loaded = true;
+      if (normalizeEngine(separationOptions.engine) === engineId) {
+        renderSeparatePanel();
+      }
+    })
+    .catch(() => {})
+    .finally(() => {
+      entry.loading = false;
+    });
 }
 
 function updateEngineList() {
@@ -2231,6 +2593,18 @@ function updateEngineList() {
       ? `MDX · RoFormer${uvr.version ? ` · ${uvr.version}` : ""}${uvrGpu ? " · GPU" : " · CPU"}`
       : (uvr.error || "MDX · VR · RoFormer");
   }
+
+  const pymss = enginesStatus.pymss || {};
+  const pymssItem = document.querySelector('.engine-item[data-engine="pymss"]');
+  if (pymssItem) {
+    pymssItem.querySelector(".dot").classList.toggle("ok", Boolean(pymss.available));
+    const stateEl = pymssItem.querySelector(".engine-state");
+    stateEl.classList.toggle("ok", Boolean(pymss.available));
+    stateEl.textContent = pymss.available ? (pymss.cuda ? "GPU 就绪" : "就绪") : "可选";
+    pymssItem.querySelector(".engine-desc").textContent = pymss.available
+      ? `326 模型${pymss.version ? ` · ${pymss.version}` : ""}${pymss.cuda ? " · GPU" : " · CPU"}`
+      : (pymss.error || "326 个模型 · SOTA 合集");
+  }
 }
 
 function updateTaskUI() {
@@ -2245,7 +2619,11 @@ function updateTaskUI() {
   const fill = $("taskFill");
   const message = $("taskMessage");
   const log = $("taskLog");
-  if (fill) fill.style.width = `${Math.round((separationTask.progress || 0) * 100)}%`;
+  const statusEl = $("taskStatus");
+  const pctEl = $("taskPct");
+  const progress = Math.round((separationTask.progress || 0) * 100);
+  if (fill) fill.style.width = `${progress}%`;
+  if (pctEl) pctEl.textContent = `${progress}%`;
   const labels = {
     queued: "排队中",
     running: "分离中",
@@ -2254,31 +2632,148 @@ function updateTaskUI() {
     done: "完成",
     error: "失败",
   };
+  if (statusEl) {
+    statusEl.textContent = labels[separationTask.status] || separationTask.status;
+    statusEl.className = `sep-task-state is-${separationTask.status}`;
+  }
   if (message) {
-    message.textContent = `${labels[separationTask.status] || separationTask.status} · ${separationTask.message || ""}`;
+    message.textContent = separationTask.message || labels[separationTask.status] || separationTask.status;
   }
   if (log) log.textContent = separationTask.log || "等待分离输出…";
 
   const running = ["queued", "running", "cancelling"].includes(separationTask.status);
   const button = $("btnSeparate");
   if (button) {
-    const ready = enginesStatus && enginesStatus[
-      separationOptions.engine === "uvr" ? "uvr" : "demucs"
-    ] && enginesStatus[separationOptions.engine === "uvr" ? "uvr" : "demucs"].available;
-    button.disabled = running || !ready;
+    const engineId = normalizeEngine(separationOptions.engine);
+    const ready = enginesStatus && enginesStatus[engineId] && enginesStatus[engineId].available;
+    button.disabled = running || !ready || !separationOptions.model;
     button.textContent = running ? "分离中…" : "开始分离";
   }
 }
 
+function separationModelTitle(model) {
+  const label = String((model && model.label) || (model && model.id) || "");
+  const head = label.split("·")[0].trim();
+  return head || label;
+}
+
+function separationModelSpec(model) {
+  const label = String((model && model.label) || "");
+  return label
+    .split("·")
+    .slice(1)
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function separationModelGroups(engineId, models) {
+  if (engineId === "demucs") {
+    const buckets = [
+      ["推荐", models.filter((model) => model.id === "htdemucs" || model.id === "htdemucs_ft")],
+      ["多轨", models.filter((model) => model.id === "htdemucs_6s")],
+      ["更多模型", models.filter((model) => !["htdemucs", "htdemucs_ft", "htdemucs_6s"].includes(model.id))],
+    ];
+    return buckets
+      .filter(([, items]) => items.length)
+      .map(([title, items]) => ({ title, models: items }));
+  }
+  const preferred = [
+    "人声 / 伴奏",
+    "高精度 RoFormer",
+    "四轨 / 多轨",
+    "多轨 / 分乐器",
+    "修复 / 降噪",
+    "降噪 / 去混响",
+    "卡拉 OK / 主唱和声",
+    "卡拉 OK",
+    "人群 / 特殊",
+    "更多模型",
+  ];
+  const groups = new Map();
+  models.forEach((model) => {
+    const title = model.group || "人声 / 伴奏";
+    if (!groups.has(title)) groups.set(title, []);
+    groups.get(title).push(model);
+  });
+  return Array.from(groups.entries())
+    .sort(([a], [b]) => {
+      const indexA = preferred.includes(a) ? preferred.indexOf(a) : 99;
+      const indexB = preferred.includes(b) ? preferred.indexOf(b) : 99;
+      return indexA - indexB;
+    })
+    .map(([title, items]) => ({ title, models: items }));
+}
+
+function separationClipChoices() {
+  const items = [];
+  state.tracks.forEach((track) => {
+    track.clips.forEach((clip) => {
+      items.push({ clip, track });
+    });
+  });
+  return items;
+}
+
+function separationClipOptionHtml(clip, track) {
+  const asset = state.assetMap.get(clip.asset_id);
+  const index = state.tracks.indexOf(track);
+  const color = TRACK_COLORS[((index % TRACK_COLORS.length) + TRACK_COLORS.length) % TRACK_COLORS.length];
+  const duration = Math.max(0, (clip.src_out || 0) - (clip.src_in || 0));
+  return `
+    <button type="button" class="sep-clip-option" data-sep-clip="${clip.id}">
+      <span class="sep-clip-dot" style="--track-color:${color}"></span>
+      <span class="sep-clip-main">
+        <span class="sep-clip-name">${escapeHtml(clip.name || (asset && asset.name) || "未命名片段")}</span>
+        <span class="sep-clip-meta">${escapeHtml(track.name)} · ${formatDuration(duration)}</span>
+      </span>
+      <span class="sep-clip-go">选择</span>
+    </button>`;
+}
+
+function renderSeparateEmpty(box) {
+  const choices = separationClipChoices();
+  box.innerHTML = `
+    <div class="sep-empty">
+      <div class="sep-empty-mark"><i class="ui-icon icon-waves"></i></div>
+      <div class="sep-empty-title">先选择要分离的片段</div>
+      <p class="sep-empty-desc">分离作用于片段的原始素材。可以在时间线里点选，也可以从下面直接选一个。</p>
+      ${choices.length
+        ? `<div class="sep-clip-list">${choices.map(({ clip, track }) => separationClipOptionHtml(clip, track)).join("")}</div>`
+        : '<div class="empty">时间线里还没有音频，先从素材库拖一段进来。</div>'}
+    </div>`;
+  box.querySelectorAll("[data-sep-clip]").forEach((element) => {
+    element.addEventListener("click", () => {
+      selectClip(element.dataset.sepClip);
+      separationShowPicker = false;
+      renderInspector();
+      draw();
+    });
+  });
+}
+
 function renderSeparatePanel() {
   const box = $("separator");
+  if (!box) return;
   const clip = findClip(state.selection);
+
+  // 上一个片段的分离结果不应继续挂在当前片段下面
+  if (
+    separationTask
+    && separationTaskClipId
+    && (!clip || separationTaskClipId !== clip.id)
+    && !["queued", "running", "cancelling"].includes(separationTask.status)
+  ) {
+    separationTask = null;
+    separationTaskClipId = null;
+  }
+
   if (!clip) {
-    box.innerHTML = '<div class="empty">先选择一个片段，再对它的素材做分轨。</div>';
+    renderSeparateEmpty(box);
     return;
   }
   if (!enginesStatus) {
-    box.innerHTML = '<div class="empty">正在检测 Demucs 运行环境…</div>';
+    box.innerHTML = '<div class="sep-loading"><span class="sep-spinner"></span>正在检测分离引擎…</div>';
     ensureEngines()
       .then(() => {
         updateEngineList();
@@ -2292,104 +2787,243 @@ function renderSeparatePanel() {
 
   const demucs = enginesStatus.demucs || {};
   const uvr = enginesStatus.uvr || {};
+  const pymss = enginesStatus.pymss || {};
   const running = separationTask
     && ["queued", "running", "cancelling"].includes(separationTask.status);
-  const engineId = separationOptions.engine === "uvr" ? "uvr" : "demucs";
-  const engine = engineId === "uvr" ? uvr : demucs;
+  const engineId = normalizeEngine(separationOptions.engine);
+  const engine = engineId === "uvr" ? uvr : engineId === "pymss" ? pymss : demucs;
   const models = engine.models || [];
-  if (!separationOptions.model || !models.some((item) => item.id === separationOptions.model)) {
-    separationOptions.model = models.length ? models[0].id : "";
+  ensureFullCatalog(engineId);
+
+  let modelId = separationOptions.modelByEngine[engineId];
+  if (!modelId || !models.some((item) => item.id === modelId)) {
+    modelId = models.length ? models[0].id : "";
   }
-  if (engineId === "demucs" && !demucs.cuda) separationOptions.device = "cpu";
-  // UVR 的 .onnx 走 onnxruntime，.ckpt 走 torch，任一加速链可用就允许选 GPU
-  const uvrCuda = Boolean(uvr.cuda || uvr.onnx_cuda);
-  const engineCuda = engineId === "uvr" ? uvrCuda : Boolean(demucs.cuda);
+  separationOptions.modelByEngine[engineId] = modelId;
+  separationOptions.model = modelId;
+
+  const engineCuda = engineId === "uvr"
+    ? Boolean(uvr.cuda || uvr.onnx_cuda)
+    : engineId === "pymss"
+      ? Boolean(pymss.cuda)
+      : Boolean(demucs.cuda);
   if (!engineCuda) separationOptions.device = "cpu";
+  const device = engineCuda && separationOptions.device !== "cpu" ? "cuda" : "cpu";
 
-  const deviceOptions = engineCuda
-    ? [["cuda", "CUDA · GPU"], ["cpu", "CPU"]]
-    : [["cpu", "CPU"]];
-
-  const modelInfo = models.find((item) => item.id === separationOptions.model);
-  // 模型简介来自后端预置，按“常用 → 实验”排序；这里再补充缓存状态
-  const modelDesc = (modelInfo && modelInfo.desc) || "";
+  const modelInfo = models.find((item) => item.id === modelId) || null;
   const reusedFrom = (modelInfo && modelInfo.reused_from) || "";
   const cacheHint = reusedFrom
     ? `复用本地已有模型：${reusedFrom}`
-    : (modelInfo && modelInfo.cached
-      ? "模型已在本地缓存，本次直接加载，不会重复下载。"
-      : "首次使用会下载模型，之后复用本地缓存。");
-  const extraHint = separationOptions.model === "htdemucs_ft"
+    : modelInfo && modelInfo.cached
+      ? "模型已缓存，不会重复下载。"
+      : "首次使用会下载模型，之后复用本地缓存。";
+  const extraHint = modelId === "htdemucs_ft"
     ? "进度条显示 4 个模型合并后的总进度。"
     : "";
-  const modelHint = [modelDesc || "选择模型后这里会显示用途与速度说明。", cacheHint, extraHint]
-    .filter(Boolean)
-    .join(" ");
+
+  const asset = state.assetMap.get(clip.asset_id);
+  const track = findTrackOfClip(clip.id);
+  const trackIndex = track ? state.tracks.indexOf(track) : 0;
+  const trackColor = TRACK_COLORS[((trackIndex % TRACK_COLORS.length) + TRACK_COLORS.length) % TRACK_COLORS.length];
+  const clipLength = Math.max(0, (clip.src_out || 0) - (clip.src_in || 0));
+  const groups = separationModelGroups(engineId, models);
+  const modelSpec = models.find((item) => item.id === modelId);
+  const stemCount = Number((modelSpec && modelSpec.stems) || 0)
+    || (engineId === "demucs" ? (modelId === "htdemucs_6s" ? 6 : 4) : 2);
+
+  const engineCard = (id, info) => {
+    const available = Boolean(info.available);
+    const gpu = id === "uvr" ? Boolean(info.cuda || info.onnx_cuda) : Boolean(info.cuda);
+    const stateText = !available ? "不可用" : gpu ? "GPU" : "CPU";
+    const desc = id === "uvr"
+      ? "MDX · RoFormer · 人声/伴奏"
+      : id === "pymss"
+        ? "326 个模型 · SOTA 合集"
+        : "四轨 · 鼓/贝斯/人声/其他";
+    const label = id === "uvr" ? "UVR / MDX" : id === "pymss" ? "PyMSS" : "Demucs";
+    return `
+      <button type="button" class="sep-engine ${engineId === id ? "active" : ""} ${available ? "" : "is-off"}"
+        data-engine="${id}" ${running ? "disabled" : ""} title="${escapeHtml(available ? desc : (info.error || desc))}">
+        <span class="sep-engine-top">
+          <span class="sep-engine-name">${label}</span>
+          <span class="sep-pill ${available ? "ok" : "off"}">${stateText}</span>
+        </span>
+        <span class="sep-engine-desc">${escapeHtml(desc)}</span>
+      </button>`;
+  };
+
+  const modeCard = (mode, title, desc) => `
+    <button type="button" class="sep-mode ${separationOptions.mode === mode ? "active" : ""}"
+      data-mode="${mode}" ${running ? "disabled" : ""}>
+      <span class="sep-mode-title">${title}</span>
+      <span class="sep-mode-desc">${desc}</span>
+    </button>`;
+
+  const modelCard = (model) => {
+    const active = model.id === modelId;
+    const badge = model.cached
+      ? `<span class="model-badge ${model.reused_from ? "reuse" : "ok"}">${model.reused_from ? "复用本地" : "已缓存"}</span>`
+      : '<span class="model-badge warn">首次下载</span>';
+    return `
+      <button type="button" class="model-card ${active ? "active" : ""}" data-model="${escapeHtml(model.id)}"
+        ${running ? "disabled" : ""} title="${escapeHtml(model.desc || model.label || model.id)}">
+        <span class="model-card-top">
+          <span class="model-name">${escapeHtml(separationModelTitle(model))}</span>
+          ${badge}
+        </span>
+        <span class="model-meta">${escapeHtml(separationModelSpec(model) || model.id)}</span>
+      </button>`;
+  };
+
+  const pickerHtml = separationShowPicker
+    ? `<div class="sep-clip-list sep-clip-list-inline">
+        ${separationClipChoices().map(({ clip: item, track: itemTrack }) => separationClipOptionHtml(item, itemTrack)).join("")}
+      </div>`
+    : "";
 
   box.innerHTML = `
-    <div class="field">
-      <label>分离引擎</label>
-      <select id="sepEngine" ${running ? "disabled" : ""}>
-        <option value="demucs" ${engineId === "demucs" ? "selected" : ""}>Demucs${demucs.available ? "" : "（不可用）"}</option>
-        <option value="uvr" ${engineId === "uvr" ? "selected" : ""}>UVR / MDX${uvr.available ? "" : "（不可用）"}</option>
-      </select>
+    <div class="sep-context">
+      <span class="sep-context-dot" style="--track-color:${trackColor}"></span>
+      <span class="sep-context-main">
+        <span class="sep-context-name">${escapeHtml(clip.name || (asset && asset.name) || "未命名片段")}</span>
+        <span class="sep-context-meta">${escapeHtml(track ? track.name : "未知轨道")} · ${formatDuration(clipLength)} · 原始素材不会被覆盖</span>
+      </span>
+      <button type="button" id="btnSepChangeClip" class="mini">更换</button>
     </div>
-    <div class="field">
-      <label>分离方式</label>
-      <select id="sepMode" ${running ? "disabled" : ""}>
-        <option value="remix" ${separationOptions.mode === "remix" ? "selected" : ""}>原地再平衡（保持单轨）</option>
-        <option value="tracks" ${separationOptions.mode === "tracks" ? "selected" : ""}>分轨到轨道</option>
-      </select>
+    ${pickerHtml}
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>分离引擎</span></div>
+      <div class="sep-engine-grid">
+        ${engineCard("demucs", demucs)}
+        ${engineCard("uvr", uvr)}
+        ${engineCard("pymss", pymss)}
+      </div>
     </div>
-    <div class="op-desc">${separationOptions.mode === "remix"
-      ? "保持一条片段，在检查器里调节各分轨的音量。"
-      : "按模型输出生成可见轨道，可在混音页统一调节各轨音量。"}</div>
-    <div class="field">
-      <label>模型</label>
-      <select id="sepModel" ${running ? "disabled" : ""}>
-        ${models.map((model) => `<option value="${model.id}" ${model.id === separationOptions.model ? "selected" : ""}>${escapeHtml(model.label)}${model.cached ? "" : "（首次需下载）"}</option>`).join("")}
-      </select>
-      <button id="btnScanModels" class="mini" ${running ? "disabled" : ""} title="重新扫描 Demucs / UVR 的常见模型目录">重新扫描本地模型</button>
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>分离方式</span></div>
+      <div class="sep-mode-grid">
+        ${modeCard("remix", "原地再平衡", "保持单片段，分离后调各轨音量")}
+        ${modeCard("tracks", "分轨到轨道", "生成独立轨道，进入混音页调节")}
+      </div>
     </div>
-    <div class="op-desc">${escapeHtml(modelHint)}</div>
-    <div class="field">
-      <label>设备</label>
-      <select id="sepDevice" ${running || !engineCuda ? "disabled" : ""}>
-        ${deviceOptions.map(([value, label]) => `<option value="${value}" ${value === separationOptions.device ? "selected" : ""}>${label}</option>`).join("")}
-      </select>
+
+    <div class="sep-section">
+      <div class="sep-section-head">
+        <span>模型</span>
+        <button type="button" id="btnScanModels" class="sep-link" ${running ? "disabled" : ""} title="重新扫描本机模型目录">重新扫描</button>
+        <a class="sep-link" href="/tools" target="_blank" rel="noopener" title="打开工具与模型下载页">下载模型</a>
+      </div>
+      <div class="sep-model-list">
+        ${groups.map((group) => `
+          <div class="sep-model-group">
+            <div class="sep-model-group-title">${group.title}</div>
+            ${group.models.map(modelCard).join("")}
+          </div>
+        `).join("") || '<div class="empty">没有可用模型</div>'}
+      </div>
+      <div class="sep-model-desc">
+        <p>${escapeHtml((modelInfo && modelInfo.desc) || "选择模型后这里会显示用途与速度说明。")}</p>
+        <p class="${modelInfo && (modelInfo.cached || modelInfo.reused_from) ? "is-ok" : "is-warn"}">${escapeHtml(cacheHint)}</p>
+        ${extraHint ? `<p>${escapeHtml(extraHint)}</p>` : ""}
+      </div>
     </div>
-    ${separationOptions.mode === "tracks" ? `
-      <label class="checkbox-row">
-        <input type="checkbox" id="sepPlace" ${separationOptions.place ? "checked" : ""} ${running ? "disabled" : ""}>
-        分离后自动放到空轨道
-      </label>` : ""}
-    <div class="separate-actions">
-      <button id="btnSeparate" class="primary block" ${!engine.available || running ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
-      ${running ? '<button id="btnCancelSeparate" class="block danger-outline">取消任务</button>' : ""}
+
+    <div class="sep-section sep-section-compact">
+      <div class="sep-inline">
+        <span class="sep-inline-label">运算设备</span>
+        <div class="seg seg-sm">
+          <button type="button" class="seg-btn ${device === "cuda" ? "active" : ""}" data-device="cuda" ${!engineCuda || running ? "disabled" : ""}>GPU</button>
+          <button type="button" class="seg-btn ${device === "cpu" ? "active" : ""}" data-device="cpu" ${running ? "disabled" : ""}>CPU</button>
+        </div>
+        <span class="sep-inline-note">${engineCuda ? "CUDA 可用" : "未检测到 GPU 加速"}</span>
+      </div>
+      ${separationOptions.mode === "tracks" ? `
+        <label class="checkbox-row">
+          <input type="checkbox" id="sepPlace" ${separationOptions.place ? "checked" : ""} ${running ? "disabled" : ""}>
+          分离后自动放到空轨道
+        </label>` : ""}
     </div>
-    ${engine.available ? "" : `<div class="task-message error">${escapeHtml(engine.error || "当前引擎未就绪")}</div>`}
-    <div class="task-box ${separationTask ? "" : "hidden"}" id="taskBox">
+
+    ${engine.available ? "" : `<div class="sep-engine-error">${escapeHtml(engine.error || "当前引擎未就绪")}</div>`}
+
+    <div class="sep-task ${separationTask ? "" : "hidden"}" id="taskBox">
+      <div class="sep-task-head">
+        <span id="taskStatus" class="sep-task-state">等待中</span>
+        <span id="taskPct" class="sep-task-pct">0%</span>
+      </div>
       <div class="progress-bar"><div class="progress-fill" id="taskFill"></div></div>
       <div class="task-message" id="taskMessage"></div>
-      <pre class="command mini-command task-log" id="taskLog"></pre>
+      <details class="sep-log">
+        <summary>运行日志</summary>
+        <pre class="command mini-command task-log" id="taskLog"></pre>
+      </details>
     </div>
+
+    <div class="sep-actions">
+      <button id="btnSeparate" class="primary sep-run" ${!engine.available || running || !modelId ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
+      ${running ? '<button id="btnCancelSeparate" class="danger-outline sep-cancel">取消任务</button>' : ""}
+    </div>
+    <p class="sep-footnote">${running
+      ? "任务在后台运行，可以继续编辑其他片段。"
+      : `将输出 ${stemCount} 条分轨；分离只读取原始素材，结果生成新文件。`}</p>
   `;
 
-  const engineSelect = $("sepEngine");
-  if (engineSelect) {
-    engineSelect.addEventListener("change", (event) => {
-      separationOptions.engine = event.target.value;
-      separationOptions.model = null;
+  const changeClip = $("btnSepChangeClip");
+  if (changeClip) {
+    changeClip.addEventListener("click", () => {
+      separationShowPicker = !separationShowPicker;
       renderSeparatePanel();
     });
   }
-  const modelSelect = $("sepModel");
-  if (modelSelect) {
-    modelSelect.addEventListener("change", (event) => {
-      separationOptions.model = event.target.value;
+  box.querySelectorAll("[data-sep-clip]").forEach((element) => {
+    element.addEventListener("click", () => {
+      selectClip(element.dataset.sepClip);
+      separationShowPicker = false;
+      renderInspector();
+      draw();
+    });
+  });
+  box.querySelectorAll("[data-engine]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      separationOptions.engine = normalizeEngine(element.dataset.engine);
+      separationModelScroll = 0;
       renderSeparatePanel();
     });
+  });
+  box.querySelectorAll("[data-mode]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      separationOptions.mode = element.dataset.mode === "tracks" ? "tracks" : "remix";
+      renderSeparatePanel();
+    });
+  });
+  box.querySelectorAll("[data-model]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      separationOptions.modelByEngine[engineId] = element.dataset.model;
+      separationOptions.model = element.dataset.model;
+      renderSeparatePanel();
+    });
+  });
+  box.querySelectorAll("[data-device]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      separationOptions.device = element.dataset.device === "cpu" ? "cpu" : "cuda";
+      renderSeparatePanel();
+    });
+  });
+
+  const modelList = box.querySelector(".sep-model-list");
+  if (modelList) {
+    modelList.scrollTop = separationModelScroll;
+    modelList.addEventListener("scroll", () => {
+      separationModelScroll = modelList.scrollTop;
+    });
   }
+
   const scanModelsButton = $("btnScanModels");
   if (scanModelsButton) {
     scanModelsButton.addEventListener("click", async () => {
@@ -2403,7 +3037,7 @@ function renderSeparatePanel() {
         setStatus("已更新本地模型索引", "ok");
       } catch (error) {
         scanModelsButton.disabled = false;
-        scanModelsButton.textContent = "重新扫描本地模型";
+        scanModelsButton.textContent = "重新扫描";
         setStatus(
           error.status === 404
             ? "后端服务还是旧版本，请重启 start.bat 后再扫描"
@@ -2411,19 +3045,6 @@ function renderSeparatePanel() {
           "error",
         );
       }
-    });
-  }
-  const deviceSelect = $("sepDevice");
-  if (deviceSelect) {
-    deviceSelect.addEventListener("change", (event) => {
-      separationOptions.device = event.target.value;
-    });
-  }
-  const modeSelect = $("sepMode");
-  if (modeSelect) {
-    modeSelect.addEventListener("change", (event) => {
-      separationOptions.mode = event.target.value;
-      renderSeparatePanel();
     });
   }
   const placeBox = $("sepPlace");
@@ -2443,10 +3064,15 @@ function renderSeparatePanel() {
 async function startSeparation() {
   const clip = findClip(state.selection);
   if (!clip) return;
-  const engineId = separationOptions.engine === "uvr" ? "uvr" : "demucs";
+  const engineId = normalizeEngine(separationOptions.engine);
   const engine = enginesStatus ? enginesStatus[engineId] : null;
   if (!engine || !engine.available) {
-    setStatus(`${engineId === "uvr" ? "UVR" : "Demucs"} 未就绪，请检查运行环境`, "warn");
+    const label = engineId === "uvr" ? "UVR" : engineId === "pymss" ? "PyMSS" : "Demucs";
+    setStatus(`${label} 未就绪，请在工具页安装后再试`, "warn");
+    return;
+  }
+  if (!separationOptions.model) {
+    setStatus("请先选择一个分离模型", "warn");
     return;
   }
 
@@ -2455,7 +3081,8 @@ async function startSeparation() {
     button.disabled = true;
     button.textContent = "分离中…";
   }
-  setStatus(`正在启动 ${engineId === "uvr" ? "UVR" : "Demucs"} 分离任务…`);
+  const engineLabel = engineId === "uvr" ? "UVR" : engineId === "pymss" ? "PyMSS" : "Demucs";
+  setStatus(`正在启动 ${engineLabel} 分离任务…`);
 
   try {
     const result = await api.separate(clip.id, {
@@ -2465,11 +3092,13 @@ async function startSeparation() {
       place: separationOptions.place,
       mode: separationOptions.mode,
     });
+    separationTaskClipId = clip.id;
+    separationShowPicker = false;
     separationTask = {
       id: result.task_id,
-      status: "queued",
-      progress: 0,
-      message: "排队中…",
+      status: result.cached ? "done" : "queued",
+      progress: result.cached ? 1 : 0,
+      message: result.cached ? "已复用上次分离结果" : "排队中…",
       log: "",
       result: null,
     };
@@ -2509,7 +3138,13 @@ function pollSeparation() {
         const mode = task.result ? task.result.mode : "tracks";
         const cached = Boolean(task.result && task.result.cached);
         await refreshAfterEdit();
-        await ensureEngines(true).catch(() => {});
+        // 后台刷新模型缓存状态，不阻塞完成提示
+        ensureEngines(true)
+          .then(() => {
+            updateEngineList();
+            if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
+          })
+          .catch(() => {});
         renderSeparatePanel();
         if (mode === "remix") {
           const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
@@ -2586,7 +3221,7 @@ function pollVocalSplit() {
       if (task.status === "done") {
         vocalSplitTask = null;
         await refreshAfterEdit();
-        await ensureEngines(true).catch(() => {});
+        ensureEngines(true).then(() => updateEngineList()).catch(() => {});
         const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
         if (inspectTab) inspectTab.click();
         setStatus("主唱 / 和声拆分完成，现在可以在再平衡里分别调节", "ok");
@@ -3164,9 +3799,10 @@ async function stretchSelection() {
     setStatus("先选中片段", "warn");
     return;
   }
-  const input = window.prompt(
-    `伸缩比例（%，100 为原始长度，范围 25–400，保持音高）`,
+  const input = await askText(
+    "伸缩片段",
     "100",
+    { label: "伸缩比例（%，25–400）" },
   );
   if (input === null) return;
   const percent = Number(input);
@@ -3246,7 +3882,7 @@ async function addMarker() {
 }
 
 async function renameMarker(marker) {
-  const input = window.prompt("标记名称", marker.name);
+  const input = await askText("重命名标记", marker.name, { label: "标记名称" });
   if (input === null) return;
   const name = input.trim();
   if (!name || name === marker.name) return;
@@ -3260,7 +3896,11 @@ async function renameMarker(marker) {
 }
 
 async function deleteMarker(marker) {
-  if (!window.confirm(`删除标记「${marker.name}」？`)) return;
+  const ok = await askConfirm("删除标记", `删除标记「${marker.name}」？`, {
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api.deleteMarker(marker.id);
     await syncProject({ preserveView: true });
@@ -4619,25 +5259,27 @@ canvas.addEventListener("auxclick", (event) => event.preventDefault());
 // ---------------------------------------------------------------------------
 
 $("assetList").addEventListener("dragstart", (event) => {
-  const item = event.target.closest(".asset-item");
+  const item = event.target.closest("[data-id]");
   if (!item) return;
   event.dataTransfer.setData("text/plain", item.dataset.id);
   event.dataTransfer.effectAllowed = "copy";
   state.draggingAssetId = item.dataset.id;
+  item.classList.add("dragging");
 });
 
-$("assetList").addEventListener("dragend", () => {
+$("assetList").addEventListener("dragend", (event) => {
+  const item = event.target.closest ? event.target.closest("[data-id]") : null;
+  if (item) item.classList.remove("dragging");
   state.draggingAssetId = null;
   state.dropPreview = null;
   draw();
 });
 
 $("assetList").addEventListener("dblclick", (event) => {
-  const item = event.target.closest(".asset-item");
+  if (event.target.closest("button")) return;
+  const item = event.target.closest("[data-id]");
   if (!item) return;
-  const track = state.tracks[state.activeTrackIndex] || state.tracks[0];
-  if (!track) return;
-  addClip(item.dataset.id, track.id, state.playhead);
+  addAssetToCurrentTrack(item.dataset.id);
 });
 
 canvas.addEventListener("dragover", (event) => {
@@ -4740,6 +5382,48 @@ function handleDroppedFiles(files) {
 
 $("btnUpload").addEventListener("click", () => $("fileInput").click());
 $("btnImport").addEventListener("click", () => $("fileInput").click());
+$("btnAssetUrl").addEventListener("click", async () => {
+  const url = await askText("从链接导入", "https://", { label: "音频链接" });
+  if (!url) return;
+  try {
+    const { task_id: taskId } = await api.importFromUrl(url.trim());
+    await pollUtilityTask(taskId, "链接导入", async (result) => {
+      const asset = result && result.asset;
+      if (asset) {
+        const track = state.tracks[state.activeTrackIndex] || state.tracks[0];
+        if (track) await api.createClip(track.id, asset.id, state.playhead);
+      }
+      await refreshAfterEdit();
+      setStatus(asset ? `已导入：${asset.name}` : "链接导入完成", "ok");
+    });
+  } catch (error) {
+    setStatus(`链接导入失败：${error.message}`, "error");
+  }
+});
+$("masterRefInput").addEventListener("change", async (event) => {
+  const file = event.target.files && event.target.files[0];
+  const clipId = pendingMasterClipId;
+  pendingMasterClipId = null;
+  if (!file || !clipId) return;
+  setStatus(`正在上传参考音频：${file.name}`);
+  const form = new FormData();
+  form.append("reference", file, file.name);
+  try {
+    const { task_id: taskId } = await api.masterClip(clipId, form);
+    await pollUtilityTask(taskId, "参考母带", async () => {
+      selectClip(clipId);
+      await refreshAfterEdit();
+      renderProcessor();
+      renderInspector();
+    });
+  } catch (error) {
+    setStatus(`参考母带失败：${error.message}`, "error");
+  }
+});
+const toolsButton = $("btnTools");
+if (toolsButton) {
+  toolsButton.addEventListener("click", () => window.open("/tools", "_blank", "noopener"));
+}
 
 document.querySelectorAll(".tool-btn").forEach((button) => {
   button.addEventListener("click", () => setTool(button.dataset.tool));
@@ -4961,6 +5645,7 @@ $("lyricsFileInput").addEventListener("change", async (event) => {
   await importLyricsFile(file, mode);
 });
 $("btnLyricsAdd").addEventListener("click", () => addLyricAt(state.playhead));
+$("btnLyricsTranscribe").addEventListener("click", transcribeSelectedLyrics);
 $("btnLyricsAddLane").addEventListener("click", () => addLyricLane());
 $("btnLyricsPreview").addEventListener("click", () => {
   const box = $("lyricsPreview");
@@ -4986,16 +5671,33 @@ $("projectDialog").addEventListener("click", (event) => {
 });
 
 $("assetList").addEventListener("contextmenu", (event) => {
-  const item = event.target.closest(".asset-item");
+  const item = event.target.closest("[data-id]");
   if (!item) return;
   event.preventDefault();
   const assetId = item.dataset.id;
-  showContextMenu(event.clientX, event.clientY, [
+  const isStem = item.classList.contains("asset-stem");
+  const entries = [
     { label: "添加到当前轨道", action: () => addAssetToCurrentTrack(assetId) },
-    { separator: true },
-    { label: "删除素材", danger: true, action: () => deleteAsset(assetId) },
-  ]);
+  ];
+  if (!isStem) {
+    entries.push(
+      { separator: true },
+      { label: "删除素材", danger: true, action: () => deleteAsset(assetId) },
+    );
+  }
+  showContextMenu(event.clientX, event.clientY, entries);
 });
+
+function clearAssetSearch() {
+  state.assetFilter = "";
+  const input = $("assetSearch");
+  if (input) {
+    input.value = "";
+    input.focus();
+  }
+  renderAssets();
+  $("assetList").scrollTop = 0;
+}
 
 $("assetList").addEventListener("click", (event) => {
   const expand = event.target.closest("[data-expand]");
@@ -5007,22 +5709,45 @@ $("assetList").addEventListener("click", (event) => {
     renderAssets();
     return;
   }
+  const insert = event.target.closest("[data-insert]");
+  if (insert) {
+    event.stopPropagation();
+    addAssetToCurrentTrack(insert.dataset.insert);
+    return;
+  }
   const button = event.target.closest("[data-delete]");
   if (button) {
     event.stopPropagation();
     deleteAsset(button.dataset.delete);
     return;
   }
-  const item = event.target.closest(".asset-item");
-  if (!item) return;
-  state.selectedAssetId = item.dataset.id;
-  renderAssets();
+  if (event.target.closest("[data-clear-search]")) {
+    event.stopPropagation();
+    clearAssetSearch();
+    return;
+  }
+  const row = event.target.closest("[data-id]");
+  if (!row) return;
+  state.selectedAssetId = row.dataset.id;
+  $("assetList").querySelectorAll(".selected").forEach((item) => item.classList.remove("selected"));
+  row.classList.add("selected");
 });
 
 $("assetSearch").addEventListener("input", (event) => {
   state.assetFilter = event.target.value;
   renderAssets();
+  $("assetList").scrollTop = 0;
 });
+
+$("assetSearch").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    clearAssetSearch();
+  }
+});
+
+$("btnAssetSearchClear").addEventListener("click", clearAssetSearch);
 
 document.addEventListener("click", (event) => {
   if (!event.target.closest("#contextMenu")) hideContextMenu();
@@ -5078,7 +5803,11 @@ async function removeTrackById(trackId) {
   const message = count
     ? `删除轨道「${track.name}」及其中 ${count} 个片段？`
     : `删除轨道「${track.name}」？`;
-  if (!window.confirm(message)) return;
+  const ok = await askConfirm("删除轨道", message, {
+    confirmText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     await api.deleteTrack(trackId);
     await syncProject({ preserveView: true });
@@ -5130,7 +5859,7 @@ async function renameTrack(track) {
     startInlineRename(element, track.name, commit);
     return;
   }
-  const input = window.prompt("重命名轨道", track.name);
+  const input = await askText("重命名轨道", track.name, { label: "轨道名称" });
   if (input === null) return;
   const name = input.trim();
   if (!name || name === track.name) return;
@@ -5792,14 +6521,19 @@ function addLyricLane(name = null) {
   setStatus(`已添加歌词轨「${laneName}」`, "ok");
 }
 
-function deleteLyricLane(index) {
+async function deleteLyricLane(index) {
   if (state.lyrics.lanes.length <= 1) {
     setStatus("至少保留一条歌词轨", "warn");
     return;
   }
   const lane = state.lyrics.lanes[index];
   if (!lane) return;
-  if (!window.confirm(`删除歌词轨「${lane.name}」及其 ${lane.lines.length} 句歌词？`)) return;
+  const ok = await askConfirm(
+    "删除歌词轨",
+    `删除歌词轨「${lane.name}」及其 ${lane.lines.length} 句歌词？`,
+    { confirmText: "删除", danger: true },
+  );
+  if (!ok) return;
   state.lyrics.lanes.splice(index, 1);
   state.activeLyricLane = clamp(state.activeLyricLane, 0, state.lyrics.lanes.length - 1);
   clearLyricSelection();
@@ -5825,7 +6559,7 @@ async function moveLyricLane(index, direction) {
   if (!$("tracksDialog").classList.contains("hidden")) renderTracksManage();
 }
 
-function renameLyricLane(index) {
+async function renameLyricLane(index) {
   const lane = state.lyrics.lanes[index];
   if (!lane) return;
   const commit = (value) => {
@@ -5841,7 +6575,7 @@ function renameLyricLane(index) {
     startInlineRename(element, lane.name, commit);
     return;
   }
-  const name = window.prompt("歌词轨名称", lane.name);
+  const name = await askText("重命名歌词轨", lane.name, { label: "歌词轨名称" });
   if (name === null) return;
   commit(name);
 }
@@ -6412,7 +7146,8 @@ async function detectProjectBpm() {
   const button = $("btnDetectBpm");
   if (button) {
     button.disabled = true;
-    button.textContent = "测速中…";
+    button.classList.add("busy");
+    button.title = "正在检测 BPM…";
   }
   setStatus(`正在检测 BPM（${source}）…`);
   try {
@@ -6430,7 +7165,8 @@ async function detectProjectBpm() {
   } finally {
     if (button) {
       button.disabled = false;
-      button.textContent = "测速";
+      button.classList.remove("busy");
+      button.title = "测速：选中片段时测选中范围，否则从第一条有音频的轨道自动检测";
     }
   }
 }
@@ -6772,6 +7508,9 @@ window.addEventListener("keydown", (event) => {
   if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
     return;
   }
+  // 弹窗或启动页打开时不要让空格、Delete 等快捷键穿透到时间线
+  if (document.getElementById("bootScreen")) return;
+  if (document.querySelector(".modal:not(.hidden)")) return;
   if (state.selectedLyric && !event.ctrlKey && !event.metaKey) {
     const items = selectedLyricItems();
     if (items.length) {
@@ -6937,7 +7676,13 @@ window.addEventListener("resize", () => {
 // 启动
 // ---------------------------------------------------------------------------
 
+function reportBootProgress(value, text) {
+  const boot = window.MusicxBoot;
+  if (boot && typeof boot.setProgress === "function") boot.setProgress(value, text);
+}
+
 async function boot() {
+  reportBootProgress(0.04, "正在读取工程与素材");
   try {
     await syncProject();
     setStatus("就绪");
@@ -6945,10 +7690,44 @@ async function boot() {
     setStatus(`初始化失败：${error.message}`, "error");
   }
 
+  // 首次播放卡顿来自首次 fetch + decodeAudioData，这里在启动页里提前完成
+  const hasClips = state.tracks.some((track) => track.clips.length > 0);
+  if (hasClips) {
+    reportBootProgress(0.2, "正在准备音频引擎");
+    try {
+      const result = await player.preload(state, (fraction, asset, done, total) => {
+        const name = asset && asset.name ? asset.name : "音频素材";
+        reportBootProgress(
+          0.2 + fraction * 0.66,
+          `正在预解码 ${name}（${done}/${total}）`,
+        );
+      });
+      if (result.failed) {
+        reportBootProgress(0.86, `已准备 ${result.total - result.failed} 段音频，${result.failed} 段读取失败`);
+      } else {
+        reportBootProgress(0.86, `音频已就绪 · 共 ${result.total} 段`);
+      }
+    } catch (error) {
+      // 预热失败不影响进入工作区，首次播放时仍会按需加载
+      reportBootProgress(0.86, "音频预热失败，将在首次播放时按需加载");
+    }
+  } else {
+    reportBootProgress(0.86, "工程里还没有音频");
+  }
+
+  reportBootProgress(0.92, "正在准备界面");
   loadFavorites();
 
+  await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  reportBootProgress(0.99, "即将进入工作区");
+  if (window.MusicxBoot && typeof window.MusicxBoot.finish === "function") {
+    window.MusicxBoot.finish();
+  }
+
   const demucsItem = document.querySelector('.engine-item[data-engine="demucs"]');
+  const pymssItem = document.querySelector('.engine-item[data-engine="pymss"]');
   if (demucsItem) demucsItem.querySelector(".engine-state").textContent = "检测中…";
+  if (pymssItem) pymssItem.querySelector(".engine-state").textContent = "检测中…";
   ensureEngines().then((engines) => {
     updateEngineList();
     if (engines.ffmpeg && !engines.ffmpeg.available) {

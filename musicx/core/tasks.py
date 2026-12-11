@@ -16,6 +16,8 @@ from pathlib import Path
 
 SEPARATE_LOCK = threading.Lock()
 EXPORT_LOCK = threading.Lock()
+MODEL_LOCK = threading.Lock()
+FEATURE_LOCK = threading.Lock()
 TASK_LOCK = threading.Lock()
 TASKS: dict[str, dict] = {}
 TASK_KEEP_FINISHED = 60

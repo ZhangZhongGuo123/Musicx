@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import separation
+from musicx.separation import separation
 
 
 class StemNamingTest(unittest.TestCase):
@@ -35,7 +35,29 @@ class ModelListTest(unittest.TestCase):
             ids = [item["id"] for item in models]
             self.assertEqual(len(ids), len(set(ids)))
             for item in models:
-                self.assertTrue(item["id"].endswith((".onnx", ".ckpt")), item["id"])
+                self.assertTrue(
+                    item["id"].endswith((".onnx", ".ckpt", ".pth")), item["id"]
+                )
+                self.assertTrue(item.get("group") or item.get("engine"))
+
+    def test_pymss_models_are_unique(self):
+        ids = [item["id"] for item in separation.PYMSS_MODELS]
+        self.assertEqual(len(ids), len(set(ids)))
+        for item in separation.PYMSS_MODELS:
+            self.assertTrue(item["label"])
+            self.assertTrue(item.get("group"))
+
+
+class CatalogEncodingTest(unittest.TestCase):
+    """模型目录的中文分类不能被 GBK 控制台编码弄成乱码。"""
+
+    def test_gbk_output_is_decoded_without_mojibake(self):
+        text = "卡拉OK/和声 · 人声/伴奏"
+        self.assertEqual(separation._decode_output(text.encode("gbk")), text)
+
+    def test_utf8_output_is_preferred(self):
+        text = "人声/伴奏 · 四轨分离"
+        self.assertEqual(separation._decode_output(text.encode("utf-8")), text)
 
 
 class RemixArgsTest(unittest.TestCase):

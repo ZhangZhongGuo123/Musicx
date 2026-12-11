@@ -19,7 +19,7 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[2]
 DATA_DIR = BASE_DIR / "data"
 DB_PATH = DATA_DIR / "models.db"
 
@@ -125,11 +125,20 @@ def default_roots() -> list[dict]:
     ]
     uvr_dirs = [
         os.environ.get("MUSICX_UVR_MODELS", ""),
+        os.environ.get("MUSICX_UVR6_MODELS", ""),
         str(DATA_DIR / "uvr_models"),
+        str(DATA_DIR / "uvr6_models"),
         str(cache / "audio-separator-models"),
         str(cache / "uvr5_weights"),
         str(cache / "uvr"),
     ]
+    # UVR6 的共用模型库（装了就复用它的，权重不复制第二份）
+    try:
+        from musicx.tools import uvr6
+
+        uvr_dirs.append(str(uvr6.models_dir()[0]))
+    except Exception:  # noqa: BLE001
+        pass
     # ~/.cache 下名字带 uvr / separator 的目录也纳入（不同工具命名不一致）
     if cache.is_dir():
         try:
@@ -191,8 +200,8 @@ def add_root(path: str, engine: str = "any", source: str = "user") -> dict:
         raise ValueError("目录不存在")
     if engine not in {"demucs", "uvr", "any"}:
         raise ValueError("engine 只能是 demucs / uvr / any")
-    if source not in {"user", "discovered"}:
-        raise ValueError("source 只能是 user / discovered")
+    if source not in {"user", "discovered", "managed"}:
+        raise ValueError("source 只能是 user / discovered / managed")
     with closing(connect()) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO model_roots(path, engine, source, added_at) "
@@ -200,6 +209,45 @@ def add_root(path: str, engine: str = "any", source: str = "user") -> dict:
             (str(target.resolve()), engine, source, now_iso()),
         )
     return {"path": str(target.resolve()), "engine": engine, "source": source}
+
+
+MODEL_ROOT_KEY = "model_root"
+
+
+def set_model_root(path: str | None) -> str:
+    """设置统一模型总库，并在其中准备 demucs / uvr 两个子目录。"""
+    with closing(connect()) as conn, conn:
+        conn.execute("DELETE FROM model_roots WHERE source = 'managed'")
+        if not path:
+            conn.execute("DELETE FROM model_meta WHERE key = ?", (MODEL_ROOT_KEY,))
+            return ""
+        target = Path(path).expanduser()
+        target.mkdir(parents=True, exist_ok=True)
+        for name, engine in (("demucs", "demucs"), ("uvr", "uvr")):
+            folder = target / name
+            folder.mkdir(parents=True, exist_ok=True)
+            conn.execute(
+                "INSERT OR REPLACE INTO model_roots(path, engine, source, added_at) "
+                "VALUES(?, ?, 'managed', ?)",
+                (str(folder.resolve()), engine, now_iso()),
+            )
+        resolved = str(target.resolve())
+        conn.execute(
+            "INSERT OR REPLACE INTO model_meta(key, value) VALUES(?, ?)",
+            (MODEL_ROOT_KEY, resolved),
+        )
+    return resolved
+
+
+def get_model_root() -> str:
+    try:
+        with closing(connect()) as conn:
+            row = conn.execute(
+                "SELECT value FROM model_meta WHERE key = ?", (MODEL_ROOT_KEY,)
+            ).fetchone()
+    except sqlite3.Error:
+        return ""
+    return row["value"] if row else ""
 
 
 def remove_root(path: str) -> bool:
@@ -373,7 +421,7 @@ def demucs_home(signatures: list[str]) -> str | None:
 
 
 def uvr_dir(filename: str) -> str | None:
-    """按文件名找 UVR 模型所在目录（audio-separator 用 --models 指定目录）。
+    """按文件名找 UVR 模型所在目录（UVR6 用 --models-dir 指定目录）。
 
     UVR 的模型 id 就是文件名，按名字精确匹配即可；不限定 engine，避免用户把
     RoFormer 的 .ckpt 放在“通用目录”里被误分类后找不到。
@@ -399,6 +447,9 @@ RUNTIME_EXE_NAMES = {
     "audio_separator.exe": "uvr",
     "uvr5.exe": "uvr",
     "uvr.exe": "uvr",
+    "uvr_cli.exe": "uvr",
+    "pymss.exe": "pymss",
+    "pymss": "pymss",
 }
 
 APP_KEYWORDS = (
@@ -408,6 +459,7 @@ APP_KEYWORDS = (
     "audio-separator",
     "audio_separator",
     "roformer",
+    "pymss",
 )
 
 SKIP_DIR_NAMES = {
@@ -602,6 +654,8 @@ def _runtime_from_python(python: Path) -> dict | None:
         engine = "demucs"
     elif "audio_separator" in packages or "audio-separator" in packages:
         engine = "uvr"
+    elif "pymss" in packages:
+        engine = "pymss"
     if not engine:
         return None
     return {
@@ -680,6 +734,8 @@ def _windows_drives() -> list[Path]:
 
         mask = ctypes.windll.kernel32.GetLogicalDrives()
         drive_type = ctypes.windll.kernel32.GetDriveTypeW
+        drive_type.argtypes = [ctypes.c_wchar_p]
+        drive_type.restype = ctypes.c_uint
         drives = []
         for index in range(26):
             if not mask & (1 << index):
@@ -713,7 +769,10 @@ def _search_bases(deep: bool) -> list[tuple[Path, int]]:
         "UVR5",
         "UVR",
         "Ultimate Vocal Remover",
+        "Ultimate Vocal Remover 6",
         "audio-separator",
+        "PyMSS",
+        "pymss",
     ):
         add(home / name, 4)
     for name in ("Desktop", "Downloads", "Documents"):
@@ -728,7 +787,7 @@ def _search_bases(deep: bool) -> list[tuple[Path, int]]:
     add(BASE_DIR.parent, 3)
     add(BASE_DIR, 2)
     # 项目自己的虚拟环境是隐藏目录，BFS 会跳过，单独加进来
-    for venv in (".venv", ".venv-uvr"):
+    for venv in (".venv", ".venv-demucs", ".venv-pymss", ".venv-tools"):
         add(BASE_DIR / venv / ("Scripts" if os.name == "nt" else "bin"), 1)
     for item in _env_roots():
         add(item, 3)
@@ -783,6 +842,8 @@ def _inspect_file(path: Path, state: _SearchState) -> None:
             engine = "demucs"
         elif "uvr" in lower or "vocal" in lower:
             engine = "uvr"
+        elif "pymss" in lower:
+            engine = "pymss"
     if not engine:
         return
     home = _runtime_home(path) if lower in {"demucs", "audio-separator"} else str(path.parent)
@@ -814,6 +875,7 @@ def _walk(base: Path, max_depth: int, state: _SearchState) -> None:
             with os.scandir(current) as entries:
                 for count, entry in enumerate(entries):
                     if count >= MAX_ENTRIES_PER_DIR:
+                        state.truncated = True
                         break
                     if state.expired():
                         state.truncated = True
@@ -864,6 +926,15 @@ def discover(deep: bool = False, budget_seconds: float | None = None) -> dict:
         stamp = now_iso()
         with closing(connect()) as conn, conn:
             for home, engine in state.models.items():
+                # 手动登记的目录保留 user 来源，不被自动搜索覆盖
+                existing = conn.execute(
+                    "SELECT source FROM model_roots WHERE path = ?", (home,)
+                ).fetchone()
+                if existing is not None and (existing["source"] or "user") in {
+                    "user",
+                    "managed",
+                }:
+                    continue
                 conn.execute(
                     "INSERT OR REPLACE INTO model_roots(path, engine, source, added_at) "
                     "VALUES(?, ?, 'discovered', ?)",
@@ -947,6 +1018,7 @@ def status() -> dict:
         "total": total,
         "by_engine": by_engine,
         "last_scan": last_scan(),
+        "model_root": get_model_root(),
         "roots": [
             {**item, "exists": Path(item["path"]).is_dir()}
             for item in roots()

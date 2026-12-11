@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-import effects
+from musicx.audio import effects
 
 
 class ResolveParamsTest(unittest.TestCase):

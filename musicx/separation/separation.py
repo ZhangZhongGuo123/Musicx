@@ -20,11 +20,10 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-import db
-import media
-import models_registry
-import tasks
-from tasks import (
+from musicx.core import db, media, tasks
+from musicx.separation import models_registry
+from musicx.tools import uvr6
+from musicx.core.tasks import (
     SEPARATE_LOCK,
     TASKS,
     TASK_LOCK,
@@ -37,14 +36,14 @@ from tasks import (
     _task_cancelled,
     _terminate_process,
 )
-from media import (
+from musicx.core.media import (
     add_asset,
     delete_asset_if_unused,
     safe_file_stem,
     serialize_asset,
 )
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parents[2]
 DATA_DIR = BASE_DIR / "data"
 EXPORT_DIR = DATA_DIR / "derived"
 ASSET_DIR = DATA_DIR / "assets"
@@ -226,9 +225,14 @@ def demucs_paths() -> tuple[Path, Path | None, Path]:
     if python_env:
         python = Path(python_env)
     else:
-        python = root / "python311-embed" / "python.exe"
-        # 没有随项目提供的运行时，优先复用自动搜索到的 Demucs 环境，
-        # 再退回当前解释器（适用于 pip install demucs）
+        # Setup 安装的独立环境优先；其次复用项目旁的 Demucs 运行时，
+        # 再复用自动搜索到的环境，最后退回当前解释器
+        managed_python = BASE_DIR / ".venv-demucs" / (
+            "Scripts/python.exe" if os.name == "nt" else "bin/python"
+        )
+        python = managed_python
+        if not python.exists():
+            python = root / "python311-embed" / "python.exe"
         if not python.exists():
             runtime = models_registry.runtime_for("demucs")
             python = Path(runtime["path"]) if runtime else Path(sys.executable)
@@ -246,8 +250,11 @@ def demucs_paths() -> tuple[Path, Path | None, Path]:
                 break
 
     models_env = os.environ.get("MUSICX_DEMUCS_MODELS")
+    managed_root = models_registry.get_model_root()
     if models_env:
         models = Path(models_env)
+    elif managed_root:
+        models = Path(managed_root) / "demucs"
     else:
         discovered = models_registry.best_home("demucs")
         models = Path(discovered) if discovered else root / "models"
@@ -720,54 +727,213 @@ def _finish_separation(
 
 
 # ---------------------------------------------------------------------------
-# UVR（audio-separator，可选运行环境 .venv-uvr）
+# UVR6 外部运行时（UVR_CLI.exe 无头调用，不再有自己的虚拟环境）
 # ---------------------------------------------------------------------------
 
 UVR_MODELS = [
+    # ---- 人声 / 伴奏：速度优先，适合日常使用 ----
     {
         "id": "Kim_Vocal_2.onnx",
         "label": "Kim Vocal 2 · 人声/伴奏（常用）",
         "desc": "常用人声/伴奏模型，速度快、人声干净，适合大多数流行歌。",
+        "group": "人声 / 伴奏",
+    },
+    {
+        "id": "Kim_Inst.onnx",
+        "label": "Kim Inst · 伴奏/人声",
+        "desc": "以伴奏为主输出的 Kim 模型，伴奏更完整，适合做卡拉 OK。",
+        "group": "人声 / 伴奏",
     },
     {
         "id": "UVR-MDX-NET-Inst_HQ_3.onnx",
         "label": "MDX Inst HQ3 · 人声/伴奏",
         "desc": "MDX 高质量伴奏分离，伴奏保留更完整，速度中等。",
-    },
-    {
-        "id": "UVR-MDX-NET-Voc_FT.onnx",
-        "label": "MDX Voc FT · 人声/伴奏",
-        "desc": "MDX 微调人声模型，人声突出，适合提取干声。",
+        "group": "人声 / 伴奏",
     },
     {
         "id": "UVR-MDX-NET-Inst_HQ_4.onnx",
         "label": "MDX Inst HQ4 · 人声/伴奏",
         "desc": "Inst HQ3 的升级版，伴奏细节更好，资源占用略高。",
+        "group": "人声 / 伴奏",
     },
     {
+        "id": "UVR-MDX-NET-Inst_HQ_5.onnx",
+        "label": "MDX Inst HQ5 · 人声/伴奏",
+        "desc": "HQ 系列最新版，伴奏细节与稳定性更好；建议 GPU。",
+        "group": "人声 / 伴奏",
+    },
+    {
+        "id": "UVR-MDX-NET-Voc_FT.onnx",
+        "label": "MDX Voc FT · 人声/伴奏",
+        "desc": "MDX 微调人声模型，人声突出，适合提取干声。",
+        "group": "人声 / 伴奏",
+    },
+    # ---- 高精度 RoFormer / MDX23C：质量优先 ----
+    {
         "id": "model_bs_roformer_ep_317_sdr_12.9755.ckpt",
-        "label": "BS-RoFormer · 人声/伴奏（高精度）",
+        "label": "BS-RoFormer 1297 · 人声/伴奏（高精度）",
         "desc": "BS-RoFormer 高精度模型，分离质量好；建议使用 GPU，CPU 很慢。",
+        "group": "高精度 RoFormer",
+    },
+    {
+        "id": "model_bs_roformer_ep_368_sdr_12.9628.ckpt",
+        "label": "BS-RoFormer 1296 · 人声/伴奏（高精度）",
+        "desc": "Viperx 1296：人声 SDR 略高于 1297，人声更干净，速度相近。",
+        "group": "高精度 RoFormer",
     },
     {
         "id": "model_mel_band_roformer_ep_3005_sdr_11.4360.ckpt",
-        "label": "Mel-Band RoFormer · 人声/伴奏",
+        "label": "Mel-Band RoFormer 1143 · 人声/伴奏",
         "desc": "Mel-Band RoFormer，细节好，速度比 BS-RoFormer 略快。",
+        "group": "高精度 RoFormer",
     },
     {
+        "id": "melband_roformer_inst_v2.ckpt",
+        "label": "MelBand Inst V2 · 伴奏/人声（Unwa）",
+        "desc": "Unwa 的伴奏强化版，伴奏 SDR 高，适合需要完整伴奏的场景。",
+        "group": "高精度 RoFormer",
+    },
+    {
+        "id": "melband_roformer_instvoc_duality_v2.ckpt",
+        "label": "MelBand Duality V2 · 人声/伴奏（均衡）",
+        "desc": "人声与伴奏同时优化的 Duality V2，兼顾两边质量。",
+        "group": "高精度 RoFormer",
+    },
+    {
+        "id": "vocals_mel_band_roformer.ckpt",
+        "label": "MelBand Vocals · 人声/其他（Kim 版）",
+        "desc": "Kimberley Jensen 人声模型，人声细节强，适合提取主唱。",
+        "group": "高精度 RoFormer",
+    },
+    {
+        "id": "mel_band_roformer_kim_ft_unwa.ckpt",
+        "label": "MelBand Kim FT · 人声/其他（Unwa 微调）",
+        "desc": "在 Kim 人声模型上继续微调，人声更干净、齿音更少。",
+        "group": "高精度 RoFormer",
+    },
+    {
+        "id": "melband_roformer_big_beta5e.ckpt",
+        "label": "MelBand Big Beta5e · 人声/其他",
+        "desc": "大模型 Beta5e，人声分离质量接近当前上限；显存占用较高。",
+        "group": "高精度 RoFormer",
+    },
+    {
+        "id": "MDX23C-8KFFT-InstVoc_HQ_2.ckpt",
+        "label": "MDX23C 8K FFT HQ2 · 人声/伴奏",
+        "desc": "MDX23C 高质量版本，伴奏 SDR 高，速度比 RoFormer 快。",
+        "group": "高精度 RoFormer",
+    },
+    # ---- 多轨 / 分乐器 ----
+    {
+        "id": "MDX23C-DrumSep-aufr33-jarredou.ckpt",
+        "label": "MDX23C DrumSep · 鼓组六件套",
+        "desc": "把鼓拆成底鼓 / 军鼓 / 通鼓 / 踩镲 / 叮叮镲 / 吊镲，适合鼓组后期。",
+        "group": "多轨 / 分乐器",
+    },
+    {
+        "id": "kuielab_a_drums.onnx",
+        "label": "Kuielab Drums · 鼓/非鼓",
+        "desc": "MDX 单乐器模型，输出鼓与非鼓两路，适合快速提取鼓组。",
+        "group": "多轨 / 分乐器",
+    },
+    {
+        "id": "kuielab_a_bass.onnx",
+        "label": "Kuielab Bass · 贝斯/非贝斯",
+        "desc": "MDX 单乐器模型，输出贝斯与非贝斯两路，适合贝斯重混。",
+        "group": "多轨 / 分乐器",
+    },
+    # ---- 降噪 / 去混响 / 去回声 ----
+    {
         "id": "denoise_mel_band_roformer_aufr33_sdr_27.9959.ckpt",
-        "label": "AI 降噪 · 干声/噪声",
+        "label": "AI 降噪 · 干声/噪声（标准）",
         "desc": "AI 降噪模型：输出干声与噪声，用于去除底噪。",
+        "group": "降噪 / 去混响",
+    },
+    {
+        "id": "denoise_mel_band_roformer_aufr33_aggr_sdr_27.9768.ckpt",
+        "label": "AI 降噪 · 干声/噪声（激进）",
+        "desc": "更激进的降噪版本，底噪更干净，但可能损失少量气息细节。",
+        "group": "降噪 / 去混响",
+    },
+    {
+        "id": "UVR-DeNoise.pth",
+        "label": "UVR DeNoise · 干声/噪声（VR）",
+        "desc": "VR Arch 降噪模型，CPU 也能跑，适合语音与现场录音。",
+        "group": "降噪 / 去混响",
+    },
+    {
+        "id": "UVR-DeNoise-Lite.pth",
+        "label": "UVR DeNoise Lite · 干声/噪声（轻量）",
+        "desc": "轻量降噪模型，速度最快，适合批量预处理。",
+        "group": "降噪 / 去混响",
     },
     {
         "id": "dereverb_mel_band_roformer_anvuew_sdr_19.1729.ckpt",
         "label": "AI 去混响 · 干声/混响",
         "desc": "AI 去混响模型：输出干声与混响，用于减少房间回声。",
+        "group": "降噪 / 去混响",
+    },
+    {
+        "id": "deverb_bs_roformer_8_384dim_10depth.ckpt",
+        "label": "BS-RoFormer DeReverb · 干声/混响",
+        "desc": "BS-RoFormer 去混响模型，保留更多高频细节。",
+        "group": "降噪 / 去混响",
+    },
+    {
+        "id": "MDX23C-De-Reverb-aufr33-jarredou.ckpt",
+        "label": "MDX23C DeReverb · 干声/混响",
+        "desc": "MDX23C 去混响，速度快，适合先粗处理再精修。",
+        "group": "降噪 / 去混响",
+    },
+    {
+        "id": "UVR-DeEcho-DeReverb.pth",
+        "label": "UVR DeEcho DeReverb · 干声/混响（VR）",
+        "desc": "同时处理回声与混响的 VR 模型，适合现场与房间录音。",
+        "group": "降噪 / 去混响",
+    },
+    {
+        "id": "mel_band_roformer_bleed_suppressor_v1.ckpt",
+        "label": "MelBand Bleed Suppressor · 伴奏/串音",
+        "desc": "抑制伴奏里的耳机串音（bleed），适合分轨后的二次清理。",
+        "group": "降噪 / 去混响",
+    },
+    # ---- 卡拉 OK / 主唱和声 ----
+    {
+        "id": "UVR_MDXNET_KARA_2.onnx",
+        "label": "MDX Karaoke 2 · 主唱/和声（CPU 可跑）",
+        "desc": "卡拉 OK 模型，CPU 也能跑；主唱与和声分离够用。",
+        "group": "卡拉 OK / 主唱和声",
+    },
+    {
+        "id": "5_HP-Karaoke-UVR.pth",
+        "label": "HP Karaoke 5 · 主唱/和声（VR）",
+        "desc": "经典 VR 卡拉 OK 模型，速度快，适合快速拆分主唱与和声。",
+        "group": "卡拉 OK / 主唱和声",
+    },
+    {
+        "id": "mel_band_roformer_karaoke_becruily.ckpt",
+        "label": "MelBand Karaoke · 主唱/和声（RoFormer）",
+        "desc": "RoFormer 卡拉 OK 模型，和声保留更自然；建议 GPU。",
+        "group": "卡拉 OK / 主唱和声",
+    },
+    # ---- 人群 / 特殊 ----
+    {
+        "id": "mel_band_roformer_crowd_aufr33_viperx_sdr_8.7144.ckpt",
+        "label": "MelBand Crowd · 人群/其他",
+        "desc": "分离现场人群声与音乐，适合现场录音与演唱会素材。",
+        "group": "人群 / 特殊",
+    },
+    {
+        "id": "UVR-MDX-NET_Crowd_HQ_1.onnx",
+        "label": "MDX Crowd HQ1 · 人群/其他",
+        "desc": "MDX 人群分离模型，适合从现场录音里提取观众声。",
+        "group": "人群 / 特殊",
     },
 ]
 
 # 二级“人声再分”：把人声 stem 拆成主唱 / 和声。
 # karaoke 模型的 Vocals 输出 = 主唱，Instrumental 输出 = 其余（输入是人声时即和声）。
+# 顺序按 UVR6 里的可用性排：前两个装好就能直接跑，gabox 需要额外模型卡。
 VOCAL_SPLIT_MODELS = [
     {
         "id": "UVR_MDXNET_KARA_2.onnx",
@@ -776,26 +942,169 @@ VOCAL_SPLIT_MODELS = [
         "engine": "mdx",
     },
     {
-        "id": "mel_band_roformer_karaoke_gabox.ckpt",
-        "label": "Gabox Roformer · 主唱/和声（质量最好）",
-        "desc": "RoFormer 卡拉 OK 模型，质量最好；建议使用 GPU，CPU 很慢。",
-        "engine": "roformer",
-    },
-    {
         "id": "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt",
         "label": "Viperx Roformer · 主唱/和声（质量高）",
         "desc": "Roformer 卡拉 OK 模型，质量高，速度介于前两者之间。",
         "engine": "roformer",
     },
+    {
+        "id": "mel_band_roformer_karaoke_gabox.ckpt",
+        "label": "Gabox Roformer · 主唱/和声（质量最好）",
+        "desc": "RoFormer 卡拉 OK 模型，质量最好；需在 UVR6 里补齐模型卡后才能用。",
+        "engine": "roformer",
+    },
 ]
 
+# ---------------------------------------------------------------------------
+# PyMSS（可选运行环境 .venv-pymss）
+#
+# 官方目录内置 300+ 模型；这里保留最常用的一组，工具页会再按官方目录补全
+# 大小、分类和本地缓存状态。id 必须与 `pymss list` 的 name 完全一致。
+# ---------------------------------------------------------------------------
+PYMSS_MODELS = [
+    {
+        "id": "BS-Roformer-HyperACE_v2_voc",
+        "label": "BS-RoFormer HyperACE v2 · 人声/伴奏（推荐）",
+        "desc": "当前人声分离质量第一梯队，HyperACE v2 权重；建议 GPU。",
+        "group": "人声 / 伴奏",
+        "stems": 2,
+    },
+    {
+        "id": "bs_roformer_voc_hyperacev2",
+        "label": "BS-RoFormer HyperACE v2 · 人声/伴奏（备选）",
+        "desc": "官方示例同款 HyperACE 人声模型，与上一项为不同发布版本。",
+        "group": "人声 / 伴奏",
+        "stems": 2,
+    },
+    {
+        "id": "mel-band-roformer-deux",
+        "label": "Mel-Band RoFormer Deux · 人声/伴奏",
+        "desc": "Mel-Band RoFormer Deux：细节自然、人声齿音少，速度中等。",
+        "group": "人声 / 伴奏",
+        "stems": 2,
+    },
+    {
+        "id": "Mel-Band-Roformer-big",
+        "label": "Mel-Band RoFormer Big · 人声/伴奏",
+        "desc": "大模型版本，人声与伴奏分离更彻底；显存占用较高。",
+        "group": "人声 / 伴奏",
+        "stems": 2,
+    },
+    {
+        "id": "model_vocals_mdx23c_sdr_10.17",
+        "label": "MDX23C Vocals · 人声/伴奏（快速）",
+        "desc": "MDX23C 人声模型，速度明显快于 RoFormer，质量仍然可靠。",
+        "group": "人声 / 伴奏",
+        "stems": 2,
+    },
+    {
+        "id": "logic_bs_roformer",
+        "label": "Logic BS-RoFormer · 人声/伴奏",
+        "desc": "社区常用的 BS-RoFormer 变体，人声干净、适配面广。",
+        "group": "人声 / 伴奏",
+        "stems": 2,
+    },
+    {
+        "id": "scnet_checkpoint_musdb18",
+        "label": "SCNet · 四轨（人声/鼓/贝斯/其他）",
+        "desc": "SCNet 四轨模型，速度极快，适合先快速分轨再精修。",
+        "group": "四轨 / 多轨",
+        "stems": 4,
+    },
+    {
+        "id": "HTDemucs4",
+        "label": "HTDemucs4 · 四轨（人声/鼓/贝斯/其他）",
+        "desc": "Demucs 四轨模型，稳定、通用，可作为 SCNet 的对照。",
+        "group": "四轨 / 多轨",
+        "stems": 4,
+    },
+    {
+        "id": "checkpoint-multi_state_dict",
+        "label": "Bandit v2 Multi · 多轨",
+        "desc": "Bandit v2 多轨权重，适合需要鼓/贝斯/人声/其他的完整拆轨。",
+        "group": "四轨 / 多轨",
+        "stems": 4,
+    },
+    {
+        "id": "model_bandit_plus_dnr_sdr_11.47",
+        "label": "Bandit Plus DnR · 人声/伴奏",
+        "desc": "Bandit Plus 去噪增强版，人声与伴奏分离兼顾降噪。",
+        "group": "人声 / 伴奏",
+        "stems": 2,
+    },
+    {
+        "id": "Apollo_LQ_MP3_restoration",
+        "label": "Apollo · 音频修复/增强",
+        "desc": "Apollo 通用修复模型：低码率 MP3、老旧录音的频宽与细节重建。",
+        "group": "修复 / 降噪",
+        "stems": 2,
+    },
+    {
+        "id": "UVR-DeNoise",
+        "label": "UVR DeNoise · 干声/噪声（VR）",
+        "desc": "VR Arch 降噪模型，CPU 可跑，适合语音与现场录音。",
+        "group": "修复 / 降噪",
+        "stems": 2,
+    },
+    {
+        "id": "UVR-DeNoise-Lite",
+        "label": "UVR DeNoise Lite · 干声/噪声（轻量）",
+        "desc": "轻量降噪模型，速度最快，适合批量预处理。",
+        "group": "修复 / 降噪",
+        "stems": 2,
+    },
+    {
+        "id": "UVR-DeEcho-DeReverb",
+        "label": "UVR DeEcho DeReverb · 干声/混响",
+        "desc": "同时处理回声与混响的 VR 模型，适合现场与房间录音。",
+        "group": "修复 / 降噪",
+        "stems": 2,
+    },
+    {
+        "id": "UVR-DeReverb-aufr33-jarredou_4band_v4_ms_fullband",
+        "label": "UVR DeReverb 4Band · 干声/混响",
+        "desc": "四频段去混响，保留更多频段细节；建议 GPU。",
+        "group": "修复 / 降噪",
+        "stems": 2,
+    },
+    {
+        "id": "Harmonic_Noise_Separation_yxlllc",
+        "label": "Harmonic / Noise · 谐波/噪声",
+        "desc": "把素材拆成谐波与噪声两部分，适合降噪与纹理处理。",
+        "group": "修复 / 降噪",
+        "stems": 2,
+    },
+    {
+        "id": "5_HP-Karaoke-UVR",
+        "label": "HP Karaoke 5 · 主唱/和声（VR）",
+        "desc": "经典 VR 卡拉 OK 模型，速度快，适合快速拆分主唱与和声。",
+        "group": "卡拉 OK",
+        "stems": 2,
+    },
+    {
+        "id": "6_HP-Karaoke-UVR",
+        "label": "HP Karaoke 6 · 主唱/和声（VR）",
+        "desc": "Karaoke 6，和声分离更积极，适合和声较多的歌曲。",
+        "group": "卡拉 OK",
+        "stems": 2,
+    },
+]
+
+PYMSS_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
+UVR_CATALOG_CACHE: dict[str, object] = {"checked_at": 0.0, "items": None}
+PYMSS_CATALOG_CACHE: dict[str, object] = {"checked_at": 0.0, "items": None}
+MODEL_CATALOG_TTL = 3600.0
+
+# 输出文件名 → 分轨角色。pymss / audio-separator 的输出名都按这个规则归类。
 UVR_STEM_RULES = (
     ("vocals", "人声", ("vocal", "voice", "speech")),
     ("instrumental", "伴奏", ("instrumental", "instrument", "accompaniment", "karaoke")),
     ("noreverb", "干声", ("noreverb",)),
     ("reverb", "混响", ("reverb",)),
     ("dry", "干声", ("dry",)),
-    ("drums", "鼓", ("drum",)),
+    ("restored", "修复", ("restor", "enhanc")),
+    ("noise", "噪声", ("noise",)),
+    ("drums", "鼓", ("drum", "kick", "snare", "tom", "hihat", "ride", "crash")),
     ("bass", "贝斯", ("bass",)),
     ("piano", "钢琴", ("piano",)),
     ("guitar", "吉他", ("guitar",)),
@@ -806,134 +1115,189 @@ UVR_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
 DEMUCS_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
 
 
-def uvr_paths() -> tuple[Path, Path, Path]:
-    root = BASE_DIR / ".venv-uvr"
-    python_env = os.environ.get("MUSICX_UVR_PYTHON")
-    if python_env:
-        python = Path(python_env)
-    else:
-        python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        # 项目环境不存在时，复用自动搜索到的 audio-separator 环境
-        if not python.exists():
-            runtime = models_registry.runtime_for("uvr")
-            if runtime:
-                python = Path(runtime["path"])
-    models_env = os.environ.get("MUSICX_UVR_MODELS")
-    if models_env:
-        models = Path(models_env)
-    else:
-        discovered = models_registry.best_home("uvr")
-        models = Path(discovered) if discovered else DATA_DIR / "uvr_models"
-    return python, models, BASE_DIR / "uvr_runner.py"
+def uvr_paths() -> tuple[Path | None, Path]:
+    """UVR 不再有自己的虚拟环境：返回 (UVR_CLI.exe, 模型库目录)。
+
+    UVR6 是自带 torch / onnxruntime / ffmpeg 的整包应用，模型库优先复用它
+    自己的（GUI 装的模型 Musicx 直接能用），没装 UVR6 时用项目自管库。
+    """
+    exe = uvr6.cli()
+    models, _source = uvr6.models_dir()
+    return exe, models
 
 
-def uvr_model_info(models_dir: Path) -> list[dict]:
-    ensure_model_index()
+def uvr_models_source() -> str:
+    return uvr6.models_dir()[1]
+
+
+def _norm_model(text: str) -> str:
+    """把文件名和显示名归一化后比较（去扩展名、去符号、小写）。"""
+    name = str(text or "").strip().lower()
+    for suffix in (".onnx", ".ckpt", ".pth", ".th", ".safetensors", ".pt"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)]
+            break
+    return re.sub(r"[^0-9a-z]+", " ", name).strip()
+
+
+def installed_models(models_dir: Path | None = None) -> list[dict]:
+    listing = uvr6.list_models(models_root=models_dir)
+    return list(listing.get("models") or [])
+
+
+def _catalog_entry(model: str, force: bool = False) -> dict | None:
+    """按显示名或文件名在 UVR6 目录里找一条。"""
+    wanted = _norm_model(model)
+    if not wanted:
+        return None
+    for entry in uvr6.catalog(force=force):
+        if wanted in {
+            _norm_model(entry.get("name")),
+            _norm_model(entry.get("file")),
+            _norm_model(entry.get("alias")),
+        }:
+            return entry
+    return None
+
+
+def resolve_uvr_model(model: str, models_dir: Path | None = None) -> tuple[str, str, str]:
+    """把前端传来的模型 id 解析成 UVR6 的 (显示名, method, 文件名)。
+
+    id 可能是 UVR5 时代的文件名（Kim_Vocal_2.onnx）、UVR6 目录里的名字
+    （MDX-Net Model: Kim Vocal 2），也可能是 ``list-models`` 打印的显示名
+    （MB-Ro-Kara-Aufr33-Viperx）。显示名才是 ``--model`` 要的值，所以这里
+    优先返回"已装且可跑"的那个名字。
+    """
+    installed = installed_models(models_dir)
+    entry = _catalog_entry(model)
+    # 文件名 -> 显示名 的官方映射表：社区模型的别名（MB-Ro-Kara-…）只有这里知道
+    alias = uvr6.name_map(models_dir).get(uvr6.stem(model), "")
+    candidates = [alias, model]
+    method = "mdx"
+    filename = model
+    if entry is not None:
+        method = entry.get("method") or "mdx"
+        filename = entry.get("file") or model
+        candidates = [alias, entry.get("alias"), entry.get("name"), filename, model]
+
+    def find(candidate: str, *, loose: bool = False) -> tuple[str, str, str] | None:
+        wanted = _norm_model(candidate)
+        if not wanted:
+            return None
+        for item in installed:
+            name = _norm_model(item["name"])
+            if name == wanted or (loose and len(name) >= 8 and (name in wanted or wanted in name)):
+                return item["name"], item.get("method") or method, filename
+        return None
+
+    for candidate in candidates:
+        found = find(str(candidate)) if candidate else None
+        if found is not None:
+            return found
+    for candidate in candidates:
+        found = find(str(candidate), loose=True) if candidate else None
+        if found is not None:
+            return found
+    if entry is not None:
+        return entry["name"], method, filename
+    return model, method, filename
+
+
+def uvr_model_installed(model: str, models_dir: Path | None = None) -> bool:
+    """模型是否已装且可跑（``[needs setup]`` 的算没装，不能拿来分离）。"""
+    name, _method, _file = resolve_uvr_model(model, models_dir)
+    target = _norm_model(name)
+    if not target:
+        return False
+    for item in installed_models(models_dir):
+        if _norm_model(item["name"]) == target:
+            return bool(item.get("ready", True))
+    return False
+
+
+def uvr_model_info(models_dir: Path | None = None) -> list[dict]:
+    models_dir = models_dir or uvr_paths()[1]
+    installed = {_norm_model(item["name"]) for item in installed_models(models_dir)}
     items = []
     for spec in UVR_MODELS:
-        local = (models_dir / spec["id"]).exists()
-        reuse = None if local else models_registry.uvr_dir(spec["id"])
+        display, _method, _file = resolve_uvr_model(spec["id"], models_dir)
+        cached = _norm_model(display) in installed or _norm_model(spec["id"]) in installed
         items.append({
             "id": spec["id"],
             "label": spec["label"],
             "desc": spec.get("desc", ""),
-            "cached": local or bool(reuse),
-            "reused_from": reuse or "",
+            "group": spec.get("group", "人声 / 伴奏"),
+            "uvr6": display,
+            "cached": cached,
+            "reused_from": "" if cached else "",
         })
     return items
 
 
-def uvr_vocal_split_model_info(models_dir: Path) -> list[dict]:
-    ensure_model_index()
+def uvr_vocal_split_model_info(models_dir: Path | None = None) -> list[dict]:
+    models_dir = models_dir or uvr_paths()[1]
+    installed = {_norm_model(item["name"]) for item in installed_models(models_dir)}
     items = []
     for spec in VOCAL_SPLIT_MODELS:
-        local = (models_dir / spec["id"]).exists()
-        reuse = None if local else models_registry.uvr_dir(spec["id"])
+        display, _method, _file = resolve_uvr_model(spec["id"], models_dir)
+        cached = _norm_model(display) in installed or _norm_model(spec["id"]) in installed
         items.append({
             "id": spec["id"],
             "label": spec["label"],
             "desc": spec.get("desc", ""),
             "engine": spec["engine"],
-            "cached": local or bool(reuse),
-            "reused_from": reuse or "",
+            "uvr6": display,
+            "cached": cached,
+            "reused_from": "" if cached else "",
         })
     return items
 
 
 
 def check_uvr(force: bool = False) -> dict:
-    """检测 audio-separator 运行环境，结果缓存两分钟。"""
+    """检测 UVR6 外部运行时（自带 torch，不再需要单独的虚拟环境）。"""
     now = time.time()
     cached = UVR_CACHE["status"]
     if not force and cached is not None and now - float(UVR_CACHE["checked_at"]) < 120:
         return cached  # type: ignore[return-value]
 
-    python, models, runner = uvr_paths()
+    exe, models = uvr_paths()
+    source = uvr_models_source()
+    listing = uvr6.list_models(force=force, models_root=models)
+    device = uvr6.devices(force=force)
     status = {
-        "available": False,
-        "python": str(python),
-        "version": "",
-        "device": "CPU",
-        "cuda": False,
+        "available": bool(exe and listing.get("available")),
+        "engine": "uvr6",
+        "python": str(exe) if exe else "",
+        "version": uvr6.version(),
+        "device": "CUDA" if device.get("cuda") else "CPU",
+        "cuda": bool(device.get("cuda")),
+        "gpu": device.get("gpu", ""),
+        "torch": device.get("torch", ""),
         "error": "",
         "models": uvr_model_info(models),
         "vocal_split_models": uvr_vocal_split_model_info(models),
-        "onnx_providers": [],
-        "onnx_cuda": False,
+        "onnx_providers": (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            if device.get("cuda")
+            else ["CPUExecutionProvider"]
+        ),
+        # UVR6 里 torch 与 onnxruntime 同进程同显卡，两条链一起可用
+        "onnx_cuda": bool(device.get("cuda")),
+        "models_dir": str(models),
+        "models_source": source,
+        "installed": len(listing.get("models") or []),
+        "archs": listing.get("archs") or [],
     }
-    if not python.exists() or not runner.exists():
+    if not exe:
         status["error"] = (
-            "UVR 为可选引擎，未找到 .venv-uvr；"
-            "安装 audio-separator 后可启用（不影响 Demucs）"
+            "未检测到 UVR6：安装 Ultimate Vocal Remover 6（自带 cli 与 gui）后自动启用；"
+            "也可用 MUSICX_UVR6 指定 UVR_CLI.exe 所在目录"
         )
-    else:
-        code = (
-            "import json, importlib.metadata as m\n"
-            "info = {'version': m.version('audio-separator'), 'cuda': False, 'gpu': ''}\n"
-            "try:\n"
-            "    import torch\n"
-            "    info['cuda'] = bool(torch.cuda.is_available())\n"
-            "    if info['cuda']:\n"
-            "        info['gpu'] = torch.cuda.get_device_name(0)\n"
-            "except Exception:\n"
-            "    pass\n"
-            "try:\n"
-            "    import onnxruntime as ort\n"
-            "    info['onnx_providers'] = ort.get_available_providers()\n"
-            "except Exception:\n"
-            "    info['onnx_providers'] = []\n"
-            "print(json.dumps(info))"
-        )
-        try:
-            result = subprocess.run(
-                [str(python), "-c", code],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                lines = result.stdout.strip().splitlines()
-                status["available"] = True
-                try:
-                    info = json.loads(lines[-1])
-                except json.JSONDecodeError:
-                    info = {"version": lines[-1]}
-                status["version"] = str(info.get("version") or "")
-                status["cuda"] = bool(info.get("cuda"))
-                status["device"] = "CUDA" if status["cuda"] else "CPU"
-                status["gpu"] = str(info.get("gpu") or "")
-                providers = list(info.get("onnx_providers") or [])
-                status["onnx_providers"] = providers
-                status["onnx_cuda"] = "CUDAExecutionProvider" in providers
-            else:
-                tail = result.stderr.strip().splitlines()
-                status["error"] = "audio-separator 未安装：" + (
-                    tail[-1] if tail else "导入失败"
-                )
-        except Exception as exc:  # noqa: BLE001
-            status["error"] = f"UVR 运行环境检测失败：{exc}"
+    elif not listing.get("available"):
+        status["error"] = listing.get("error") or "UVR6 命令行不可用"
+    elif device.get("error"):
+        status["error"] = ""
 
     UVR_CACHE["checked_at"] = now
     UVR_CACHE["status"] = status
@@ -948,6 +1312,476 @@ def uvr_stem_for(path: Path) -> tuple[str, str]:
     return "other", "其他"
 
 
+# ---------------------------------------------------------------------------
+# 模型目录（工具页按官方目录动态展示 + 预下载）
+# ---------------------------------------------------------------------------
+
+def _run_json_command(args: list[str], timeout: float = 120.0):
+    """运行命令并从输出里提取第一段合法 JSON。
+
+    pymss 会先打印日志再输出 JSON，这里容忍前缀噪音。
+    子进程强制 UTF-8 输出：Windows 默认控制台编码是 GBK，中文分类会变成乱码。
+    """
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUNBUFFERED"] = "1"
+    try:
+        result = subprocess.run(
+            args,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if result.returncode != 0 or not result.stdout.strip():
+        return None
+    text = _decode_output(result.stdout)
+    starts: list[int] = []
+    stripped = text.lstrip()
+    if stripped[:1] in "[{":
+        starts.append(len(text) - len(stripped))
+    starts.extend(match.start() for match in re.finditer(r"(?m)^[\[{]", text))
+    for start in starts:
+        try:
+            data = json.loads(text[start:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, (list, dict)):
+            return data
+    return None
+
+
+def _decode_output(raw: bytes) -> str:
+    """优先按 UTF-8 解码，失败后按 GB18030 兜底，避免旧环境输出中文乱码。"""
+    for encoding in ("utf-8", "gb18030"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _venv_script(python: Path, name: str) -> Path | None:
+    """返回虚拟环境里的控制台入口脚本（pymss 用）。"""
+    candidate = python.parent / (name + (".exe" if os.name == "nt" else ""))
+    return candidate if candidate.exists() else None
+
+
+def uvr_catalog(force: bool = False) -> list[dict]:
+    """UVR6 的模型目录 + 已装状态。
+
+    数据来自 UVR6 自带的 ``model_catalog.json``（离线可读，不用联网），
+    再用已装列表标记 ``cached``；本项目维护的中文标签按文件名贴回去。
+    """
+    now = time.time()
+    cached = UVR_CATALOG_CACHE["items"]
+    if (
+        not force
+        and cached is not None
+        and now - float(UVR_CATALOG_CACHE["checked_at"]) < MODEL_CATALOG_TTL
+    ):
+        return cached  # type: ignore[return-value]
+
+    models_dir = uvr_paths()[1]
+    installed = installed_models(models_dir)
+    installed_names = {_norm_model(item["name"]) for item in installed}
+
+    curated: dict[str, dict] = {}
+    for spec in UVR_MODELS:
+        curated[_norm_model(spec["id"])] = spec
+
+    def is_cached(entry_names: list[str], filename: str) -> bool:
+        names = {_norm_model(item) for item in entry_names if item}
+        return bool(names & installed_names) or bool(
+            filename and _norm_model(filename) in installed_names
+        )
+
+    items: list[dict] = []
+    seen: set[str] = set()
+    for entry in uvr6.catalog(force=force):
+        name = entry["name"]
+        key = _norm_model(name)
+        if key in seen:
+            continue
+        seen.add(key)
+        filename = entry.get("file") or ""
+        for extra in (entry.get("alias"), filename):
+            if extra:
+                seen.add(_norm_model(extra))
+        spec = curated.get(key) or curated.get(_norm_model(filename))
+        items.append({
+            "id": name,
+            "label": (spec or {}).get("label") or name,
+            "desc": (spec or {}).get("desc", "") or entry.get("model_type", ""),
+            "arch": entry.get("arch", ""),
+            "method": entry.get("method", ""),
+            "alias": entry.get("alias", ""),
+            "group": (spec or {}).get("group") or entry.get("group", "其他"),
+            "stems": [],
+            "target_stem": "",
+            "download_files": [filename] if filename else [],
+            "download": bool((entry.get("download") or {}).get("files")),
+            "size": 0,
+            "cached": is_cached([name, entry.get("alias", "")], filename),
+        })
+
+    # 已装但不在官方目录里的（用户自备权重）也要能选；[needs setup] 的除外
+    for item in installed:
+        key = _norm_model(item["name"])
+        if key in seen:
+            continue
+        seen.add(key)
+        spec = curated.get(key)
+        items.append({
+            "id": item["name"],
+            "label": (spec or {}).get("label") or item["name"],
+            "desc": (spec or {}).get("desc", "") or "本地已装模型",
+            "arch": item.get("arch", ""),
+            "method": item.get("method", ""),
+            "alias": item["name"],
+            "group": (spec or {}).get("group") or "其他",
+            "stems": [],
+            "target_stem": "",
+            "download_files": [],
+            "download": False,
+            "size": 0,
+            "cached": bool(item.get("ready", True)),
+            "needs_setup": not item.get("ready", True),
+        })
+
+    order = {
+        "人声 / 伴奏": 0,
+        "高精度 RoFormer": 1,
+        "多轨 / 分乐器": 2,
+        "降噪 / 去混响": 3,
+        "卡拉 OK / 主唱和声": 4,
+        "人群 / 特殊": 5,
+        "其他": 6,
+    }
+    items.sort(key=lambda item: (order.get(item["group"], 9), not item["cached"], item["label"].lower()))
+    UVR_CATALOG_CACHE["checked_at"] = now
+    UVR_CATALOG_CACHE["items"] = items
+    return items
+
+
+def pymss_paths() -> tuple[Path, Path]:
+    root = BASE_DIR / ".venv-pymss"
+    python_env = os.environ.get("MUSICX_PYMSS_PYTHON")
+    if python_env:
+        python = Path(python_env)
+    else:
+        python = root / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        if not python.exists():
+            runtime = models_registry.runtime_for("pymss")
+            if runtime:
+                python = Path(runtime["path"])
+    models_env = os.environ.get("MUSICX_PYMSS_MODELS")
+    managed_root = models_registry.get_model_root()
+    if models_env:
+        models = Path(models_env)
+    elif managed_root:
+        models = Path(managed_root) / "pymss"
+    else:
+        models = DATA_DIR / "pymss_models"
+    return python, models
+
+
+def _local_model_names(models_dir: Path) -> list[str]:
+    names: list[str] = []
+    if not models_dir.is_dir():
+        return names
+    try:
+        for path in models_dir.rglob("*"):
+            if path.is_file():
+                names.append(path.name.lower())
+    except OSError:
+        pass
+    return names
+
+
+def pymss_catalog(force: bool = False) -> list[dict]:
+    """读取 pymss 官方目录；未安装时退回内置常用模型列表。"""
+    now = time.time()
+    cached = PYMSS_CATALOG_CACHE["items"]
+    if (
+        not force
+        and cached is not None
+        and now - float(PYMSS_CATALOG_CACHE["checked_at"]) < MODEL_CATALOG_TTL
+    ):
+        return cached  # type: ignore[return-value]
+
+    python, models_dir = pymss_paths()
+    entries: list[dict] = []
+    if python.exists():
+        cli = _venv_script(python, "pymss")
+        args = (
+            [str(cli), "list", "--json"]
+            if cli is not None
+            else [str(python), "-m", "pymss.cli", "list", "--json"]
+        )
+        data = _run_json_command(args, timeout=180)
+        if isinstance(data, list):
+            for row in data:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("name") or "")
+                if not name:
+                    continue
+                relpath = str(row.get("relpath") or "")
+                cached = bool(relpath) and (models_dir / relpath).exists()
+                entries.append({
+                    "id": name,
+                    "label": name,
+                    "arch": str(row.get("model_type") or row.get("architecture") or ""),
+                    "group": (
+                        str(row.get("secondary_category_cn") or "")
+                        or str(row.get("primary_category_cn") or "")
+                        or "全部"
+                    ),
+                    "stems": [str(row.get("target_stem"))] if row.get("target_stem") else [],
+                    "size": int(row.get("size_bytes") or 0),
+                    "supported": bool(row.get("supported", True)),
+                    "download_files": [relpath] if relpath else [],
+                    "cached": cached,
+                })
+
+    if not entries:
+        names = _local_model_names(models_dir)
+        for spec in PYMSS_MODELS:
+            needle = spec["id"].lower()
+            entries.append({
+                "id": spec["id"],
+                "label": spec["label"],
+                "arch": "",
+                "group": spec.get("group", "人声 / 伴奏"),
+                "stems": [],
+                "size": 0,
+                "supported": True,
+                "download_files": [],
+                "cached": any(needle in name for name in names),
+            })
+
+    PYMSS_CATALOG_CACHE["checked_at"] = now
+    PYMSS_CATALOG_CACHE["items"] = entries
+    return entries
+
+
+def invalidate_model_catalog(engine: str) -> None:
+    if engine == "uvr":
+        UVR_CATALOG_CACHE["checked_at"] = 0.0
+        UVR_CATALOG_CACHE["items"] = None
+    elif engine == "pymss":
+        PYMSS_CATALOG_CACHE["checked_at"] = 0.0
+        PYMSS_CATALOG_CACHE["items"] = None
+
+
+def pymss_model_info(models_dir: Path, catalog: dict | None = None) -> list[dict]:
+    """把内置常用模型与官方目录合并，返回是否已下载。"""
+    if catalog is None:
+        names = _local_model_names(models_dir)
+    else:
+        names = []
+    items = []
+    for spec in PYMSS_MODELS:
+        entry = (catalog or {}).get(spec["id"], {})
+        if entry:
+            cached = bool(entry.get("cached"))
+        else:
+            needle = spec["id"].lower()
+            cached = any(needle in name for name in names)
+        items.append({
+            "id": spec["id"],
+            "label": spec["label"],
+            "desc": spec.get("desc", ""),
+            "group": spec.get("group", "人声 / 伴奏"),
+            "stems": int(spec.get("stems") or 2),
+            "cached": cached,
+            "reused_from": "",
+            "size": int(entry.get("size") or 0),
+            "supported": bool(entry.get("supported", True)),
+        })
+    return items
+
+
+def check_pymss(force: bool = False) -> dict:
+    """检测 pymss 运行环境，结果缓存两分钟。"""
+    now = time.time()
+    cached = PYMSS_CACHE["status"]
+    if not force and cached is not None and now - float(PYMSS_CACHE["checked_at"]) < 120:
+        return cached  # type: ignore[return-value]
+
+    python, models = pymss_paths()
+    status = {
+        "available": False,
+        "python": str(python),
+        "version": "",
+        "device": "CPU",
+        "cuda": False,
+        "gpu": "",
+        "error": "",
+        "model_dir": str(models),
+        "models": pymss_model_info(models),
+    }
+    if not python.exists():
+        status["error"] = (
+            "PyMSS 为可选引擎，未找到 .venv-pymss；"
+            "安装后可启用 300+ 主流模型（不影响 Demucs / UVR）"
+        )
+    else:
+        code = (
+            "import json, importlib.metadata as m\n"
+            "info = {'version': m.version('pymss'), 'cuda': False, 'gpu': ''}\n"
+            "try:\n"
+            "    import torch\n"
+            "    info['cuda'] = bool(torch.cuda.is_available())\n"
+            "    if info['cuda']:\n"
+            "        info['gpu'] = torch.cuda.get_device_name(0)\n"
+            "except Exception:\n"
+            "    pass\n"
+            "print(json.dumps(info))"
+        )
+        try:
+            result = subprocess.run(
+                [str(python), "-c", code],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            if result.returncode == 0 and result.stdout.strip():
+                lines = result.stdout.strip().splitlines()
+                try:
+                    info = json.loads(lines[-1])
+                except json.JSONDecodeError:
+                    info = {"version": lines[-1]}
+                status["available"] = True
+                status["version"] = str(info.get("version") or "")
+                status["cuda"] = bool(info.get("cuda"))
+                status["device"] = "CUDA" if status["cuda"] else "CPU"
+                status["gpu"] = str(info.get("gpu") or "")
+            else:
+                tail = result.stderr.strip().splitlines()
+                status["error"] = "PyMSS 未安装：" + (
+                    tail[-1] if tail else "导入失败"
+                )
+        except Exception as exc:  # noqa: BLE001
+            status["error"] = f"PyMSS 运行环境检测失败：{exc}"
+
+    PYMSS_CACHE["checked_at"] = now
+    PYMSS_CACHE["status"] = status
+    return status
+
+
+_UVR6_STAGE = (
+    ("loading model", 0.12, "正在加载模型"),
+    ("running inference", 0.42, "正在推理"),
+    ("saving", 0.78, "正在写入音轨"),
+    ("process complete", 0.95, "正在收尾"),
+)
+
+
+def _uvr6_run(
+    task_id: str,
+    *,
+    model: str,
+    source_path: str,
+    output_root: Path,
+    device: str,
+    what: str = "UVR",
+) -> list[Path]:
+    """无头跑一次 UVR6 分离，返回写出的音轨文件。
+
+    用的是 UVR6 自带的 ``UVR_CLI.exe``：它里面已经有 torch / onnxruntime，
+    我们不再为它建虚拟环境，也不再下载权重（模型由 UVR6 的模型库管理）。
+    """
+    exe, models_dir = uvr_paths()
+    if exe is None:
+        raise RuntimeError(
+            "未检测到 UVR6：请先安装 Ultimate Vocal Remover 6，"
+            "或用 MUSICX_UVR6 指向它的安装目录"
+        )
+    display, method, _filename = resolve_uvr_model(model, models_dir)
+    if not uvr_model_installed(display, models_dir):
+        raise RuntimeError(
+            f"UVR6 里还没有模型「{display}」：请打开 UVR6 的 Download Center 装上它"
+            "（装完回到这里重试，模型库是共用的）"
+        )
+    cpu = device != "cuda"
+    source = Path(source_path)
+    if not source.is_absolute():
+        source = source.resolve()
+    args = uvr6.separate_args(
+        method=method,
+        model=display,
+        source=source,
+        output=output_root,
+        models_root=models_dir,
+        cpu=cpu,
+    )
+    env = uvr6.base_env({"CUDA_VISIBLE_DEVICES": "-1"} if cpu else None)
+
+    _set_task(
+        task_id,
+        status="running",
+        message=f"正在用 {display} 分离（{'CPU' if cpu else 'GPU'}）…",
+        progress=0.02,
+    )
+    _append_task_log(task_id, "命令：" + " ".join(args))
+
+    process = subprocess.Popen(
+        args,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        cwd=str(output_root.parent),
+    )
+    _set_task(task_id, process=process)
+    assert process.stdout is not None
+    text_parts: list[str] = []
+    for line in _iter_process_lines(process.stdout):
+        if _task_cancelled(task_id):
+            _terminate_process(process)
+            break
+        text_parts.append(line)
+        low = line.lower()
+        current, total = 1, 1
+        head = re.search(r"file\s+(\d+)\s*/\s*(\d+)", low)
+        if head:
+            current = max(1, int(head.group(1)))
+            total = max(1, int(head.group(2)))
+        for needle, fraction, label in _UVR6_STAGE:
+            if needle in low:
+                overall = ((current - 1) + fraction) / total
+                _set_task(
+                    task_id,
+                    progress=round(min(0.96, overall), 3),
+                    message=f"{what} · {label}（{current}/{total}）",
+                )
+                break
+        if not _is_progress_noise(line):
+            _append_task_log(task_id, line)
+
+    process.wait()
+    if _task_cancelled(task_id):
+        raise TaskCancelled()
+    written = uvr6.parse_written("\n".join(text_parts))
+    files = [path for path in written if path.exists()]
+    if not files:
+        files = sorted(output_root.rglob("*.wav"))
+    if not files:
+        with TASK_LOCK:
+            task = TASKS.get(task_id) or {}
+        tail = str(task.get("log", "")).strip().splitlines()
+        reason = tail[-1] if tail else "UVR6 没有输出音轨"
+        raise RuntimeError(reason)
+    if process.returncode != 0:
+        _append_task_log(task_id, f"UVR6 退出码 {process.returncode}，但已写出 {len(files)} 个文件")
+    return files
+
+
 def _uvr_worker(
     task_id: str,
     clip: sqlite3.Row,
@@ -959,106 +1793,19 @@ def _uvr_worker(
 ) -> None:
     output_root: Path | None = None
     try:
-        python, models_dir, runner = uvr_paths()
         output_root = EXPORT_DIR / "separate" / task_id
         output_root.mkdir(parents=True, exist_ok=True)
-        # 项目模型目录里没有这个模型时，复用索引里找到的已有副本
-        reuse = None if (models_dir / model).exists() else models_registry.uvr_dir(model)
-        if reuse and Path(reuse).is_dir():
-            models_dir = Path(reuse)
-        models_dir.mkdir(parents=True, exist_ok=True)
-
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["TORCH_HOME"] = str(models_dir)
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUTF8"] = "1"
-        env["NO_COLOR"] = "1"
-        # 用户选 CPU 时彻底隐藏 GPU，避免 audio-separator 自动选中 CUDA
-        if device != "cuda":
-            env["CUDA_VISIBLE_DEVICES"] = "-1"
-        # 避免外部环境变量把模型目录重定向到临时目录，导致每次重新下载
-        env.pop("AUDIO_SEPARATOR_MODEL_DIR", None)
-
-        args = [
-            str(python), str(runner),
-            "--model", model,
-            "--input", asset["path"],
-            "--output", str(output_root),
-            "--models", str(models_dir),
-            "--device", "cuda" if device == "cuda" else "cpu",
-        ]
         if _task_cancelled(task_id):
             _finish_cancelled(task_id, output_root)
             return
-        cached = (models_dir / model).exists()
-        _set_task(
+        files = _uvr6_run(
             task_id,
-            status="running",
-            message=(
-                "正在加载 UVR 模型（本地缓存，"
-                + ("GPU" if device == "cuda" else "CPU")
-                + "）…"
-                if cached
-                else "首次使用，正在下载 UVR 模型…"
-            ),
+            model=model,
+            source_path=asset["path"],
+            output_root=output_root,
+            device=device,
+            what="UVR",
         )
-
-        process = subprocess.Popen(
-            args,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        _set_task(task_id, process=process)
-        assert process.stdout is not None
-        outputs: list[str] = []
-        for line in _iter_process_lines(process.stdout):
-            if _task_cancelled(task_id):
-                _terminate_process(process)
-                break
-            if line.startswith("RESULT:"):
-                try:
-                    outputs = json.loads(line[len("RESULT:"):])
-                except json.JSONDecodeError:
-                    outputs = []
-                continue
-            low = line.lower()
-            match = re.search(r"(\d{1,3})%", line)
-            if match:
-                pct = min(99, int(match.group(1)))
-                if "download" in low or "fetch" in low:
-                    label = "正在下载 UVR 模型"
-                elif "separat" in low or "process" in low or "infer" in low:
-                    label = "正在分离音轨"
-                else:
-                    label = "UVR 处理中"
-                _set_task(
-                    task_id,
-                    progress=min(0.97, pct / 100.0),
-                    message=f"{label} · {pct}%",
-                )
-            elif "separat" in low and not _is_progress_noise(line):
-                _set_task(task_id, message="正在分离音轨…")
-            if not _is_progress_noise(line):
-                _append_task_log(task_id, line)
-
-        process.wait()
-        if _task_cancelled(task_id):
-            _finish_cancelled(task_id, output_root)
-            return
-        if process.returncode != 0:
-            with TASK_LOCK:
-                task = TASKS.get(task_id) or {}
-            tail = str(task.get("log", "")).strip().splitlines()
-            raise RuntimeError(tail[-1] if tail else "audio-separator 执行失败")
-
-        files = [Path(item) for item in outputs if Path(item).exists()]
-        if not files:
-            files = sorted(output_root.rglob("*.wav"))
-        if not files:
-            raise RuntimeError("UVR 没有生成音轨")
-
         found: list[tuple[str, str, Path]] = []
         used: set[str] = set()
         for path in files:
@@ -1081,69 +1828,63 @@ def _uvr_worker(
         SEPARATE_LOCK.release()
 
 
-def _vocal_split_find_files(output_root: Path) -> tuple[Path | None, Path | None]:
-    """从 karaoke 模型输出里找出主唱与和声文件。"""
-    lead = None
-    backing = None
-    for path in sorted(output_root.rglob("*.wav")):
-        name = path.name.lower()
-        # audio-separator 的输出名形如 xxx_(Vocals)_模型名.wav
-        if "(vocals)" in name:
-            lead = lead or path
-        elif "(instrumental)" in name:
-            backing = backing or path
-    return lead, backing
-
-
-def _vocal_split_worker(
+def _pymss_worker(
     task_id: str,
-    clip_id: str,
-    remix_id: str | None,
-    vocals_asset: sqlite3.Row,
+    clip: sqlite3.Row,
+    asset: sqlite3.Row,
     model: str,
+    mode: str,
+    place: bool,
     device: str = "cpu",
 ) -> None:
-    """第二段分离：把人声 stem 拆成主唱 / 和声，并写回或新建再平衡。"""
     output_root: Path | None = None
     try:
-        python, models_dir, runner = uvr_paths()
-        output_root = EXPORT_DIR / "vocal_split" / task_id
+        python, models_dir = pymss_paths()
+        output_root = EXPORT_DIR / "separate" / task_id
         output_root.mkdir(parents=True, exist_ok=True)
-        # 主唱 / 和声模型同样优先复用本地已有副本
-        reuse = None if (models_dir / model).exists() else models_registry.uvr_dir(model)
-        if reuse and Path(reuse).is_dir():
-            models_dir = Path(reuse)
         models_dir.mkdir(parents=True, exist_ok=True)
 
         env = os.environ.copy()
         env["PYTHONUNBUFFERED"] = "1"
-        env["TORCH_HOME"] = str(models_dir)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUTF8"] = "1"
         env["NO_COLOR"] = "1"
+        env["PYMSS_MODEL_DIR"] = str(models_dir)
         if device != "cuda":
             env["CUDA_VISIBLE_DEVICES"] = "-1"
-        env.pop("AUDIO_SEPARATOR_MODEL_DIR", None)
 
-        args = [
-            str(python), str(runner),
-            "--model", model,
-            "--input", vocals_asset["path"],
-            "--output", str(output_root),
-            "--models", str(models_dir),
-            "--device", "cuda" if device == "cuda" else "cpu",
+        cli = _venv_script(python, "pymss")
+        prefix = [str(cli)] if cli is not None else [str(python), "-m", "pymss.cli"]
+        args = prefix + [
+            "--model-dir",
+            str(models_dir),
+            "infer",
+            model,
+            "-i",
+            str(asset["path"]),
+            "-o",
+            str(output_root),
+            "--save-as-folder",
+            "--device",
+            "cuda" if device == "cuda" else "cpu",
+            "--format",
+            "wav",
         ]
         if _task_cancelled(task_id):
             _finish_cancelled(task_id, output_root)
             return
-        cached = (models_dir / model).exists()
+        cached = any(
+            model.lower() in name for name in _local_model_names(models_dir)
+        )
         _set_task(
             task_id,
             status="running",
             message=(
-                "正在加载主唱 / 和声模型（本地缓存）…"
+                "正在加载 PyMSS 模型（本地缓存，"
+                + ("GPU" if device == "cuda" else "CPU")
+                + "）…"
                 if cached
-                else "首次使用，正在下载主唱 / 和声模型…"
+                else "首次使用，正在下载 PyMSS 模型…"
             ),
         )
 
@@ -1164,20 +1905,23 @@ def _vocal_split_worker(
             if match:
                 pct = min(99, int(match.group(1)))
                 if "download" in low or "fetch" in low:
-                    label = "正在下载主唱 / 和声模型"
-                elif "separat" in low or "process" in low or "infer" in low:
-                    label = "正在拆分主唱 / 和声"
+                    label = "正在下载 PyMSS 模型"
+                elif "separat" in low or "infer" in low or "process" in low:
+                    label = "正在分离音轨"
                 else:
-                    label = "UVR 处理中"
+                    label = "PyMSS 处理中"
                 _set_task(
                     task_id,
-                    progress=min(0.95, pct / 100.0),
+                    progress=min(0.97, pct / 100.0),
                     message=f"{label} · {pct}%",
                 )
+            elif "load" in low and "model" in low and not _is_progress_noise(line):
+                _set_task(task_id, message="正在加载模型…")
             elif "separat" in low and not _is_progress_noise(line):
-                _set_task(task_id, message="正在拆分主唱 / 和声…")
+                _set_task(task_id, message="正在分离音轨…")
             if not _is_progress_noise(line):
                 _append_task_log(task_id, line)
+
         process.wait()
         if _task_cancelled(task_id):
             _finish_cancelled(task_id, output_root)
@@ -1186,8 +1930,72 @@ def _vocal_split_worker(
             with TASK_LOCK:
                 task = TASKS.get(task_id) or {}
             tail = str(task.get("log", "")).strip().splitlines()
-            raise RuntimeError(tail[-1] if tail else "主唱/和声拆分失败")
+            raise RuntimeError(tail[-1] if tail else "PyMSS 执行失败")
 
+        files = sorted(output_root.rglob("*.wav"))
+        if not files:
+            raise RuntimeError("PyMSS 没有生成音轨")
+
+        found: list[tuple[str, str, Path]] = []
+        used: set[str] = set()
+        for path in files:
+            stem, label = uvr_stem_for(path)
+            if stem in used:
+                stem = f"{stem}_{len(found) + 1}"
+            used.add(stem)
+            found.append((stem, label, path))
+
+        _finish_separation(task_id, clip, asset, found, mode, place, "pymss", model)
+    except TaskCancelled:
+        _finish_cancelled(task_id, output_root)
+    except Exception as exc:  # noqa: BLE001
+        if _task_cancelled(task_id):
+            _finish_cancelled(task_id, output_root)
+        else:
+            _set_task(task_id, status="error", message=str(exc)[:400])
+    finally:
+        _set_task(task_id, process=None)
+        SEPARATE_LOCK.release()
+
+
+def _vocal_split_find_files(output_root: Path) -> tuple[Path | None, Path | None]:
+    """从 karaoke 模型输出里找出主唱与和声文件。"""
+    lead = None
+    backing = None
+    for path in sorted(output_root.rglob("*.wav")):
+        name = path.name.lower()
+        # UVR6 的输出名形如 1_歌名_(Vocals).wav
+        if "(vocals)" in name:
+            lead = lead or path
+        elif "(instrumental)" in name:
+            backing = backing or path
+    return lead, backing
+
+
+def _vocal_split_worker(
+    task_id: str,
+    clip_id: str,
+    remix_id: str | None,
+    vocals_asset: sqlite3.Row,
+    model: str,
+    device: str = "cpu",
+) -> None:
+    """第二段分离：把人声 stem 拆成主唱 / 和声，并写回或新建再平衡。"""
+    output_root: Path | None = None
+    try:
+        output_root = EXPORT_DIR / "vocal_split" / task_id
+        output_root.mkdir(parents=True, exist_ok=True)
+        if _task_cancelled(task_id):
+            _finish_cancelled(task_id, output_root)
+            return
+        _uvr6_run(
+            task_id,
+            model=model,
+            source_path=vocals_asset["path"],
+            output_root=output_root,
+            device=device,
+            what="主唱 / 和声",
+        )
         lead_path, backing_path = _vocal_split_find_files(output_root)
         if lead_path is None or backing_path is None:
             raise RuntimeError("模型没有同时输出主唱与和声")

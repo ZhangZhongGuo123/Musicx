@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import sqlite3
@@ -25,21 +26,11 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, Response, abort, g, jsonify, request, send_file, send_from_directory
+from flask import Flask, Response, abort, g, jsonify, redirect, request, send_file, send_from_directory
 from werkzeug.exceptions import HTTPException
 
-import audio
-import db
-import effects
-import history
-import media
-import models_registry
-import processing
-import render
-import separation
-import tasks
-import waveform_cache
-from audio import (
+from musicx.audio import effects, processing, render, waveform_cache
+from musicx.audio.audio import (
     AUDIO_SPEC,
     envelope_expression,
     envelope_json,
@@ -47,61 +38,21 @@ from audio import (
     parse_track_eq,
     split_envelope,
 )
-from effects import OPERATIONS
-from history import (
-    HISTORY_LIMIT,
-    _history,
-    capture_snapshot,
-    push_history,
-    restore_snapshot,
-)
-from media import (
-    add_asset,
-    delete_asset_if_unused,
-    delete_spectra,
-    safe_file_stem,
-    serialize_asset,
-    serialize_clip,
-)
-from render import EXPORT_BITRATES, EXPORT_FORMATS, EXPORT_SAMPLE_RATES, format_command
-from separation import (
-    DEMUCS_MODELS,
-    UVR_MODELS,
-    VOCAL_SPLIT_MODELS,
-    _cached_separation_result,
-    _separation_worker,
-    _uvr_worker,
-    _vocal_split_worker,
-    check_demucs,
-    check_uvr,
-    load_separation,
-    remix_args,
-    serialize_remix,
-)
-from processing import (
+from musicx.audio.effects import OPERATIONS
+from musicx.audio.processing import (
     _batch_process_worker,
     _fft,
     measure_lufs,
     process_args,
     process_clip_chain,
 )
-from tasks import (
-    EXPORT_LOCK,
-    SEPARATE_LOCK,
-    TASKS,
-    TASK_LOCK,
-    TaskCancelled,
-    _append_task_log,
-    _cancel_task_async,
-    _finish_cancelled,
-    _is_progress_noise,
-    _iter_process_lines,
-    _new_task,
-    _set_task,
-    _task_cancelled,
-    _terminate_process,
+from musicx.audio.render import (
+    EXPORT_BITRATES,
+    EXPORT_FORMATS,
+    EXPORT_SAMPLE_RATES,
+    format_command,
 )
-from waveform_cache import (
+from musicx.audio.waveform_cache import (
     WAVE_VERSION,
     asset_peak_gain,
     bucket_peaks,
@@ -117,7 +68,42 @@ from waveform_cache import (
     wave_paths,
     write_peak_cache,
 )
-from lyrics import (
+from musicx.core import db, history, media
+from musicx.core.history import (
+    HISTORY_LIMIT,
+    _history,
+    capture_snapshot,
+    push_history,
+    restore_snapshot,
+)
+from musicx.core.media import (
+    add_asset,
+    delete_asset_if_unused,
+    delete_spectra,
+    safe_file_stem,
+    serialize_asset,
+    serialize_clip,
+)
+from musicx.core.tasks import (
+    EXPORT_LOCK,
+    FEATURE_LOCK,
+    MODEL_LOCK,
+    SEPARATE_LOCK,
+    TASKS,
+    TASK_LOCK,
+    TaskCancelled,
+    _append_task_log,
+    _cancel_task_async,
+    _finish_cancelled,
+    _is_progress_noise,
+    _iter_process_lines,
+    _new_task,
+    _set_task,
+    _task_cancelled,
+    _terminate_process,
+)
+from musicx.features import analysis, denoise, downloader, mastering, transcribe
+from musicx.lyrics.lyrics import (
     LYRIC_FORMATS,
     decode_lyric_bytes,
     default_lyric_lane,
@@ -129,6 +115,33 @@ from lyrics import (
     split_lyric_lanes,
     _lyrics_filename,
 )
+from musicx.separation import models_registry, separation
+from musicx.separation.separation import (
+    DEMUCS_MODELS,
+    PYMSS_MODELS,
+    UVR_MODELS,
+    VOCAL_SPLIT_MODELS,
+    _cached_separation_result,
+    _pymss_worker,
+    _separation_worker,
+    _uvr_worker,
+    _vocal_split_worker,
+    check_demucs,
+    check_pymss,
+    check_uvr,
+    invalidate_model_catalog,
+    load_separation,
+    pymss_catalog,
+    pymss_paths,
+    remix_args,
+    serialize_remix,
+    uvr_catalog,
+)
+from musicx.tools import catalog as tools_catalog
+from musicx.tools import gpu as tools_gpu
+from musicx.tools import installers as tool_installers
+from musicx.tools import runtime as tools_runtime
+from musicx.tools import uvr6 as tools_uvr6
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -205,7 +218,7 @@ app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 @app.after_request
 def disable_frontend_cache(response):
     """前端资源每次重新校验，避免改完代码后浏览器还在用旧版。"""
-    if request.path in ("/", "/setup") or request.path.startswith("/static/"):
+    if request.path in ("/", "/setup", "/tools") or request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers.pop("Expires", None)
     return response
@@ -568,6 +581,7 @@ def prepare_history():
         or (path.startswith("/api/tracks/") and path.endswith("/move"))
         or (path.startswith("/api/tracks/") and path.endswith("/duplicate"))
         or (path == "/api/assets" and request.method == "POST")
+        or path == "/api/assets/from-url"
         or (path.startswith("/api/assets/") and request.method == "DELETE")
         or (path.startswith("/api/remixes/") and request.method == "PATCH")
         or path.endswith("/cleanup-tracks")
@@ -812,14 +826,573 @@ def json_error(message: str, status: int = 400):
     return jsonify({"error": message}), status
 
 
+SETUP_STATE_KEY = "setup_state"
+SETUP_INSTALL_LOCK = threading.Lock()
+
+
+def _tool_summary(tool_id: str, status: dict) -> dict:
+    """把各引擎的检测结果压成工具页需要的轻量状态。"""
+    if tool_id == "ffmpeg":
+        return {
+            "available": bool(status.get("available")),
+            "version": status.get("version", ""),
+            "path": shutil.which(FFMPEG) or FFMPEG,
+            "error": status.get("error", ""),
+        }
+    if tool_id == "rubberband":
+        return {
+            "available": bool(status.get("available")),
+            "version": "",
+            "path": "FFmpeg filter",
+            "error": "" if status.get("available") else "当前 FFmpeg 构建未包含 rubberband",
+        }
+    models = status.get("models") or []
+    cuda = bool(status.get("cuda") or status.get("onnx_cuda"))
+    gpu_name = status.get("gpu", "")
+    if cuda and not gpu_name:
+        gpu_name = tools_gpu.detect_gpu().get("name", "")
+    return {
+        "available": bool(status.get("available")),
+        "version": status.get("version", ""),
+        "device": status.get("device", ""),
+        "cuda": cuda,
+        "gpu": gpu_name,
+        "runtime": status.get("runtime") or ("GPU" if cuda else "CPU"),
+        "path": status.get("python", ""),
+        "error": status.get("error", ""),
+        "models_total": len(models),
+        "models_cached": sum(1 for item in models if item.get("cached")),
+    }
+
+
+def tool_statuses(force: bool = False) -> dict:
+    statuses = {
+        "ffmpeg": check_ffmpeg(force=force),
+        "rubberband": {"available": has_filter("rubberband")},
+        "demucs": check_demucs(force=force),
+        "uvr": check_uvr(force=force),
+        "pymss": check_pymss(force=force),
+    }
+    for tool_id in ("deepfilter", "matchering", "whisper", "librosa", "ytdlp"):
+        statuses[tool_id] = tools_runtime.check_tool(tool_id, force=force)
+    return statuses
+
+
+def load_setup_state() -> dict:
+    state = {
+        "done": False,
+        "skipped": False,
+        "profile": "",
+        "engine": "",
+        "model_root": models_registry.get_model_root(),
+        "completed_at": "",
+    }
+    row = query_one(
+        "SELECT value FROM app_state WHERE key = ?", (SETUP_STATE_KEY,)
+    )
+    if row is not None:
+        try:
+            saved = json.loads(row["value"])
+            if isinstance(saved, dict):
+                state.update(saved)
+        except (TypeError, ValueError):
+            pass
+    state["model_root"] = models_registry.get_model_root() or state.get("model_root", "")
+    return state
+
+
+def save_setup_state(state: dict) -> None:
+    execute(
+        "INSERT OR REPLACE INTO app_state(key, value) VALUES(?, ?)",
+        (SETUP_STATE_KEY, json.dumps(state, ensure_ascii=False)),
+    )
+
+
+def setup_completed() -> bool:
+    return bool(load_setup_state().get("done"))
+
+
+def setup_environment() -> dict:
+    disk = shutil.disk_usage(DATA_DIR)
+    try:
+        from importlib.metadata import version as package_version
+
+        dependencies = {
+            "flask": package_version("flask"),
+            "numpy": package_version("numpy"),
+        }
+    except Exception:  # noqa: BLE001
+        dependencies = {}
+    return {
+        "python": {
+            "version": platform.python_version(),
+            "executable": sys.executable,
+            "ok": sys.version_info >= (3, 10),
+        },
+        "dependencies": dependencies,
+        "paths": {
+            "base": str(BASE_DIR),
+            "data": str(DATA_DIR),
+            "export": str(EXPORT_DIR),
+        },
+        "disk": {"free": disk.free, "total": disk.total},
+    }
+
+
+def _setup_python(venv: Path) -> Path:
+    return venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+
+def _find_setup_python() -> Path:
+    """优先用 Python 3.10-3.12 创建可选引擎环境，torch 轮子更完整。"""
+    override = os.environ.get("MUSICX_SETUP_PYTHON")
+    if override and Path(override).exists():
+        return Path(override)
+    launcher = shutil.which("py")
+    if launcher:
+        for version in ("3.12", "3.11", "3.10"):
+            try:
+                result = subprocess.run(
+                    [launcher, f"-{version}", "-c", "import sys;print(sys.executable)"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=10,
+                )
+            except Exception:  # noqa: BLE001
+                continue
+            lines = result.stdout.strip().splitlines()
+            path = lines[-1] if lines else ""
+            if result.returncode == 0 and path and Path(path).exists():
+                return Path(path)
+    return Path(sys.executable)
+
+
+def _setup_env() -> dict:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env["NO_COLOR"] = "1"
+    # 让 uv 把缓存放在项目所在盘，装第二个环境时用硬链接而不是复制
+    env["UV_CACHE_DIR"] = str(tools_runtime.uv_cache_dir())
+    env.setdefault("UV_LINK_MODE", "hardlink")
+    return env
+
+
+def _run_setup_command(task_id: str, args: list[str]) -> int:
+    """运行安装命令，把输出实时写进任务日志，支持取消。"""
+    process = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        env=_setup_env(),
+    )
+    _set_task(task_id, process=process)
+    assert process.stdout is not None
+    try:
+        for line in _iter_process_lines(process.stdout):
+            if _task_cancelled(task_id):
+                _terminate_process(process)
+                break
+            _append_task_log(task_id, line)
+        process.wait()
+    finally:
+        _set_task(task_id, process=None)
+    return process.returncode
+
+
+def _setup_stage(task_id: str, message: str, progress: float) -> None:
+    _set_task(task_id, status="running", message=message, progress=progress)
+
+
+def _install_demucs(task_id: str) -> None:
+    venv = BASE_DIR / ".venv-demucs"
+    python = _setup_python(venv)
+    if not python.exists():
+        _setup_stage(task_id, "正在创建 Demucs 运行环境…", 0.05)
+        base_python = _find_setup_python()
+        if base_python == Path(sys.executable) and sys.version_info >= (3, 13):
+            _append_task_log(
+                task_id,
+                "提示：当前 Python 版本较高，torch 可能没有对应轮子；"
+                "如安装失败，请安装 Python 3.11/3.12 后重试。",
+            )
+        if _run_setup_command(task_id, tools_runtime.venv_command(base_python, venv)) != 0:
+            raise RuntimeError("创建 Demucs 虚拟环境失败")
+        python = _setup_python(venv)
+    if not python.exists():
+        raise RuntimeError("找不到新建的 Python 解释器")
+
+    _setup_stage(task_id, "正在准备 pip…", 0.15)
+    if (bootstrap := tools_runtime.pip_bootstrap_command(python)) and _run_setup_command(task_id, bootstrap) != 0:
+        raise RuntimeError("升级 pip 失败")
+
+    gpu_info = tools_gpu.detect_gpu()
+    accelerator = "CUDA" if gpu_info.get("cuda") else "CPU"
+    _append_task_log(
+        task_id,
+        f"检测到显卡：{gpu_info.get('name') or '未识别'} · 安装 {accelerator} 版 PyTorch",
+    )
+    _setup_stage(task_id, f"正在安装 {accelerator} 版 PyTorch…", 0.25)
+    plan = tool_installers.torch_install_plan(python, ["torch", "torchaudio"], gpu_info)
+    if plan["action"] == "skip":
+        _append_task_log(task_id, f"PyTorch 已是 {accelerator} 运行时，跳过重复安装")
+    elif _run_setup_command(task_id, plan["args"]) != 0:
+        raise RuntimeError(f"安装 {accelerator} 版 PyTorch 失败")
+
+    _setup_stage(task_id, "正在安装 Demucs（首次下载较大，请稍候）…", 0.4)
+    if _run_setup_command(task_id, tools_runtime.pip_install_command(python, ["demucs"])) != 0:
+        raise RuntimeError("安装 Demucs 失败")
+
+    _setup_stage(task_id, "正在检测 Demucs…", 0.95)
+    models_registry.discover(deep=False, budget_seconds=4)
+    status = check_demucs(force=True)
+    if not status.get("available"):
+        raise RuntimeError(status.get("error") or "Demucs 安装后仍不可用")
+    _set_task(task_id, result={"component": "demucs", "status": status})
+
+
+def _install_uvr(task_id: str) -> None:
+    """UVR6 是整包应用，这里只做检测与引导，不再自建虚拟环境。
+
+    之前每装一个引擎就要复制一份 PyTorch（.venv-uvr 约 5 GB），UVR6 自带
+    torch / onnxruntime，直接驱动它的 UVR_CLI.exe 就够了。
+    """
+    _setup_stage(task_id, "正在检测 UVR6…", 0.1)
+    status = check_uvr(force=True)
+    if status.get("available"):
+        _append_task_log(
+            task_id,
+            f"UVR6 {status.get('version') or ''} 已就绪 · 模型库 {status.get('models_dir')}"
+            f"（来源：{status.get('models_source')}）",
+        )
+        _set_task(task_id, result={"component": "uvr", "status": status})
+        return
+
+    _append_task_log(
+        task_id,
+        "未找到 UVR6。请安装 Ultimate Vocal Remover 6（自带 cli 与 gui）到默认位置，"
+        "或用环境变量 MUSICX_UVR6 指向 UVR_CLI.exe 所在目录，然后重新检测。",
+    )
+    # 已经装了但只是没找到/路径不对时，直接把 GUI 拉起来，让用户在里面装模型
+    if tools_uvr6.root() is not None:
+        tools_uvr6.open_gui()
+        _append_task_log(task_id, "已尝试打开 UVR6 图形界面。")
+    raise RuntimeError(
+        "未检测到 UVR6：装好 Ultimate Vocal Remover 6 后点“重新检测”即可，"
+        "Musicx 会复用它自带的 torch 与模型库"
+    )
+
+
+def _install_pymss(task_id: str) -> None:
+    venv = BASE_DIR / ".venv-pymss"
+    python = _setup_python(venv)
+    if not python.exists():
+        _setup_stage(task_id, "正在创建 PyMSS 运行环境…", 0.05)
+        base_python = _find_setup_python()
+        try:
+            probe = subprocess.run(
+                [str(base_python), "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+            )
+            version = probe.stdout.strip().splitlines()[-1] if probe.stdout.strip() else ""
+        except Exception:  # noqa: BLE001
+            version = ""
+        if version and tuple(int(part) for part in version.split(".")) < (3, 11):
+            raise RuntimeError(
+                f"PyMSS 需要 Python 3.11 及以上，当前基础解释器为 {version}；"
+                "请安装 Python 3.11/3.12 后重试"
+            )
+        if _run_setup_command(task_id, tools_runtime.venv_command(base_python, venv)) != 0:
+            raise RuntimeError("创建 PyMSS 虚拟环境失败")
+        python = _setup_python(venv)
+    if not python.exists():
+        raise RuntimeError("找不到新建的 Python 解释器")
+
+    _setup_stage(task_id, "正在准备 pip…", 0.15)
+    if (bootstrap := tools_runtime.pip_bootstrap_command(python)) and _run_setup_command(task_id, bootstrap) != 0:
+        raise RuntimeError("升级 pip 失败")
+
+    gpu_info = tools_gpu.detect_gpu()
+    accelerator = "CUDA" if gpu_info.get("cuda") else "CPU"
+    _append_task_log(
+        task_id,
+        f"检测到显卡：{gpu_info.get('name') or '未识别'} · 安装 {accelerator} 版 PyTorch",
+    )
+    _setup_stage(task_id, f"正在安装 {accelerator} 版 PyTorch…", 0.25)
+    plan = tool_installers.torch_install_plan(python, ["torch", "torchvision"], gpu_info)
+    if plan["action"] == "skip":
+        _append_task_log(task_id, f"PyTorch 已是 {accelerator} 运行时，跳过重复安装")
+    elif _run_setup_command(task_id, plan["args"]) != 0:
+        raise RuntimeError(f"安装 {accelerator} 版 PyTorch 失败")
+
+    _setup_stage(task_id, "正在安装 PyMSS（首次下载较大）…", 0.45)
+    if _run_setup_command(task_id, tools_runtime.pip_install_command(python, ["pymss"])) != 0:
+        raise RuntimeError("安装 PyMSS 失败")
+
+    _setup_stage(task_id, "正在检测 PyMSS…", 0.95)
+    status = check_pymss(force=True)
+    if not status.get("available"):
+        raise RuntimeError(status.get("error") or "PyMSS 安装后仍不可用")
+    _set_task(task_id, result={"component": "pymss", "status": status})
+
+
+def _install_feature_tool(task_id: str, tool_id: str) -> None:
+    """用独立虚拟环境安装 AI 工具（降噪 / 母带 / 识别 / 导入 / 分析）。"""
+    base_python = _find_setup_python()
+    if base_python == Path(sys.executable) and sys.version_info >= (3, 13):
+        _append_task_log(
+            task_id,
+            "提示：当前基础 Python 版本较高，部分 AI 依赖可能没有对应轮子；"
+            "如安装失败，请安装 Python 3.11/3.12 后重试。",
+        )
+    tool_installers.install_pip_tool(
+        task_id,
+        tool_id,
+        base_python=base_python,
+        run_command=_run_setup_command,
+        stage=_setup_stage,
+        log=_append_task_log,
+    )
+    _set_task(
+        task_id,
+        result={
+            "component": tool_id,
+            "status": tools_runtime.check_tool(tool_id, force=True),
+        },
+    )
+
+
+def _refresh_windows_path() -> None:
+    """winget 安装后刷新当前进程 PATH，避免必须重启应用。"""
+    if os.name != "nt":
+        return
+    parts = os.environ.get("PATH", "").split(os.pathsep)
+    try:
+        import winreg
+
+        locations = (
+            (winreg.HKEY_CURRENT_USER, "Environment"),
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        )
+        for hive, subkey in locations:
+            try:
+                with winreg.OpenKey(hive, subkey) as key:
+                    try:
+                        value = str(winreg.QueryValueEx(key, "Path")[0])
+                    except OSError:
+                        value = ""
+                    if value:
+                        parts.extend(os.path.expandvars(value).split(os.pathsep))
+            except OSError:
+                continue
+    except ImportError:
+        pass
+
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        package_root = Path(local) / "Microsoft" / "WinGet" / "Packages"
+        try:
+            for ffmpeg in package_root.glob("Gyan.FFmpeg*/**/bin/ffmpeg.exe"):
+                parts.append(str(ffmpeg.parent))
+                break
+        except OSError:
+            pass
+
+    seen: set[str] = set()
+    merged: list[str] = []
+    for part in parts:
+        part = part.strip()
+        if not part:
+            continue
+        key = part.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(part)
+    os.environ["PATH"] = os.pathsep.join(merged)
+
+
+def _install_ffmpeg(task_id: str) -> None:
+    winget = shutil.which("winget")
+    if not winget:
+        raise RuntimeError("未找到 winget，请手动安装 FFmpeg：winget install Gyan.FFmpeg")
+    _setup_stage(task_id, "正在通过 winget 安装 FFmpeg…", 0.2)
+    code = _run_setup_command(
+        task_id,
+        [
+            winget,
+            "install",
+            "--id",
+            "Gyan.FFmpeg",
+            "-e",
+            "--accept-source-agreements",
+            "--accept-package-agreements",
+        ],
+    )
+    if code != 0:
+        raise RuntimeError("winget 安装 FFmpeg 失败")
+    _setup_stage(task_id, "正在刷新环境并检测 FFmpeg…", 0.9)
+    _refresh_windows_path()
+    FFMPEG_CACHE["checked_at"] = 0.0
+    FFMPEG_CACHE["status"] = None
+    status = check_ffmpeg(force=True)
+    if not status.get("available"):
+        raise RuntimeError("FFmpeg 已安装但当前进程仍未找到，请重启 Musicx")
+    _set_task(task_id, result={"component": "ffmpeg", "status": status})
+
+
+def _setup_install_worker(task_id: str, component: str) -> None:
+    try:
+        _set_task(task_id, status="running", message="正在准备…", progress=0.02)
+        if component == "demucs":
+            _install_demucs(task_id)
+        elif component == "uvr":
+            _install_uvr(task_id)
+        elif component == "pymss":
+            _install_pymss(task_id)
+        elif component == "ffmpeg":
+            _install_ffmpeg(task_id)
+        elif (tools_catalog.tool(component) or {}).get("pip"):
+            _install_feature_tool(task_id, component)
+        else:
+            raise RuntimeError("不支持的安装组件")
+        if _task_cancelled(task_id):
+            _set_task(task_id, status="cancelled", message="已取消", process=None)
+            return
+        _set_task(task_id, status="done", message="安装完成", progress=1.0)
+    except Exception as exc:  # noqa: BLE001
+        if _task_cancelled(task_id):
+            _set_task(task_id, status="cancelled", message="已取消", process=None)
+        else:
+            _set_task(task_id, status="error", message=str(exc)[:400], process=None)
+    finally:
+        SETUP_INSTALL_LOCK.release()
+
+
 @app.get("/")
 def index():
+    if not setup_completed():
+        return redirect("/setup")
     return send_from_directory(app.static_folder, "index.html")
 
 
 @app.get("/setup")
 def setup_page():
     return send_from_directory(app.static_folder, "setup.html")
+
+
+@app.get("/tools")
+def tools_page():
+    """工具与模型下载页：首次配置和日常使用都可以进入。"""
+    return send_from_directory(app.static_folder, "tools.html")
+
+
+@app.get("/api/setup/state")
+def api_setup_state():
+    state = load_setup_state()
+    return jsonify({**state, "done": setup_completed(), "environment": setup_environment()})
+
+
+@app.post("/api/setup/complete")
+def api_setup_complete():
+    data = request.get_json(silent=True) or {}
+    model_root = str(data.get("model_root") or "").strip()
+    if model_root:
+        try:
+            models_registry.set_model_root(model_root)
+        except OSError as exc:
+            return json_error(f"模型目录不可用：{exc}")
+
+    state = load_setup_state()
+    state.update({
+        "done": True,
+        "skipped": bool(data.get("skipped")),
+        "profile": str(data.get("profile") or state.get("profile") or ""),
+        "engine": str(data.get("engine") or state.get("engine") or ""),
+        "model_root": models_registry.get_model_root(),
+        "completed_at": now_iso(),
+    })
+    save_setup_state(state)
+    return jsonify(state)
+
+
+@app.post("/api/setup/reset")
+def api_setup_reset():
+    execute("DELETE FROM app_state WHERE key = ?", (SETUP_STATE_KEY,))
+    return jsonify({"ok": True})
+
+
+@app.post("/api/setup/install")
+def api_setup_install():
+    data = request.get_json(silent=True) or {}
+    component = str(data.get("component") or "").lower()
+    if component not in {"demucs", "uvr", "pymss", "ffmpeg"}:
+        return json_error("不支持的安装组件")
+    if not SETUP_INSTALL_LOCK.acquire(blocking=False):
+        return json_error("已有安装任务正在进行", 409)
+    try:
+        task_id = _new_task(f"准备安装 {component}")
+        thread = threading.Thread(
+            target=_setup_install_worker,
+            args=(task_id, component),
+            daemon=True,
+        )
+        thread.start()
+    except Exception as exc:  # noqa: BLE001
+        SETUP_INSTALL_LOCK.release()
+        return json_error(f"无法启动安装任务：{exc}", 500)
+    return jsonify({"task_id": task_id}), 202
+
+
+@app.get("/api/tools")
+def api_tools():
+    """工具页数据：工具目录 + 每个工具的本机状态。"""
+    force = request.args.get("force", "") in {"1", "true", "yes"}
+    statuses = tool_statuses(force=force)
+    items = []
+    for spec in tools_catalog.catalog():
+        item = dict(spec)
+        item["status"] = _tool_summary(spec["id"], statuses.get(spec["id"], {}))
+        items.append(item)
+    return jsonify({
+        "tools": items,
+        "categories": tools_catalog.CATEGORIES,
+        "model_root": models_registry.get_model_root(),
+        "system": {"gpu": tools_gpu.detect_gpu()},
+    })
+
+
+@app.post("/api/tools/install")
+def api_tools_install():
+    """安装一个可选工具，安装过程通过 /api/tasks 流式返回。"""
+    data = request.get_json(silent=True) or {}
+    tool_id = str(data.get("id") or data.get("component") or "").lower()
+    if tool_id not in tools_catalog.installable_ids():
+        return json_error("不支持安装该工具")
+    if not SETUP_INSTALL_LOCK.acquire(blocking=False):
+        return json_error("已有安装任务正在进行", 409)
+    try:
+        task_id = _new_task(f"准备安装 {tool_id}")
+        thread = threading.Thread(
+            target=_setup_install_worker,
+            args=(task_id, tool_id),
+            daemon=True,
+        )
+        thread.start()
+    except Exception as exc:  # noqa: BLE001
+        SETUP_INSTALL_LOCK.release()
+        return json_error(f"无法启动安装任务：{exc}", 500)
+    return jsonify({"task_id": task_id}), 202
 
 
 @app.get("/api/project")
@@ -1346,6 +1919,7 @@ def api_engines():
         "demucs": check_demucs(force=force),
         "rubberband": {"available": has_filter("rubberband")},
         "uvr": check_uvr(force=force),
+        "pymss": check_pymss(force=force),
     })
 
 
@@ -1412,6 +1986,158 @@ def api_models_remove_root():
     return jsonify({"ok": True, "status": models_registry.status()})
 
 
+def _demucs_catalog() -> list[dict]:
+    status = check_demucs()
+    items = []
+    for model in status.get("models") or []:
+        model_id = model.get("id", "")
+        if model_id in {"htdemucs", "htdemucs_ft", "hdemucs_mmi"}:
+            group = "推荐"
+        elif model_id == "htdemucs_6s":
+            group = "多轨"
+        else:
+            group = "更多模型"
+        items.append({**model, "group": group, "arch": "Demucs"})
+    return items
+
+
+def _pymss_catalog_enriched(force: bool = False) -> list[dict]:
+    """用内置常用模型的展示文案补全官方目录。"""
+    labels = {spec["id"]: spec for spec in PYMSS_MODELS}
+    items = []
+    for item in pymss_catalog(force=force):
+        row = dict(item)
+        spec = labels.get(row["id"])
+        if spec:
+            row["label"] = spec["label"]
+            row["desc"] = spec.get("desc", "")
+            row["group"] = spec.get("group", row.get("group", "人声 / 伴奏"))
+        else:
+            row.setdefault("desc", row.get("arch", ""))
+        row.setdefault("desc", "")
+        items.append(row)
+    return items
+
+
+@app.get("/api/models/catalog")
+def api_models_catalog():
+    """按引擎返回完整模型目录，供工具页浏览与预下载。"""
+    engine = str(request.args.get("engine") or "").lower()
+    force = request.args.get("force", "") in {"1", "true", "yes"}
+    if engine == "demucs":
+        items = _demucs_catalog()
+    elif engine == "uvr":
+        items = uvr_catalog(force=force)
+    elif engine == "pymss":
+        items = _pymss_catalog_enriched(force=force)
+    else:
+        return json_error("engine 只能是 demucs / uvr / pymss")
+    return jsonify({
+        "engine": engine,
+        "total": len(items),
+        "cached": sum(1 for item in items if item.get("cached")),
+        "models": items,
+    })
+
+
+def _model_download_command(engine: str, model: str) -> list[str]:
+    if engine == "uvr":
+        # UVR6 的权重由它自己的 Download Center 管（带 sha256 校验、模型卡），
+        # 我们不重复实现下载器；这里是兜底分支。
+        raise RuntimeError(
+            "UVR6 的模型要在它自己的 Download Center 里安装：请打开 UVR6，装好后再回来选模型"
+        )
+    if engine == "pymss":
+        python, models_dir = pymss_paths()
+        if not python.exists():
+            raise RuntimeError("PyMSS 运行环境未安装，请先在工具页安装 PyMSS")
+        models_dir.mkdir(parents=True, exist_ok=True)
+        cli = python.parent / ("pymss" + (".exe" if os.name == "nt" else ""))
+        prefix = [str(cli)] if cli.exists() else [str(python), "-m", "pymss.cli"]
+        return prefix + ["--model-dir", str(models_dir), "download", model]
+    raise RuntimeError("不支持的模型引擎")
+
+
+def _model_download_worker(task_id: str, engine: str, model: str) -> None:
+    try:
+        _set_task(
+            task_id,
+            status="running",
+            message=f"正在下载模型 {model}…",
+            progress=0.02,
+        )
+        args = _model_download_command(engine, model)
+        code = _run_setup_command(task_id, args)
+        if _task_cancelled(task_id):
+            _set_task(task_id, status="cancelled", message="已取消", process=None)
+            return
+        if code != 0:
+            with TASK_LOCK:
+                task = TASKS.get(task_id) or {}
+            tail = str(task.get("log", "")).strip().splitlines()
+            raise RuntimeError(tail[-1] if tail else "模型下载失败")
+        invalidate_model_catalog(engine)
+        _set_task(
+            task_id,
+            status="done",
+            progress=1.0,
+            message="模型下载完成",
+            process=None,
+            result={"engine": engine, "model": model},
+        )
+    except Exception as exc:  # noqa: BLE001
+        _set_task(task_id, status="error", message=str(exc)[:400], process=None)
+    finally:
+        MODEL_LOCK.release()
+
+
+@app.post("/api/models/download")
+def api_models_download():
+    """在后台预下载一个模型，避免首次分离时长时间等待。"""
+    data = request.get_json(silent=True) or {}
+    engine = str(data.get("engine") or "").lower()
+    model = str(data.get("model") or "").strip()
+    if engine not in {"uvr", "pymss"}:
+        return json_error("engine 只能是 uvr / pymss")
+    if not model:
+        return json_error("请提供模型 id")
+
+    if engine == "uvr":
+        known = {item["id"] for item in uvr_catalog()}
+    else:
+        known = {item["id"] for item in pymss_catalog()} | {item["id"] for item in PYMSS_MODELS}
+    if model not in known:
+        return json_error("模型不在当前引擎的目录中")
+
+    if engine == "uvr":
+        # UVR6 管着自己的模型库（安装时校验哈希、补模型卡），我们只负责把界面拉起来
+        if separation.uvr_model_installed(model):
+            return json_error("这个模型已经装好了，直接分离即可")
+        opened = tools_uvr6.open_gui()
+        message = "已打开 UVR6：请在它的 Download Center 里安装该模型，装完回到这里就能选到"
+        if not opened:
+            message = (
+                "UVR6 的模型要在它自己的 Download Center 里安装；"
+                "没找到 UVR6 的图形界面，请先安装或用 MUSICX_UVR6 指定安装目录"
+            )
+        return json_error(message, 409)
+
+    if not MODEL_LOCK.acquire(blocking=False):
+        return json_error("已有模型下载任务，请稍候", 409)
+    try:
+        task_id = _new_task(f"准备下载 {model}")
+        thread = threading.Thread(
+            target=_model_download_worker,
+            args=(task_id, engine, model),
+            daemon=True,
+        )
+        thread.start()
+    except Exception as exc:  # noqa: BLE001
+        MODEL_LOCK.release()
+        return json_error(f"无法启动下载任务：{exc}", 500)
+    return jsonify({"task_id": task_id}), 202
+
+
 @app.get("/api/storage")
 def api_storage():
     """磁盘占用与可清理的孤儿文件（只扫描，不删除）。"""
@@ -1451,14 +2177,30 @@ def api_separate():
     if asset is None:
         return json_error("片段引用的素材不存在", 404)
 
-    engine = "uvr" if str(data.get("engine") or "").lower() == "uvr" else "demucs"
-    default_model = UVR_MODELS[0]["id"] if engine == "uvr" and UVR_MODELS else "htdemucs"
+    engine = str(data.get("engine") or "").lower()
+    if engine not in {"demucs", "uvr", "pymss"}:
+        engine = "demucs"
+    if engine == "uvr":
+        default_model = UVR_MODELS[0]["id"] if UVR_MODELS else ""
+        engine_models = UVR_MODELS
+    elif engine == "pymss":
+        default_model = PYMSS_MODELS[0]["id"] if PYMSS_MODELS else ""
+        engine_models = PYMSS_MODELS
+    else:
+        default_model = "htdemucs"
+        engine_models = DEMUCS_MODELS
     model = str(data.get("model") or default_model)
     allowed_models: set[str] = set()
-    for spec in (UVR_MODELS if engine == "uvr" else DEMUCS_MODELS):
+    for spec in engine_models:
         model_id = spec.get("id")
         if isinstance(model_id, str):
             allowed_models.add(model_id)
+    if model not in allowed_models and engine in {"uvr", "pymss"}:
+        # 工具页允许下载官方目录里的全部模型，这里同步放行
+        catalog = uvr_catalog() if engine == "uvr" else pymss_catalog()
+        allowed_models.update(
+            str(item.get("id")) for item in catalog if item.get("id")
+        )
     if model not in allowed_models:
         return json_error("不支持的分离模型")
     device = "cuda" if str(data.get("device") or "").lower() == "cuda" else "cpu"
@@ -1511,9 +2253,16 @@ def api_separate():
         if not status.get("available"):
             SEPARATE_LOCK.release()
             return json_error("UVR 不可用：" + str(status.get("error") or "环境未就绪"), 400)
-        # .onnx 走 onnxruntime，.ckpt(RoFormer) 走 torch，两条加速链分别判断
-        gpu_ready = status.get("onnx_cuda") if model.lower().endswith(".onnx") else status.get("cuda")
+        # UVR6 里 torch 与 onnxruntime 同进程同显卡，一条 CUDA 状态即可
+        gpu_ready = bool(status.get("cuda") or status.get("onnx_cuda"))
         if device == "cuda" and not gpu_ready:
+            device = "cpu"
+    elif engine == "pymss":
+        status = check_pymss()
+        if not status.get("available"):
+            SEPARATE_LOCK.release()
+            return json_error("PyMSS 不可用：" + str(status.get("error") or "环境未就绪"), 400)
+        if device == "cuda" and not status.get("cuda"):
             device = "cpu"
     else:
         status = check_demucs()
@@ -1538,6 +2287,20 @@ def api_separate():
         if engine == "uvr":
             thread = threading.Thread(
                 target=_uvr_worker,
+                args=(
+                    task_id,
+                    clip,
+                    source_asset,
+                    model,
+                    mode,
+                    bool(data.get("place", True)),
+                    device,
+                ),
+                daemon=True,
+            )
+        elif engine == "pymss":
+            thread = threading.Thread(
+                target=_pymss_worker,
                 args=(
                     task_id,
                     clip,
@@ -1658,7 +2421,7 @@ def api_vocal_split(clip_id: str):
             "log": "",
             "result": None,
         }
-    gpu_ready = status.get("onnx_cuda") if model.lower().endswith(".onnx") else status.get("cuda")
+    gpu_ready = bool(status.get("cuda") or status.get("onnx_cuda"))
     try:
         thread = threading.Thread(
             target=_vocal_split_worker,
@@ -2686,6 +3449,339 @@ def api_process_batch():
 
 
 
+def _feature_callbacks(task_id: str) -> dict:
+    return {
+        "on_line": lambda line: _append_task_log(task_id, line),
+        "on_process": lambda process: _set_task(task_id, process=process),
+        "cancel_check": lambda: _task_cancelled(task_id),
+    }
+
+
+def _start_feature_task(message: str, worker, args: tuple):
+    if not FEATURE_LOCK.acquire(blocking=False):
+        return json_error("已有 AI 任务正在运行，请稍候", 409)
+    task_id = _new_task(message)
+    try:
+        threading.Thread(target=worker, args=(task_id, *args), daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        FEATURE_LOCK.release()
+        return json_error(f"无法启动 AI 任务：{exc}", 500)
+    return jsonify({"task_id": task_id}), 202
+
+
+def _finish_feature_error(task_id: str, exc: Exception) -> None:
+    if _task_cancelled(task_id) or isinstance(exc, InterruptedError):
+        _set_task(task_id, status="cancelled", message="已取消", process=None)
+    else:
+        _set_task(task_id, status="error", message=str(exc)[:400], process=None)
+
+
+def _clip_ai_worker(
+    task_id: str,
+    clip_id: str,
+    kind: str,
+    reference_source: str = "",
+) -> None:
+    """AI 降噪 / 参考母带：裁剪片段、调用外部工具、写回新素材。"""
+    temp_dir = tools_runtime.TEMP_DIR / task_id
+    try:
+        _set_task(task_id, status="running", message="正在准备音频…", progress=0.02)
+        clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+        if clip is None:
+            raise RuntimeError("片段不存在")
+        asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+        if asset is None:
+            raise RuntimeError("片段引用的素材不存在")
+
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        source = temp_dir / "source.wav"
+        tools_runtime.extract_audio(
+            asset["path"],
+            source,
+            start=float(clip["src_in"]),
+            duration=float(clip["src_out"]) - float(clip["src_in"]),
+        )
+        if _task_cancelled(task_id):
+            raise TaskCancelled()
+
+        callbacks = _feature_callbacks(task_id)
+        if kind == "denoise":
+            _set_task(task_id, message="正在运行 DeepFilterNet 降噪…", progress=0.12)
+            output = denoise.denoise_file(source, temp_dir / "denoise", **callbacks)
+            label = "AI降噪"
+        else:
+            if not reference_source:
+                raise RuntimeError("缺少参考音频")
+            reference = temp_dir / "reference.wav"
+            tools_runtime.extract_audio(reference_source, reference)
+            _set_task(task_id, message="正在运行 Matchering 母带匹配…", progress=0.12)
+            output = mastering.match(
+                source,
+                reference,
+                temp_dir / "mastered.wav",
+                **callbacks,
+            )
+            label = "参考母带"
+        if _task_cancelled(task_id):
+            raise TaskCancelled()
+
+        _set_task(task_id, progress=0.9, message="正在保存结果…")
+        target = ASSET_DIR / f"{uuid.uuid4().hex}.wav"
+        shutil.move(str(output), target)
+        new_asset = add_asset(
+            target,
+            f"{safe_file_stem(asset['filename'])}_{label}.wav",
+            asset["project_id"],
+            stem_role=kind,
+            origin=kind,
+        )
+        execute(
+            "UPDATE clips SET asset_id = ?, src_in = 0, src_out = ? WHERE id = ?",
+            (new_asset["id"], new_asset["duration"], clip_id),
+        )
+        new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+        _set_task(
+            task_id,
+            status="done",
+            progress=1.0,
+            message=f"{label}完成",
+            process=None,
+            result={"clip": serialize_clip(new_clip), "asset": new_asset},
+        )
+    except (TaskCancelled, InterruptedError) as exc:
+        _finish_feature_error(task_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        _finish_feature_error(task_id, exc)
+    finally:
+        if reference_source:
+            Path(reference_source).unlink(missing_ok=True)
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        _set_task(task_id, process=None)
+        FEATURE_LOCK.release()
+
+
+def _transcribe_worker(task_id: str, clip_id: str, model: str, language: str) -> None:
+    """faster-whisper：把片段人声识别成带全局时间轴的歌词行。"""
+    temp_dir = tools_runtime.TEMP_DIR / task_id
+    try:
+        _set_task(task_id, status="running", message="正在准备音频…", progress=0.03)
+        clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+        if clip is None:
+            raise RuntimeError("片段不存在")
+        asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+        if asset is None:
+            raise RuntimeError("片段引用的素材不存在")
+
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        source = temp_dir / "speech.wav"
+        tools_runtime.extract_audio(
+            asset["path"],
+            source,
+            start=float(clip["src_in"]),
+            duration=float(clip["src_out"]) - float(clip["src_in"]),
+            sample_rate=16000,
+            channels=1,
+        )
+        _set_task(task_id, message="正在识别语音…", progress=0.12)
+        data = transcribe.transcribe(
+            source,
+            model=model,
+            language=language,
+            **_feature_callbacks(task_id),
+        )
+        offset = float(clip["start"])
+        lines = []
+        for item in data.get("lines") or []:
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            start = offset + float(item.get("start") or 0)
+            end = offset + float(item.get("end") or 0)
+            lines.append({
+                "time": round(max(0.0, start), 2),
+                "duration": round(max(0.3, end - start), 2),
+                "text": text,
+            })
+        if not lines:
+            raise RuntimeError("没有识别到歌词内容")
+        _set_task(
+            task_id,
+            status="done",
+            progress=1.0,
+            message=f"识别完成：{len(lines)} 句",
+            process=None,
+            result={
+                "clip_id": clip_id,
+                "lines": lines,
+                "language": str(data.get("language") or ""),
+            },
+        )
+    except (TaskCancelled, InterruptedError) as exc:
+        _finish_feature_error(task_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        _finish_feature_error(task_id, exc)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        _set_task(task_id, process=None)
+        FEATURE_LOCK.release()
+
+
+def _music_analysis_worker(task_id: str, clip_id: str) -> None:
+    """Librosa：调性、BPM、节拍与和弦进行。"""
+    temp_dir = tools_runtime.TEMP_DIR / task_id
+    try:
+        _set_task(task_id, status="running", message="正在准备音频…", progress=0.03)
+        clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+        if clip is None:
+            raise RuntimeError("片段不存在")
+        asset = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+        if asset is None:
+            raise RuntimeError("片段引用的素材不存在")
+
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        source = temp_dir / "analysis.wav"
+        tools_runtime.extract_audio(
+            asset["path"],
+            source,
+            start=float(clip["src_in"]),
+            duration=float(clip["src_out"]) - float(clip["src_in"]),
+        )
+        _set_task(task_id, message="正在分析调性、节拍与和弦…", progress=0.12)
+        data = analysis.analyze(source, **_feature_callbacks(task_id))
+        _set_task(
+            task_id,
+            status="done",
+            progress=1.0,
+            message="分析完成",
+            process=None,
+            result={**data, "clip_id": clip_id},
+        )
+    except (TaskCancelled, InterruptedError) as exc:
+        _finish_feature_error(task_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        _finish_feature_error(task_id, exc)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        _set_task(task_id, process=None)
+        FEATURE_LOCK.release()
+
+
+def _url_import_worker(task_id: str, url: str) -> None:
+    """yt-dlp：从链接下载音频并登记为素材。"""
+    temp_dir = tools_runtime.TEMP_DIR / task_id
+    try:
+        _set_task(task_id, status="running", message="正在解析链接…", progress=0.05)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        path = downloader.download(url, temp_dir, **_feature_callbacks(task_id))
+        if _task_cancelled(task_id):
+            raise TaskCancelled()
+        suffix = path.suffix or ".wav"
+        target = ASSET_DIR / f"{uuid.uuid4().hex}{suffix}"
+        shutil.move(str(path), target)
+        project = active_project()
+        asset = add_asset(
+            target,
+            path.name,
+            project["id"],
+            origin="url",
+        )
+        _set_task(
+            task_id,
+            status="done",
+            progress=1.0,
+            message="导入完成",
+            process=None,
+            result={"asset": asset},
+        )
+    except (TaskCancelled, InterruptedError) as exc:
+        _finish_feature_error(task_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        _finish_feature_error(task_id, exc)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        _set_task(task_id, process=None)
+        FEATURE_LOCK.release()
+
+
+@app.post("/api/clips/<clip_id>/ai-denoise")
+def api_ai_denoise(clip_id: str):
+    if query_one("SELECT id FROM clips WHERE id = ?", (clip_id,)) is None:
+        return json_error("片段不存在", 404)
+    status = denoise.status()
+    if not status.get("available"):
+        return json_error(
+            "DeepFilterNet 未安装：请先在工具页下载 AI 降噪工具",
+            400,
+        )
+    return _start_feature_task("准备 AI 降噪…", _clip_ai_worker, (clip_id, "denoise"))
+
+
+@app.post("/api/clips/<clip_id>/master")
+def api_master_clip(clip_id: str):
+    if query_one("SELECT id FROM clips WHERE id = ?", (clip_id,)) is None:
+        return json_error("片段不存在", 404)
+    status = mastering.status()
+    if not status.get("available"):
+        return json_error("Matchering 未安装：请先在工具页下载母带工具", 400)
+    upload = request.files.get("reference")
+    if upload is None:
+        return json_error("请选择参考音频文件")
+    reference_dir = tools_runtime.TEMP_DIR / "references"
+    reference_dir.mkdir(parents=True, exist_ok=True)
+    suffix = Path(upload.filename or "reference.wav").suffix or ".wav"
+    if suffix.lower() not in {".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".aiff", ".aif", ".wma"}:
+        return json_error("参考音频格式不支持")
+    reference = reference_dir / f"{uuid.uuid4().hex}{suffix}"
+    upload.save(reference)
+    if reference.stat().st_size == 0:
+        reference.unlink(missing_ok=True)
+        return json_error("参考音频是空文件")
+    return _start_feature_task(
+        "准备参考母带…",
+        _clip_ai_worker,
+        (clip_id, "master", str(reference)),
+    )
+
+
+@app.post("/api/clips/<clip_id>/transcribe")
+def api_transcribe_clip(clip_id: str):
+    if query_one("SELECT id FROM clips WHERE id = ?", (clip_id,)) is None:
+        return json_error("片段不存在", 404)
+    status = transcribe.status()
+    if not status.get("available"):
+        return json_error("faster-whisper 未安装：请先在工具页下载歌词识别工具", 400)
+    data = request.get_json(silent=True) or {}
+    model = str(data.get("model") or "small")
+    language = str(data.get("language") or "")
+    return _start_feature_task(
+        "准备歌词识别…",
+        _transcribe_worker,
+        (clip_id, model, language),
+    )
+
+
+@app.post("/api/clips/<clip_id>/music-analysis")
+def api_music_analysis(clip_id: str):
+    if query_one("SELECT id FROM clips WHERE id = ?", (clip_id,)) is None:
+        return json_error("片段不存在", 404)
+    status = analysis.status()
+    if not status.get("available"):
+        return json_error("Librosa 未安装：请先在工具页下载音乐分析工具", 400)
+    return _start_feature_task("准备音乐分析…", _music_analysis_worker, (clip_id,))
+
+
+@app.post("/api/assets/from-url")
+def api_asset_from_url():
+    data = request.get_json(silent=True) or {}
+    url = str(data.get("url") or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return json_error("请提供 http(s) 链接")
+    status = downloader.status()
+    if not status.get("available"):
+        return json_error("yt-dlp 未安装：请先在工具页下载链接导入工具", 400)
+    return _start_feature_task("准备下载链接…", _url_import_worker, (url,))
+
+
 @app.delete("/api/clips/<clip_id>")
 def api_delete_clip(clip_id: str):
     if query_one("SELECT id FROM clips WHERE id = ?", (clip_id,)) is None:
@@ -3400,9 +4496,18 @@ models_registry.init()
 if __name__ == "__main__":
     status = check_ffmpeg()
     if not status["available"]:
-        print(f"[Musicx] FFmpeg 不可用：{status['error']}", file=sys.stderr)
-        print(f"[Musicx] 安装命令：{status['install']}", file=sys.stderr)
-        print("[Musicx] 导入、波形、试听和导出都会失败，请先安装 FFmpeg。", file=sys.stderr)
+        print(f"[Musicx] FFmpeg 暂不可用：{status['error']}", file=sys.stderr)
+        print("[Musicx] 可启动后在 Setup 页点击安装，或手动执行：" + status["install"], file=sys.stderr)
     port = int(os.environ.get("MUSICX_PORT") or os.environ.get("PORT") or 5000)
     print(f"[Musicx] 服务已启动：http://127.0.0.1:{port}")
+    if os.environ.get("MUSICX_NO_BROWSER", "") not in {"1", "true", "yes"}:
+        def open_browser() -> None:
+            import webbrowser
+
+            try:
+                webbrowser.open(f"http://127.0.0.1:{port}/")
+            except Exception:  # noqa: BLE001
+                pass
+
+        threading.Timer(1.2, open_browser).start()
     app.run(host="127.0.0.1", port=port, debug=False, threaded=True)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-import render
+from musicx.audio import render
 
 PROJECT = {
     "id": 1,

@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 
-import db
+from musicx.core import db
 
 _db_path = None
 

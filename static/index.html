@@ -4,15 +4,6 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Musicx · 本地音频工作站</title>
-  <script>
-    (function () {
-      try {
-        if (!localStorage.getItem('musicx.setup.done')) {
-          window.location.replace('/setup');
-        }
-      } catch (err) { /* localStorage 不可用时直接进入工作区 */ }
-    })();
-  </script>
   <link rel="icon" href="/static/assets/MusicxLogo.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/static/assets/MusicxLogo.svg">
   <link rel="stylesheet" href="/static/css/app.css">
@@ -21,50 +12,36 @@
 <body>
   <div id="app">
     <header class="topbar">
-      <div class="brand"><img class="brand-logo" src="/static/assets/MusicxLogo.svg" alt="Musicx" width="22" height="22">MUSICX</div>
-      <div class="project-switch">
-        <select id="projectSelect" class="project-select" title="切换项目"></select>
-        <button id="btnNewProject" class="icon-btn" title="新建项目">＋</button>
-        <button id="btnProjectMenu" class="icon-btn" title="项目管理">⋯</button>
-      </div>
+      <div class="tb-main">
+        <div class="brand"><img class="brand-logo" src="/static/assets/MusicxLogo.svg" alt="Musicx" width="22" height="22">MUSICX</div>
 
-      <div class="tools">
-        <button class="tool-btn active" data-tool="select" title="选择工具（V）">
-          <i class="ui-icon icon-select"></i>
-        </button>
-        <button class="tool-btn" data-tool="razor" title="剃刀工具（R）">
-          <i class="ui-icon icon-cutter"></i>
-        </button>
-        <button class="tool-btn" data-tool="glue" title="粘合工具（G）">
-          <i class="ui-icon icon-glue"></i>
-        </button>
-        <button class="tool-btn" data-tool="eraser" title="橡皮擦工具（E）">
-          <i class="ui-icon icon-eraser"></i>
-        </button>
-        <button class="tool-btn" data-tool="audition" title="监听工具（Y）">
-          <i class="ui-icon icon-speaker"></i>
-        </button>
-        <button class="tool-btn" data-tool="zoom" title="缩放工具（Z），Alt 点击缩小">
-          <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="3.6" stroke="currentColor" stroke-width="1.4" fill="none"/><path d="M9.8 9.8l3.6 3.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        </button>
-      </div>
+        <span class="tb-sep"></span>
+        <div class="tb-group project-switch">
+          <select id="projectSelect" class="project-select" title="切换项目"></select>
+          <button id="btnNewProject" class="icon-btn" title="新建项目">＋</button>
+          <button id="btnProjectMenu" class="icon-btn" title="项目管理"><i class="ui-icon icon-more"></i></button>
+        </div>
 
-      <div class="transport">
-        <button id="btnPlay" class="icon-btn" title="播放 / 暂停（空格）">▶</button>
-        <button id="btnStop" class="icon-btn" title="停止">■</button>
-        <button id="btnLoop" class="chip" title="循环播放（L）"><i class="ui-icon icon-loop"></i></button>
-        <div class="timecode" id="timecode" data-unit="bars" title="单击各段直接编辑；点空白处打开定位（Ctrl+G）">
-          <div class="tc-line" data-tc-group="bars">
-            <span class="tc-seg tc-bar" data-tc="bar" title="小节">1</span><span class="tc-sep">.</span><span class="tc-seg tc-beat" data-tc="beat" title="拍">1</span><span class="tc-sep">.</span><span class="tc-seg tc-sixteenth" data-tc="sixteenth" title="十六分音符">0</span>
-          </div>
-          <div class="tc-line" data-tc-group="seconds">
-            <span class="tc-seg tc-min" data-tc="min" title="分">00</span><span class="tc-sep">:</span><span class="tc-seg tc-sec" data-tc="sec" title="秒">00</span><span class="tc-sep">.</span><span class="tc-seg tc-ms" data-tc="ms" title="毫秒">000</span>
-          </div>
-          <div class="tc-line" data-tc-group="samples">
-            <span class="tc-seg tc-samples" data-tc="samples" title="采样点">0</span><span class="tc-sep">smp</span>
+        <span class="tb-sep"></span>
+        <div class="tb-group transport">
+          <button id="btnPlay" class="icon-btn play-btn" title="播放 / 暂停（空格）"><i class="ui-icon icon-play"></i></button>
+          <button id="btnStop" class="icon-btn" title="停止"><i class="ui-icon icon-stop"></i></button>
+          <button id="btnLoop" class="icon-btn" title="循环播放（L）"><i class="ui-icon icon-loop"></i></button>
+          <div class="timecode" id="timecode" data-unit="bars" title="单击各段直接编辑；点空白处打开定位（Ctrl+G）">
+            <div class="tc-line" data-tc-group="bars">
+              <span class="tc-seg tc-bar" data-tc="bar" title="小节">1</span><span class="tc-sep">.</span><span class="tc-seg tc-beat" data-tc="beat" title="拍">1</span><span class="tc-sep">.</span><span class="tc-seg tc-sixteenth" data-tc="sixteenth" title="十六分音符">0</span>
+            </div>
+            <div class="tc-line" data-tc-group="seconds">
+              <span class="tc-seg tc-min" data-tc="min" title="分">00</span><span class="tc-sep">:</span><span class="tc-seg tc-sec" data-tc="sec" title="秒">00</span><span class="tc-sep">.</span><span class="tc-seg tc-ms" data-tc="ms" title="毫秒">000</span>
+            </div>
+            <div class="tc-line" data-tc-group="samples">
+              <span class="tc-seg tc-samples" data-tc="samples" title="采样点">0</span><span class="tc-sep">smp</span>
+            </div>
           </div>
         </div>
-        <div class="tempo">
+
+        <span class="tb-sep"></span>
+        <div class="tb-group tempo">
           <label class="tempo-item" title="每分钟拍数">
             <span>BPM</span>
             <input id="bpmInput" class="tempo-input" type="number" min="20" max="300" step="0.01" value="120">
@@ -76,33 +53,66 @@
             <option value="5/4">5/4</option>
           </select>
           <span id="sampleRateBadge" class="sr-badge" title="工程采样率">48 kHz</span>
-          <button id="btnSnap" class="chip" title="吸附到节拍网格（拖动时按住 Shift 可自由移动）"><i class="ui-icon icon-grid"></i></button>
-          <button id="btnDetectBpm" class="chip" title="选中片段时测选中范围；未选中时从第一条有音频的轨道自动测速">测速</button>
-          <button id="btnMetronome" class="chip" title="节拍器：播放时按 BPM 与拍号发出强弱拍">节拍器</button>
+          <button id="btnSnap" class="icon-btn" title="吸附到节拍网格（拖动时按住 Shift 可自由移动）"><i class="ui-icon icon-grid"></i></button>
+          <button id="btnDetectBpm" class="icon-btn" title="测速：选中片段时测选中范围，否则从第一条有音频的轨道自动检测"><i class="ui-icon icon-tempo"></i></button>
+          <button id="btnMetronome" class="icon-btn" title="节拍器：播放时按 BPM 与拍号发出强弱拍"><i class="ui-icon icon-metronome"></i></button>
         </div>
+
+        <div class="tb-fill"></div>
+
+        <div class="tb-group history">
+          <button id="btnUndo" class="icon-btn" title="撤销（Ctrl+Z）"><i class="ui-icon icon-undo"></i></button>
+          <button id="btnRedo" class="icon-btn" title="重做（Ctrl+Shift+Z）"><i class="ui-icon icon-redo"></i></button>
+        </div>
+        <button id="btnExport" class="primary" title="导出音频缩混（可选格式与歌词）"><i class="ui-icon icon-save"></i>导出</button>
       </div>
 
-      <div class="top-actions">
-        <button id="btnUndo" class="icon-btn" title="撤销（Ctrl+Z）"><i class="ui-icon icon-undo"></i></button>
-        <button id="btnRedo" class="icon-btn" title="重做（Ctrl+Shift+Z）"><i class="ui-icon icon-redo"></i></button>
-        <span class="divider"></span>
-        <button id="btnToggleLibrary" class="chip" title="显示 / 隐藏素材库">素材</button>
-        <button id="btnImport" class="chip" title="导入音频并插入当前轨道"><i class="ui-icon icon-attachment"></i></button>
-        <span class="divider"></span>
-        <button id="btnSpectrum" class="chip" title="切换波形 / 频谱视图"><i class="ui-icon icon-waves"></i></button>
-        <span class="divider"></span>
-        <button id="btnZoomOut" class="icon-btn" title="缩小"><i class="ui-icon icon-zoom-out"></i></button>
-        <button id="btnZoomIn" class="icon-btn" title="放大"><i class="ui-icon icon-zoom-in"></i></button>
-        <button id="btnFit" class="chip" title="适应窗口"><i class="ui-icon icon-zoom-fit"></i></button>
-        <span class="divider"></span>
-        <button id="btnSplit" class="chip" title="在播放头处切割（S）"><i class="ui-icon icon-scissors"></i></button>
-        <button id="btnMarker" class="chip" title="在播放头添加标记（M）"><i class="ui-icon icon-pin"></i></button>
-        <button id="btnLyrics" class="chip" title="歌词轨与歌词格式转换"><i class="ui-icon icon-text"></i></button>
-        <button id="btnLyricsWindow" class="chip" title="桌面歌词预览"><i class="ui-icon icon-pencil"></i></button>
-        <button id="btnAddTrack" class="chip" title="添加音频轨 / 歌词轨，或管理轨道">＋轨道</button>
-        <button id="btnDelete" class="chip" title="删除选中的片段与歌词（Delete）">删除</button>
-        <span class="divider"></span>
-        <button id="btnExport" class="primary" title="导出音频缩混（可选格式与歌词）"><i class="ui-icon icon-save"></i>导出</button>
+      <div class="tb-tools">
+        <div class="tools">
+          <button class="tool-btn active" data-tool="select" title="选择工具（V）">
+            <i class="ui-icon icon-select"></i>
+          </button>
+          <button class="tool-btn" data-tool="razor" title="剃刀工具（R）">
+            <i class="ui-icon icon-cutter"></i>
+          </button>
+          <button class="tool-btn" data-tool="glue" title="粘合工具（G）">
+            <i class="ui-icon icon-glue"></i>
+          </button>
+          <button class="tool-btn" data-tool="eraser" title="橡皮擦工具（E）">
+            <i class="ui-icon icon-eraser"></i>
+          </button>
+          <button class="tool-btn" data-tool="audition" title="监听工具（Y）">
+            <i class="ui-icon icon-speaker"></i>
+          </button>
+          <button class="tool-btn" data-tool="zoom" title="缩放工具（Z），Alt 点击缩小">
+            <i class="ui-icon icon-zoom-tool"></i>
+          </button>
+        </div>
+
+        <span class="tb-sep"></span>
+        <div class="tb-group edit-tools">
+          <button id="btnSplit" class="icon-btn" title="在播放头处切割（S）"><i class="ui-icon icon-scissors"></i></button>
+          <button id="btnMarker" class="icon-btn" title="在播放头添加标记（M）"><i class="ui-icon icon-pin"></i></button>
+          <button id="btnLyrics" class="icon-btn" title="歌词轨与歌词格式转换"><i class="ui-icon icon-text"></i></button>
+          <button id="btnLyricsWindow" class="icon-btn" title="桌面歌词预览"><i class="ui-icon icon-pencil"></i></button>
+          <button id="btnAddTrack" class="icon-btn" title="添加音频轨 / 歌词轨，或管理轨道"><i class="ui-icon icon-track-add"></i></button>
+          <button id="btnDelete" class="icon-btn danger" title="删除选中的片段与歌词（Delete）"><i class="ui-icon icon-trash"></i></button>
+        </div>
+
+        <span class="tb-sep"></span>
+        <div class="tb-group view-tools">
+          <button id="btnToggleLibrary" class="icon-btn" title="显示 / 隐藏素材库"><i class="ui-icon icon-panel"></i></button>
+          <button id="btnImport" class="icon-btn" title="导入音频并插入当前轨道"><i class="ui-icon icon-attachment"></i></button>
+          <button id="btnSpectrum" class="icon-btn" title="切换波形 / 频谱视图"><i class="ui-icon icon-waves"></i></button>
+        </div>
+
+        <div class="tb-fill"></div>
+
+        <div class="tb-group zoom-tools">
+          <button id="btnZoomOut" class="icon-btn" title="缩小"><i class="ui-icon icon-zoom-out"></i></button>
+          <button id="btnZoomIn" class="icon-btn" title="放大"><i class="ui-icon icon-zoom-in"></i></button>
+          <button id="btnFit" class="icon-btn" title="适应窗口"><i class="ui-icon icon-zoom-fit"></i></button>
+        </div>
       </div>
     </header>
 
@@ -110,21 +120,32 @@
       <aside class="sidebar left">
         <section class="panel">
           <div class="panel-head">
-            <span>文件</span>
+            <span>素材库</span>
             <div class="panel-head-actions">
               <button id="btnHideLibrary" class="mini" title="收起素材面板">×</button>
+              <button id="btnAssetUrl" class="mini" title="从链接导入音频">链接</button>
               <button id="btnUpload" class="mini">上传</button>
             </div>
           </div>
           <div class="asset-tools">
-            <input id="assetSearch" class="asset-search" type="search" placeholder="搜索文件">
+            <div class="asset-search-wrap">
+              <i class="ui-icon icon-search"></i>
+              <input id="assetSearch" class="asset-search" type="search" placeholder="搜索素材" autocomplete="off">
+              <button id="btnAssetSearchClear" class="asset-search-clear hidden" title="清除搜索">×</button>
+            </div>
           </div>
-          <div class="asset-head"><span>名称</span><span>时长</span></div>
+          <div class="asset-subhead">
+            <span id="assetSummary">全部素材</span>
+            <span id="assetCount">0 个</span>
+          </div>
           <div id="assetList" class="asset-list"></div>
         </section>
 
         <section class="panel">
-          <div class="panel-head"><span>处理引擎</span></div>
+          <div class="panel-head">
+            <span>处理引擎</span>
+            <button id="btnTools" class="mini" title="打开工具与模型下载页">工具</button>
+          </div>
           <div class="engine-list">
             <div class="engine-item" data-engine="ffmpeg">
               <span class="dot ok"></span>
@@ -148,7 +169,7 @@
                 <div class="engine-name">Demucs</div>
                 <div class="engine-desc">人声 · 鼓 · 贝斯 · 其他</div>
               </div>
-              <span class="engine-state">待接入</span>
+              <span class="engine-state">检测中…</span>
             </div>
             <div class="engine-item" data-engine="uvr">
               <span class="dot"></span>
@@ -156,7 +177,15 @@
                 <div class="engine-name">UVR 模型</div>
                 <div class="engine-desc">MDX · VR · RoFormer</div>
               </div>
-              <span class="engine-state">待接入</span>
+              <span class="engine-state">检测中…</span>
+            </div>
+            <div class="engine-item" data-engine="pymss">
+              <span class="dot"></span>
+              <div class="engine-info">
+                <div class="engine-name">PyMSS</div>
+                <div class="engine-desc">326 个模型 · SOTA 合集</div>
+              </div>
+              <span class="engine-state">检测中…</span>
             </div>
           </div>
         </section>
@@ -220,6 +249,7 @@
   </div>
 
   <input type="file" id="fileInput" accept="audio/*,.wma,.aiff,.aif,.aifc,.ape,.dsf,.dff,.mka,.tak,.wv,.amr,.ac3,.dts,.caf,.mp4,.m4a,.opus" multiple hidden>
+  <input type="file" id="masterRefInput" accept="audio/*,.wma,.aiff,.aif" hidden>
   <div id="contextMenu" class="context-menu hidden"></div>
   <div id="spectralPanel" class="spectral-panel hidden">
     <span id="spectralInfo" class="spectral-info"></span>
@@ -265,6 +295,7 @@
           <button id="btnLyricsImportLane" class="mini">导入为新歌词轨</button>
           <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc,.yrc" hidden>
           <button id="btnLyricsAdd" class="mini"><i class="ui-icon icon-pencil"></i>在播放头添加一句</button>
+          <button id="btnLyricsTranscribe" class="mini" title="用 faster-whisper 识别选中片段的人声">AI 识别歌词</button>
           <button id="btnLyricsAddLane" class="mini">＋ 歌词轨</button>
           <button id="btnLyricsPreview" class="mini">桌面歌词</button>
           <span class="lyrics-export">
@@ -341,7 +372,7 @@
         <div class="field-row">
           <label class="field">
             <span>BPM</span>
-            <input id="propBpm" type="number" min="20" max="300" step="1">
+            <input id="propBpm" type="number" min="20" max="300" step="0.01">
           </label>
           <label class="field">
             <span>拍号</span>
@@ -474,6 +505,26 @@
       <div class="modal-foot">
         <button id="btnExportCancel" class="chip">取消</button>
         <button id="btnExportStart" class="primary">开始导出</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="promptDialog" class="modal hidden">
+    <div class="modal-panel prompt-panel">
+      <div class="modal-head">
+        <span id="promptTitle">输入</span>
+        <button id="btnPromptClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field" id="promptInputField">
+          <span id="promptLabel">名称</span>
+          <input id="promptInput" type="text" maxlength="200">
+        </label>
+        <p id="promptMessage" class="prompt-message"></p>
+        <div class="modal-foot">
+          <button id="btnPromptCancel" class="chip">取消</button>
+          <button id="btnPromptOk" class="primary">确定</button>
+        </div>
       </div>
     </div>
   </div>

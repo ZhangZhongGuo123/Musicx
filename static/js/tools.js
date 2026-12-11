@@ -1,0 +1,682 @@
+(function () {
+  'use strict';
+
+  var state = {
+    root: null,
+    options: { compact: false },
+    data: null,
+    loading: false,
+    busy: null,
+    task: null,
+    pollTimer: 0,
+    catalog: {
+      engine: 'uvr',
+      items: [],
+      total: 0,
+      cached: 0,
+      loading: false,
+      loaded: false,
+      error: ''
+    },
+    search: '',
+    installQueue: null,
+    batchIndex: 0,
+    batchTotal: 0,
+    activeInstallId: '',
+    gpu: null
+  };
+
+  function api(url, options) {
+    return fetch(url, options).then(function (response) {
+      return response.json().then(function (data) {
+        if (!response.ok) throw new Error((data && data.error) || ('请求失败：' + response.status));
+        return data;
+      });
+    });
+  }
+
+  function esc(value) {
+    return String(value == null ? '' : value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatBytes(bytes) {
+    var value = Number(bytes || 0);
+    if (!value) return '';
+    if (value >= 1024 * 1024 * 1024) return (value / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+    if (value >= 1024 * 1024) return (value / (1024 * 1024)).toFixed(0) + ' MB';
+    return Math.round(value / 1024) + ' KB';
+  }
+
+  function needsGpuUpgrade(tool) {
+    var status = tool.status || {};
+    return Boolean(
+      state.gpu
+      && state.gpu.cuda
+      && tool.gpu_capable
+      && status.available
+      && status.runtime !== 'GPU'
+    );
+  }
+
+  function toolStateText(tool) {
+    var status = tool.status || {};
+    if (status.available) {
+      if (needsGpuUpgrade(tool)) return { text: '已安装 · CPU', kind: 'warn' };
+      if (status.runtime === 'GPU') return { text: '已安装 · GPU', kind: 'ok' };
+      return { text: '已安装', kind: 'ok' };
+    }
+    if (tool.required) return { text: '缺失 · 必需', kind: 'warn' };
+    if (tool.detect_only || tool.id === 'rubberband') return { text: '随 FFmpeg', kind: '' };
+    return { text: '可选未装', kind: '' };
+  }
+
+  function toolDetail(tool) {
+    var status = tool.status || {};
+    var parts = [];
+    if (status.available) {
+      if (status.runtime) parts.push(status.runtime === 'GPU' ? 'GPU 加速' : 'CPU 运行');
+      if (status.version) parts.push(status.version);
+      if (status.gpu) parts.push(status.gpu);
+      if (status.models_total) {
+        parts.push('模型 ' + Number(status.models_cached || 0) + '/' + Number(status.models_total));
+      }
+      if (status.path) parts.push(status.path);
+    } else {
+      if (tool.approx_size) parts.push(tool.approx_size);
+      if (status.error) parts.push(status.error);
+    }
+    return parts.filter(Boolean);
+  }
+
+  function toolCard(tool) {
+    var status = tool.status || {};
+    var available = Boolean(status.available);
+    var stateInfo = toolStateText(tool);
+    var detail = toolDetail(tool);
+    var installable = !tool.detect_only && tool.id !== 'rubberband';
+    var homepage = tool.homepage
+      ? '<a class="tools-link" href="' + esc(tool.homepage) + '" target="_blank" rel="noopener">官网 / 手动下载</a>'
+      : '';
+    var actions = '';
+    var upgrade = needsGpuUpgrade(tool);
+    if (upgrade) {
+      actions = [
+        '<div class="tool-actions">',
+        '<button type="button" class="tool-btn primary" data-install="' + esc(tool.id) + '">升级为 GPU 版</button>',
+        '<span class="tool-note">检测到 NVIDIA 显卡，当前是 CPU 版本，点击自动重装 CUDA 版本。</span>',
+        homepage,
+        '</div>'
+      ].join('');
+    } else if (!available && installable) {
+      actions = [
+        '<div class="tool-actions">',
+        '<button type="button" class="tool-btn primary" data-install="' + esc(tool.id) + '">下载安装</button>',
+        tool.install_note ? '<span class="tool-note">' + esc(tool.install_note) + '</span>' : '',
+        homepage,
+        '</div>'
+      ].join('');
+    } else if (tool.install_note || homepage) {
+      actions = '<div class="tool-actions">'
+        + (tool.install_note ? '<span class="tool-note">' + esc(tool.install_note) + '</span>' : '')
+        + homepage
+        + '</div>';
+    }
+    return [
+      '<article class="tool-card' + (tool.required ? ' is-required' : '') + (available ? ' is-ready' : '') + '">',
+      '  <div class="tool-card-head">',
+      '    <div>',
+      '      <div class="tool-name">' + esc(tool.name),
+      tool.required ? '<span class="tool-badge required">必需</span>' : '',
+      '      </div>',
+      '      <div class="tool-tagline">' + esc(tool.tagline || '') + '</div>',
+      '    </div>',
+      '    <span class="tool-state ' + esc(stateInfo.kind) + '">' + esc(stateInfo.text) + '</span>',
+      '  </div>',
+      '  <p class="tool-desc">' + esc(tool.desc || '') + '</p>',
+      detail.length ? '<div class="tool-meta">' + detail.map(esc).join(' · ') + '</div>' : '',
+      actions,
+      '</article>'
+    ].join('');
+  }
+
+  function renderToolsSection() {
+    var data = state.data;
+    if (!data) {
+      return '<div class="catalog-empty">' + (state.loading ? '正在检测本机工具…' : '还没有工具信息') + '</div>';
+    }
+    var categories = data.categories || [];
+    var tools = data.tools || [];
+    var html = [];
+    categories.forEach(function (category) {
+      var items = tools.filter(function (tool) { return tool.category === category.id; });
+      if (!items.length) return;
+      html.push('<div class="tools-category">' + esc(category.title) + '</div>');
+      html.push('<div class="tool-grid">');
+      items.forEach(function (tool) { html.push(toolCard(tool)); });
+      html.push('</div>');
+    });
+    return html.join('');
+  }
+
+  function catalogTabs() {
+    var engines = [
+      { id: 'demucs', label: 'Demucs' },
+      { id: 'uvr', label: 'UVR / MDX / RoFormer' },
+      { id: 'pymss', label: 'PyMSS' }
+    ];
+    return engines.map(function (engine) {
+      return '<button type="button" class="catalog-tab' + (state.catalog.engine === engine.id ? ' active' : '') + '" data-cat-engine="' + engine.id + '">' + engine.label + '</button>';
+    }).join('');
+  }
+
+  function renderCatalogSection() {
+    if (state.options.compact) {
+      return [
+        '<p class="tools-hint">模型权重可以提前下载，避免首次分离时长时间等待。',
+        '打开 <a class="tools-link" href="/tools" target="_blank" rel="noopener">完整工具页</a> 浏览并预下载全部模型。</p>'
+      ].join('');
+    }
+    return [
+      '<section class="tools-section">',
+      '  <div class="tools-section-head">',
+      '    <h2>模型下载</h2>',
+      '    <span class="catalog-summary" data-role="catalog-summary">' + catalogSummaryText() + '</span>',
+      '  </div>',
+      '  <div class="catalog-toolbar">',
+      '    <div class="catalog-tabs">' + catalogTabs() + '</div>',
+      '    <input id="catalogSearch" class="catalog-search" type="search" placeholder="搜索模型名称或分类" autocomplete="off" value="' + esc(state.search) + '">',
+      '    <button type="button" class="tool-btn" id="catalogRefresh">刷新目录</button>',
+      '  </div>',
+      '  <div class="catalog-body" id="catalogBody"></div>',
+      '  <p class="tools-hint">UVR 与 PyMSS 的目录来自官方模型库；模型权重通用，GPU/CPU 由引擎运行时决定，安装 GPU 版引擎后会自动走 CUDA。</p>',
+      '</section>'
+    ].join('');
+  }
+
+  function catalogSummaryText() {
+    if (state.catalog.loading) return '正在读取模型目录…';
+    if (state.catalog.error) return state.catalog.error;
+    if (!state.catalog.loaded) return '选择引擎后加载';
+    return '已下载 ' + state.catalog.cached + ' / ' + state.catalog.total;
+  }
+
+  function groupModels(items, engine) {
+    var groups = {};
+    items.forEach(function (item) {
+      var group = item.group || '其他';
+      if (!groups[group]) groups[group] = [];
+      groups[group].push(item);
+    });
+    var preferred = engine === 'demucs'
+      ? ['推荐', '多轨', '更多模型']
+      : ['人声 / 伴奏', '高精度 RoFormer', '四轨 / 多轨', '多轨 / 分乐器', '修复 / 降噪', '降噪 / 去混响', '卡拉 OK', '卡拉 OK / 主唱和声', '人群 / 特殊'];
+    var keys = Object.keys(groups);
+    keys.sort(function (a, b) {
+      var indexA = preferred.indexOf(a);
+      var indexB = preferred.indexOf(b);
+      if (indexA < 0) indexA = 99;
+      if (indexB < 0) indexB = 99;
+      if (indexA !== indexB) return indexA - indexB;
+      return a.localeCompare(b);
+    });
+    return keys.map(function (key) {
+      return { title: key, models: groups[key] };
+    });
+  }
+
+  var ARCH_LABELS = {
+    'mel_band_roformer': 'Mel-Band RoFormer',
+    'bs_roformer': 'BS-RoFormer',
+    'roformer': 'RoFormer',
+    'conformer': 'Conformer',
+    'mdx23c': 'MDX23C',
+    'mdx': 'MDX-Net',
+    'mdxc': 'MDX-Net C',
+    'vr': 'VR Arch',
+    'scnet': 'SCNet',
+    'apollo': 'Apollo',
+    'bandit': 'Bandit',
+    'bandit_v2': 'Bandit v2',
+    'htdemucs': 'HTDemucs',
+    'demucs': 'Demucs',
+    'legacy_demucs': 'Demucs',
+    'legacy_tasnet': 'TasNet',
+    'spleeter': 'Spleeter'
+  };
+
+  var STEM_LABELS = {
+    vocals: '人声',
+    vocal: '人声',
+    voices: '人声',
+    instrumental: '伴奏',
+    instrument: '伴奏',
+    accompaniment: '伴奏',
+    drums: '鼓',
+    bass: '贝斯',
+    other: '其他',
+    piano: '钢琴',
+    guitar: '吉他',
+    crowd: '人群',
+    speech: '语音',
+    music: '音乐',
+    noise: '噪声',
+    reverb: '混响',
+    dry: '干声',
+    echo: '回声',
+    karaoke: '卡拉OK',
+    lead: '主唱',
+    backing: '和声',
+    aspiration: '气声',
+    bleed: '串音',
+    sfx: '音效',
+    effects: '音效',
+    center: '中置',
+    wide: '宽声场',
+    similarity: '相似',
+    difference: '差异',
+    restored: '修复',
+    clean: '干净'
+  };
+
+  function archLabel(value) {
+    var text = String(value || '').trim();
+    if (!text) return '';
+    return ARCH_LABELS[text.toLowerCase()] || text;
+  }
+
+  function stemLabel(value) {
+    var text = String(value || '').trim();
+    if (!text) return '';
+    return text
+      .split('/')
+      .map(function (part) {
+        var item = part.trim();
+        if (!item) return '';
+        var label = STEM_LABELS[item.toLowerCase()];
+        if (label) return label;
+        var negative = item.toLowerCase().match(/^no\s+(.+)$/);
+        if (negative && STEM_LABELS[negative[1]]) return '无' + STEM_LABELS[negative[1]];
+        return item;
+      })
+      .filter(Boolean)
+      .join(' / ');
+  }
+
+  function modelRow(item, engine) {
+    var cached = Boolean(item.cached || item.reused_from);
+    var meta = [];
+    if (item.arch) meta.push(archLabel(item.arch));
+    if (item.stems && item.stems.length) meta.push(item.stems.map(stemLabel).join(' / '));
+    var size = formatBytes(item.size);
+    if (size) meta.push(size);
+    if (item.supported === false) meta.push('当前版本不支持');
+    var engineTool = (state.data && state.data.tools || []).find(function (tool) { return tool.id === engine; });
+    var engineReady = Boolean(engineTool && engineTool.status && engineTool.status.available);
+    var canDownload = engine !== 'demucs' && engineReady && !cached;
+    var action = '';
+    if (canDownload) {
+      action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '">下载</button>';
+    } else if (engine !== 'demucs' && !cached) {
+      action = '<span class="catalog-badge">先安装引擎</span>';
+    }
+    var label = String(item.label || item.id);
+    var showId = label.toLowerCase() !== String(item.id).toLowerCase();
+    return [
+      '<div class="catalog-model' + (cached ? ' is-cached' : '') + '">',
+      '  <div class="catalog-model-main">',
+      '    <span class="catalog-model-name">' + esc(label) + '</span>',
+      showId ? '    <span class="catalog-model-id">' + esc(item.id) + '</span>' : '',
+      '  </div>',
+      meta.length ? '<span class="catalog-model-meta">' + esc(meta.join(' · ')) + '</span>' : '',
+      '  <span class="catalog-badge' + (cached ? ' ok' : '') + '">' + (item.reused_from ? '复用本地' : cached ? '已下载' : '未下载') + '</span>',
+      action,
+      '</div>'
+    ].join('');
+  }
+
+  function renderCatalogBody() {
+    var body = state.root.querySelector('#catalogBody');
+    if (!body) return;
+    if (state.catalog.loading && !state.catalog.items.length) {
+      body.innerHTML = '<div class="catalog-empty">正在读取模型目录…</div>';
+      return;
+    }
+    if (state.catalog.error) {
+      body.innerHTML = '<div class="catalog-empty">' + esc(state.catalog.error) + '</div>';
+      return;
+    }
+    var keyword = state.search.trim().toLowerCase();
+    var items = state.catalog.items.filter(function (item) {
+      if (!keyword) return true;
+      return (String(item.label || '') + ' ' + String(item.id || '') + ' ' + String(item.group || '')).toLowerCase().indexOf(keyword) >= 0;
+    });
+    if (!items.length) {
+      body.innerHTML = '<div class="catalog-empty">没有匹配的模型</div>';
+      return;
+    }
+    var groups = groupModels(items, state.catalog.engine);
+    var html = [];
+    groups.forEach(function (group) {
+      html.push('<h3 class="catalog-group-title">' + esc(group.title) + ' · ' + group.models.length + '</h3>');
+      html.push('<div class="catalog-list">');
+      group.models.forEach(function (item) { html.push(modelRow(item, state.catalog.engine)); });
+      html.push('</div>');
+    });
+    body.innerHTML = html.join('');
+    var summary = state.root.querySelector('[data-role="catalog-summary"]');
+    if (summary) summary.textContent = catalogSummaryText();
+  }
+
+  function renderTask() {
+    var box = state.root.querySelector('[data-role="tools-task"]');
+    if (!box) return;
+    var task = state.task;
+    var active = Boolean(task || state.busy);
+    box.classList.toggle('hidden', !active);
+    if (!active) return;
+    var message = box.querySelector('[data-role="task-message"]');
+    var pctEl = box.querySelector('[data-role="task-pct"]');
+    var fill = box.querySelector('[data-role="task-fill"]');
+    var log = box.querySelector('[data-role="task-log"]');
+    var progress = task && typeof task.progress === 'number' ? task.progress : 0;
+    var pct = Math.max(0, Math.min(100, Math.round(progress * 100)));
+    var labels = { queued: '排队中', running: '进行中', done: '完成', error: '失败', cancelled: '已取消' };
+    var status = task && task.status ? task.status : 'running';
+    if (message) {
+      message.textContent = (task && (task.message || task.error)) || (state.busy ? state.busy.label : '');
+      if (labels[status] && status !== 'running') message.textContent += ' · ' + labels[status];
+    }
+    if (pctEl) pctEl.textContent = pct + '%';
+    if (fill) fill.style.width = pct + '%';
+    if (log) {
+      log.textContent = (task && task.log) || (state.busy ? state.busy.label : '');
+      log.scrollTop = log.scrollHeight;
+    }
+    var busy = Boolean(state.busy || state.installQueue);
+    state.root.querySelectorAll('[data-install]').forEach(function (button) {
+      button.disabled = busy;
+      if (busy && state.activeInstallId && button.getAttribute('data-install') === state.activeInstallId) {
+        button.textContent = '安装中…';
+      }
+    });
+    var installAll = state.root.querySelector('#toolsInstallAll');
+    if (installAll) installAll.disabled = busy;
+  }
+
+  function render() {
+    if (!state.root) return;
+    var toolsHtml = state.data
+      ? renderToolsSection()
+      : '<div class="catalog-empty">' + (state.loading ? '正在检测本机工具…' : '等待检测') + '</div>';
+    var missingInstallable = state.data
+      ? state.data.tools.filter(function (tool) {
+        return (!tool.detect_only && tool.id !== 'rubberband')
+          && (!(tool.status && tool.status.available) || needsGpuUpgrade(tool));
+      }).length
+      : 0;
+    var gpu = state.gpu || {};
+    var gpuText = gpu.cuda
+      ? '已检测到 ' + (gpu.name || 'NVIDIA GPU') + ' · 优先安装 GPU 版本'
+      : (gpu.name ? '检测到 ' + gpu.name + '，但没有可用的 CUDA · 安装 CPU 版本' : '未检测到可用 GPU · 安装 CPU 版本');
+    state.root.innerHTML = [
+      '<div class="tools-head">',
+      '  <div>',
+      '    <h1>' + (state.options.compact ? '工具与运行环境' : '工具与模型中心') + '</h1>',
+      '    <p>' + (state.options.compact
+        ? 'FFmpeg 为必需组件；分离引擎可稍后安装，不影响基础编辑。'
+        : 'FFmpeg 为必需组件；Demucs、UVR、PyMSS 与模型权重都可以在这里按需下载。') + '</p>',
+      '    <p class="gpu-line">' + esc(gpuText) + '</p>',
+      '  </div>',
+      '  <div class="tools-head-actions">',
+      missingInstallable > 0
+        ? '<button type="button" class="tool-btn primary" id="toolsInstallAll">一键安装 / 升级（' + missingInstallable + '）</button>'
+        : '',
+      '    <button type="button" class="tool-btn" id="toolsRefresh">重新检测</button>',
+      '  </div>',
+      '</div>',
+      '<section class="tools-section">',
+      '  <div class="tools-section-head"><h2>工具</h2><span class="sub">' + (state.loading ? '检测中…' : '安装完成后无需重启') + '</span></div>',
+      toolsHtml,
+      '</section>',
+      renderCatalogSection(),
+      '<div class="tools-task hidden" data-role="tools-task">',
+      '  <div class="tools-task-head"><span data-role="task-message"></span><span data-role="task-pct">0%</span><button type="button" class="tools-task-close" data-role="task-close" title="关闭">×</button></div>',
+      '  <div class="tools-progress"><div class="tools-progress-fill" data-role="task-fill"></div></div>',
+      '  <pre class="tools-log" data-role="task-log"></pre>',
+      '</div>'
+    ].join('');
+    bind();
+    renderTask();
+    if (!state.options.compact) {
+      renderCatalogBody();
+      if (!state.catalog.loaded && !state.catalog.loading) loadCatalog(state.catalog.engine);
+    }
+  }
+
+  function bind() {
+    var refresh = state.root.querySelector('#toolsRefresh');
+    if (refresh) {
+      refresh.addEventListener('click', function () { loadTools(true); });
+    }
+    var installAll = state.root.querySelector('#toolsInstallAll');
+    if (installAll) {
+      installAll.addEventListener('click', installAllMissing);
+    }
+    var taskClose = state.root.querySelector('[data-role="task-close"]');
+    if (taskClose) {
+      taskClose.addEventListener('click', function () {
+        state.task = null;
+        state.busy = null;
+        renderTask();
+      });
+    }
+    state.root.querySelectorAll('[data-install]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        installTool(button.getAttribute('data-install'));
+      });
+    });
+    state.root.querySelectorAll('[data-cat-engine]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var engine = button.getAttribute('data-cat-engine');
+        if (engine === state.catalog.engine && state.catalog.loaded) return;
+        state.catalog.engine = engine;
+        state.catalog.items = [];
+        state.catalog.total = 0;
+        state.catalog.cached = 0;
+        state.catalog.loaded = false;
+        state.search = '';
+        try { localStorage.setItem('musicx.tools.engine', engine); } catch (err) { /* 忽略 */ }
+        render();
+      });
+    });
+    var search = state.root.querySelector('#catalogSearch');
+    if (search) {
+      search.addEventListener('input', function () {
+        state.search = search.value;
+        renderCatalogBody();
+      });
+    }
+    var catalogRefresh = state.root.querySelector('#catalogRefresh');
+    if (catalogRefresh) {
+      catalogRefresh.addEventListener('click', function () {
+        loadCatalog(state.catalog.engine, true);
+      });
+    }
+    state.root.querySelectorAll('[data-download]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        downloadModel(button.getAttribute('data-engine'), button.getAttribute('data-download'));
+      });
+    });
+  }
+
+  function loadTools(force) {
+    state.loading = true;
+    if (!state.data) render();
+    api('/api/tools' + (force ? '?force=1' : '')).then(function (data) {
+      state.data = data;
+      state.gpu = (data.system && data.system.gpu) || null;
+      state.loading = false;
+      render();
+    }).catch(function (error) {
+      state.loading = false;
+      state.data = null;
+      render();
+      setTaskError(error.message);
+    });
+  }
+
+  function loadCatalog(engine, force) {
+    state.catalog.engine = engine;
+    state.catalog.loading = true;
+    state.catalog.error = '';
+    renderCatalogBody();
+    var summary = state.root.querySelector('[data-role="catalog-summary"]');
+    if (summary) summary.textContent = catalogSummaryText();
+    api('/api/models/catalog?engine=' + encodeURIComponent(engine) + (force ? '&force=1' : '')).then(function (data) {
+      state.catalog.items = data.models || [];
+      state.catalog.total = Number(data.total || 0);
+      state.catalog.cached = Number(data.cached || 0);
+      state.catalog.loaded = true;
+      state.catalog.loading = false;
+      renderCatalogBody();
+    }).catch(function (error) {
+      state.catalog.loading = false;
+      state.catalog.loaded = true;
+      state.catalog.error = error.message;
+      renderCatalogBody();
+    });
+  }
+
+  function setTaskError(message) {
+    state.busy = null;
+    state.task = { status: 'error', message: message, progress: 0, log: message };
+    renderTask();
+  }
+
+  function pollTask(taskId, label, onDone) {
+    state.busy = { id: taskId, label: label };
+    state.task = { status: 'queued', message: label, progress: 0, log: '' };
+    renderTask();
+    clearTimeout(state.pollTimer);
+    var tick = function () {
+      api('/api/tasks/' + encodeURIComponent(taskId)).then(function (task) {
+        state.task = task;
+        renderTask();
+        if (task.status === 'done' || task.status === 'error' || task.status === 'cancelled') {
+          state.busy = null;
+          state.activeInstallId = '';
+          if (onDone) onDone(task.status === 'done', task);
+          return;
+        }
+        state.pollTimer = setTimeout(tick, 800);
+      }).catch(function (error) {
+        state.activeInstallId = '';
+        setTaskError(error.message);
+      });
+    };
+    tick();
+  }
+
+  function installTool(toolId, options) {
+    options = options || {};
+    if (state.busy) return;
+    state.activeInstallId = toolId;
+    state.busy = { label: options.label || ('正在安装 ' + toolId + '…') };
+    state.task = { status: 'running', message: '正在启动安装…', progress: 0.01, log: '' };
+    renderTask();
+    api('/api/tools/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: toolId })
+    }).then(function (data) {
+      pollTask(data.task_id, options.label || ('正在安装 ' + toolId + '…'), function (success) {
+        if (!options.silent) loadTools(true);
+        if (options.onDone) options.onDone(success);
+      });
+    }).catch(function (error) {
+      state.activeInstallId = '';
+      setTaskError(error.message);
+      loadTools(true);
+      if (options.onDone) options.onDone(false);
+    });
+  }
+
+  function installAllMissing() {
+    if (!state.data || state.installQueue) return;
+    var missing = state.data.tools
+      .filter(function (tool) {
+        return (!tool.detect_only && tool.id !== 'rubberband')
+          && (!(tool.status && tool.status.available) || needsGpuUpgrade(tool));
+      })
+      .map(function (tool) { return tool.id; });
+    if (!missing.length) {
+      state.task = { status: 'done', message: '全部工具已安装', progress: 1, log: '' };
+      renderTask();
+      return;
+    }
+    state.installQueue = missing.slice();
+    state.batchIndex = 0;
+    state.batchTotal = missing.length;
+    runNextInstall();
+  }
+
+  function runNextInstall() {
+    if (!state.installQueue || !state.installQueue.length) {
+      state.installQueue = null;
+      state.batchTotal = 0;
+      loadTools(true);
+      return;
+    }
+    var toolId = state.installQueue.shift();
+    state.batchIndex += 1;
+    installTool(toolId, {
+      silent: true,
+      label: '一键安装 ' + state.batchIndex + '/' + state.batchTotal + '：' + toolId,
+      onDone: function () { runNextInstall(); }
+    });
+  }
+
+  function downloadModel(engine, model) {
+    if (state.busy) return;
+    state.task = { status: 'running', message: '正在启动下载…', progress: 0.01, log: '' };
+    renderTask();
+    api('/api/models/download', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ engine: engine, model: model })
+    }).then(function (data) {
+      pollTask(data.task_id, '正在下载模型…', function (success) {
+        if (!success) return;
+        loadCatalog(engine, true);
+        loadTools(false);
+      });
+    }).catch(function (error) {
+      setTaskError(error.message);
+    });
+  }
+
+  function mount(root, options) {
+    if (!root) return;
+    state.root = root;
+    state.options = Object.assign({ compact: false }, options || {});
+    try {
+      var saved = localStorage.getItem('musicx.tools.engine');
+      if (saved === 'demucs' || saved === 'uvr' || saved === 'pymss') state.catalog.engine = saved;
+    } catch (err) { /* 忽略 */ }
+    render();
+    loadTools(false);
+  }
+
+  window.MusicxTools = {
+    mount: mount,
+    refresh: function () {
+      loadTools(true);
+      if (state.catalog.loaded) loadCatalog(state.catalog.engine, true);
+    }
+  };
+})();

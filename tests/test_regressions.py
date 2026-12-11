@@ -11,10 +11,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app as musicx
-import models_registry
-import separation
-import uvr_runner
-import waveform_cache
+from musicx.separation import models_registry, separation
+from musicx.tools import installers as tool_installers
+from musicx.audio import waveform_cache
 
 
 class ModelScanTest(unittest.TestCase):
@@ -175,23 +174,42 @@ class ModelDiscoveryTest(unittest.TestCase):
                 self.assertEqual(runtimes, 2)
 
 
-class CudaDllDirectoryTest(unittest.TestCase):
-    def test_dll_directory_handles_are_kept_alive(self):
-        handle = object()
-        directory = Path("cuda")
-        original_count = len(uvr_runner._DLL_DIRECTORY_HANDLES)
-        fake_runtime = types.SimpleNamespace()
-        with (
-            patch.object(uvr_runner, "_cuda_dll_dirs", return_value=[directory]),
-            patch.object(uvr_runner.os, "name", "nt"),
-            patch.object(uvr_runner.os, "add_dll_directory", return_value=handle),
-            patch.dict(sys.modules, {"onnxruntime": fake_runtime}),
-        ):
-            uvr_runner.prepare_gpu("cuda")
-        try:
-            self.assertIn(handle, uvr_runner._DLL_DIRECTORY_HANDLES)
-        finally:
-            del uvr_runner._DLL_DIRECTORY_HANDLES[original_count:]
+class TorchVariantPlanTest(unittest.TestCase):
+    """有显卡时不能让 CPU 版 PyTorch 被当成“已安装”跳过升级。"""
+
+    python = Path(sys.executable)
+    cuda_gpu = {"cuda": True, "name": "NVIDIA GeForce RTX 5060", "vendor": "NVIDIA"}
+    cpu_gpu = {"cuda": False, "name": "Intel UHD", "vendor": "Intel"}
+
+    def plan(self, state, gpu_info):
+        with patch.object(tool_installers, "torch_state", return_value=state):
+            return tool_installers.torch_install_plan(self.python, ["torch", "torchaudio"], gpu_info)
+
+    def test_cpu_install_is_forced_to_gpu(self):
+        plan = self.plan("cpu", self.cuda_gpu)
+        self.assertEqual(plan["action"], "reinstall")
+        # pip 用 --force-reinstall，uv 用 --reinstall，两者都表示"重装覆盖"
+        flags = set(plan["args"])
+        self.assertTrue(
+            {"--force-reinstall", "--reinstall"} & flags,
+            f"缺少重装参数：{plan['args']}",
+        )
+        self.assertIn("https://download.pytorch.org/whl/cu128", plan["args"])
+
+    def test_cuda_install_is_skipped(self):
+        plan = self.plan("cuda:12.8", self.cuda_gpu)
+        self.assertEqual(plan["action"], "skip")
+        self.assertEqual(plan["args"], [])
+
+    def test_cpu_install_without_gpu_is_skipped(self):
+        plan = self.plan("cpu", self.cpu_gpu)
+        self.assertEqual(plan["action"], "skip")
+
+    def test_missing_torch_installs_without_force(self):
+        plan = self.plan("missing", self.cuda_gpu)
+        self.assertEqual(plan["action"], "install")
+        flags = set(plan["args"])
+        self.assertFalse({"--force-reinstall", "--reinstall"} & flags)
 
 
 class ModelIdValidationTest(unittest.TestCase):

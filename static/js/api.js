@@ -205,7 +205,46 @@ export const api = {
 
   getEngines: (force = false) => request(`/api/engines${force ? "?force=1" : ""}`),
 
+  aiDenoise: (clipId) => request(`/api/clips/${clipId}/ai-denoise`, { method: "POST" }),
+
+  masterClip: (clipId, formData) => request(`/api/clips/${clipId}/master`, {
+    method: "POST",
+    body: formData,
+  }),
+
+  transcribeClip: (clipId, options = {}) => request(`/api/clips/${clipId}/transcribe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(options),
+  }),
+
+  analyzeMusic: (clipId) => request(`/api/clips/${clipId}/music-analysis`, { method: "POST" }),
+
+  importFromUrl: (url) => request("/api/assets/from-url", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  }),
+
   getModels: () => request("/api/models"),
+
+  getTools: (force = false) => request(`/api/tools${force ? "?force=1" : ""}`),
+
+  installTool: (id) => request("/api/tools/install", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id }),
+  }),
+
+  getModelCatalog: (engine, force = false) => request(
+    `/api/models/catalog?engine=${encodeURIComponent(engine)}${force ? "&force=1" : ""}`,
+  ),
+
+  downloadModel: (engine, model) => request("/api/models/download", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ engine, model }),
+  }),
 
   scanModels: () => request("/api/models/scan", { method: "POST" }),
 

@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>工具与模型 · Musicx</title>
+  <link rel="icon" href="/static/assets/MusicxLogo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/setup.css">
+  <link rel="stylesheet" href="/static/css/tools.css">
+</head>
+<body class="tools-page">
+  <div class="tools-top">
+    <div class="brand">
+      <img src="/static/assets/MusicxLogo.svg" alt="" width="20" height="20">
+      <span class="mark">MUSICX</span>
+      <span class="sub">工具与模型</span>
+    </div>
+    <a class="back" href="/">返回工作区</a>
+  </div>
+
+  <main class="tools-wrap">
+    <section class="tools-card">
+      <div id="toolsRoot"></div>
+    </section>
+  </main>
+
+  <script src="/static/js/tools.js"></script>
+  <script>
+    MusicxTools.mount(document.getElementById('toolsRoot'), { compact: false });
+  </script>
+</body>
+</html>

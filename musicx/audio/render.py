@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from audio import (
+from musicx.audio.audio import (
     AUDIO_SPEC,
     envelope_expression,
     eq_filters_for_bands,

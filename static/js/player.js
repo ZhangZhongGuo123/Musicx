@@ -5,6 +5,7 @@ export class Player {
   constructor() {
     this.ctx = null;
     this.buffers = new Map();
+    this.pendingDecodes = new Map();
     this.nodes = [];
     this.trackGains = new Map();
     this.trackEq = new Map();
@@ -30,12 +31,60 @@ export class Player {
   async decode(asset) {
     if (!asset) throw new Error("素材不存在");
     if (this.buffers.has(asset.id)) return this.buffers.get(asset.id);
-    const response = await fetch(asset.url);
-    if (!response.ok) throw new Error(`读取 ${asset.name} 失败`);
-    const data = await response.arrayBuffer();
-    const buffer = await this.ensureContext().decodeAudioData(data);
-    this.buffers.set(asset.id, buffer);
-    return buffer;
+    // 启动预热和首次播放可能同时请求同一素材，复用同一个解码任务
+    if (this.pendingDecodes.has(asset.id)) return this.pendingDecodes.get(asset.id);
+    const task = (async () => {
+      const response = await fetch(asset.url);
+      if (!response.ok) throw new Error(`读取 ${asset.name} 失败`);
+      const data = await response.arrayBuffer();
+      const buffer = await this.ensureContext().decodeAudioData(data);
+      this.buffers.set(asset.id, buffer);
+      return buffer;
+    })().finally(() => {
+      this.pendingDecodes.delete(asset.id);
+    });
+    this.pendingDecodes.set(asset.id, task);
+    return task;
+  }
+
+  // 启动阶段把时间线用到的素材预先取回并解码，避免第一次点播放时整段卡住
+  async preload(state, onProgress) {
+    const ids = [];
+    const seen = new Set();
+    for (const track of state.tracks) {
+      for (const clip of track.clips) {
+        if (!seen.has(clip.asset_id)) {
+          seen.add(clip.asset_id);
+          ids.push(clip.asset_id);
+        }
+      }
+    }
+    const total = ids.length;
+    if (!total) return { total: 0, failed: 0 };
+
+    this.ensureContext();
+    let cursor = 0;
+    let done = 0;
+    let failed = 0;
+    const worker = async () => {
+      while (cursor < total) {
+        const id = ids[cursor];
+        cursor += 1;
+        const asset = state.assetMap.get(id);
+        try {
+          await this.decode(asset);
+        } catch (error) {
+          failed += 1;
+        }
+        done += 1;
+        if (onProgress) onProgress(done / total, asset, done, total);
+      }
+    };
+    const workers = [];
+    const concurrency = Math.min(3, total);
+    for (let index = 0; index < concurrency; index += 1) workers.push(worker());
+    await Promise.all(workers);
+    return { total, failed };
   }
 
   async play(from, state) {

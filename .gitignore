@@ -1,5 +1,6 @@
 .venv/
-.venv-uvr/
+.venv-*/
+.uv-cache/
 __pycache__/
 *.py[cod]
 data/

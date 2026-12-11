@@ -13,13 +13,11 @@ import time
 import uuid
 from pathlib import Path
 
-import db
-import media
-import tasks
-from media import safe_file_stem, serialize_asset, serialize_clip
-from render import format_command
-from tasks import _set_task, _task_cancelled
-from waveform_cache import compute_peaks, probe_audio, write_peak_cache
+from musicx.core import db, media, tasks
+from musicx.core.media import safe_file_stem, serialize_asset, serialize_clip
+from musicx.audio.render import format_command
+from musicx.core.tasks import _set_task, _task_cancelled
+from musicx.audio.waveform_cache import compute_peaks, probe_audio, write_peak_cache
 
 ASSET_DIR = Path("data") / "assets"
 FFMPEG = "ffmpeg"

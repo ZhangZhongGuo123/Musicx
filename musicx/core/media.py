@@ -10,9 +10,9 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-import db
-from audio import parse_envelope
-from waveform_cache import (
+from musicx.core import db
+from musicx.audio.audio import parse_envelope
+from musicx.audio.waveform_cache import (
     compute_peaks,
     probe_audio,
     start_wave_build,

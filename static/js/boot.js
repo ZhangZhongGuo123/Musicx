@@ -16,8 +16,7 @@
             '<line id="bootPlayhead" x1="0" y1="10" x2="0" y2="130" stroke="#22d3ee" stroke-width="1.5" opacity="0.9"></line>' +
           '</svg>' +
         '</div>' +
-        '<div class="boot-status"><span id="bootStatus">正在初始化音频引擎</span><span id="bootPct" class="boot-pct">0%</span></div>' +
-        '<div class="boot-actions"><button type="button" id="bootEnter" class="boot-btn primary" disabled>进入工作区</button></div>' +
+        '<div class="boot-status"><span id="bootStatus">正在准备工作区</span><span id="bootPct" class="boot-pct">0%</span></div>' +
       '</div>' +
       '<button type="button" id="bootSkip" class="boot-skip">跳过</button>' +
     '</div>';
@@ -35,15 +34,15 @@
     var playhead = root.querySelector('#bootPlayhead');
     var statusEl = root.querySelector('#bootStatus');
     var pctEl = root.querySelector('#bootPct');
-    var enterBtn = root.querySelector('#bootEnter');
     var skipBtn = root.querySelector('#bootSkip');
     var NS = 'http://www.w3.org/2000/svg';
     var TOTAL = 96;
     var PITCH = 640 / TOTAL;
     var BAR = 3.6;
-    var DUR = 2400;
-    var raf = 0;
-    var t0 = 0;
+    var dismissed = false;
+    var finished = false;
+    var sawProgress = false;
+    var progress = 0.03;
 
     var seed = 2026;
     function rnd() {
@@ -67,34 +66,39 @@
       });
     }
 
-    function setProgress(p) {
-      rect.setAttribute('width', (640 * p).toFixed(1));
-      var px = Math.min(638, Math.max(2, 640 * p));
+    // 进度只增不减，避免真实进度和动画互相回退
+    function applyProgress(p, text) {
+      progress = Math.max(progress, Math.min(1, Number(p) || 0));
+      rect.setAttribute('width', (640 * progress).toFixed(1));
+      var px = Math.min(638, Math.max(2, 640 * progress));
       playhead.setAttribute('x1', px);
       playhead.setAttribute('x2', px);
-      playhead.setAttribute('opacity', p >= 1 ? '0' : '0.9');
-      pctEl.textContent = Math.round(p * 100) + '%';
-      statusEl.textContent = p >= 1 ? '就绪 · 即将进入工作区'
-        : p < 0.25 ? '正在初始化音频引擎'
-        : p < 0.6 ? '正在加载 Demucs 模型'
-        : p < 0.85 ? '正在解码波形峰值'
-        : '正在准备界面';
+      playhead.setAttribute('opacity', progress >= 1 ? '0' : '0.9');
+      pctEl.textContent = Math.round(progress * 100) + '%';
+      if (text) {
+        statusEl.textContent = text;
+      } else if (progress >= 1) {
+        statusEl.textContent = '就绪 · 即将进入工作区';
+      }
+      root.classList.toggle('is-ready', progress >= 1);
     }
 
-    function tick(now) {
-      if (!t0) t0 = now;
-      var p = Math.min(1, (now - t0) / DUR);
-      setProgress(p);
-      if (p < 1) {
-        raf = requestAnimationFrame(tick);
-      } else {
-        root.classList.add('is-ready');
-        enterBtn.disabled = false;
-      }
+    function setProgress(p, text) {
+      if (finished || dismissed) return;
+      sawProgress = true;
+      applyProgress(p, text);
+    }
+
+    function finish() {
+      if (finished || dismissed) return;
+      finished = true;
+      applyProgress(1, '就绪 · 即将进入工作区');
+      window.setTimeout(dismiss, 420);
     }
 
     function dismiss() {
-      if (raf) cancelAnimationFrame(raf);
+      if (dismissed) return;
+      dismissed = true;
       root.classList.add('is-hidden');
       document.body.classList.remove('boot-lock');
       window.setTimeout(function () {
@@ -102,11 +106,23 @@
       }, 260);
     }
 
-    enterBtn.addEventListener('click', dismiss);
-    skipBtn.addEventListener('click', dismiss);
+    skipBtn.addEventListener('click', finish);
 
-    setProgress(0);
-    raf = requestAnimationFrame(tick);
+    // 工作区脚本没有上报进度时（例如前端异常）自动放行，避免永久卡在启动页
+    window.setTimeout(function () {
+      if (!sawProgress) finish();
+    }, 8000);
+    window.setTimeout(finish, 60000);
+
+    window.MusicxBoot = {
+      setProgress: setProgress,
+      finish: finish,
+      setStatus: function (text) {
+        if (text && !finished && !dismissed) statusEl.textContent = text;
+      }
+    };
+
+    applyProgress(progress, '正在准备工作区');
   }
 
   if (document.body) {
