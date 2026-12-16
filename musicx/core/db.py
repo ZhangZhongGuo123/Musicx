@@ -65,7 +65,9 @@ CREATE TABLE IF NOT EXISTS clips (
     gain REAL NOT NULL DEFAULT 1.0,
     fade_in REAL NOT NULL DEFAULT 0,
     fade_out REAL NOT NULL DEFAULT 0,
-    envelope TEXT NOT NULL DEFAULT '[]'
+    envelope TEXT NOT NULL DEFAULT '[]',
+    rack TEXT NOT NULL DEFAULT '',
+    rack_source_id TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_clips_track ON clips(track_id);
@@ -177,6 +179,10 @@ _MIGRATIONS: dict[str, dict[str, str]] = {
     },
     "clips": {
         "envelope": "TEXT NOT NULL DEFAULT '[]'",
+        # 效果机架：rack 存用户调好的链，rack_source_id 指回未经处理的原始素材，
+        # 每次重渲染都从原件出发，避免"越叠越糊"
+        "rack": "TEXT NOT NULL DEFAULT ''",
+        "rack_source_id": "TEXT NOT NULL DEFAULT ''",
     },
     "remixes": {
         "source_asset_id": "TEXT NOT NULL DEFAULT ''",

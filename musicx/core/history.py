@@ -189,7 +189,8 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
         for clip in snapshot["clips"]:
             conn.execute(
                 "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
-                "gain, fade_in, fade_out, envelope) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "gain, fade_in, fade_out, envelope, rack, rack_source_id) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     clip["id"],
                     clip["track_id"],
@@ -202,6 +203,10 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
                     clip["fade_in"],
                     clip["fade_out"],
                     clip.get("envelope") or "[]",
+                    # 效果机架必须跟着快照回来：否则撤销后片段还是"已渲染"的样子却没有机架，
+                    # 再调效果就会从渲染结果继续叠，越叠越糊
+                    clip.get("rack") or "",
+                    clip.get("rack_source_id") or "",
                 ),
             )
         conn.execute("DELETE FROM markers WHERE project_id = ?", (project_id,))

@@ -604,3 +604,43 @@ body.tools-page .tools-task .tools-log {
     width: calc(100vw - 20px);
   }
 }
+
+/* ---- 目录行的下载状态（行内进度 / 错误 / 重试） ---- */
+
+.catalog-model-item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.catalog-model.is-downloading {
+  border-color: rgba(34, 211, 238, 0.35);
+  background: rgba(16, 26, 31, 0.85);
+}
+
+.catalog-row-progress {
+  height: 3px;
+  border-radius: 2px;
+  background: #121b21;
+  overflow: hidden;
+}
+
+.catalog-row-progress.hidden { display: none; }
+
+.catalog-row-fill {
+  width: 0;
+  height: 100%;
+  border-radius: 2px;
+  background: #22d3ee;
+  transition: width 0.25s ease;
+}
+
+.catalog-row-error {
+  padding: 2px 4px 0;
+  font-size: 11px;
+  line-height: 16px;
+  color: #f87171;
+  word-break: break-word;
+}
+
+.catalog-row-error.hidden { display: none; }

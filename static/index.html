@@ -56,6 +56,14 @@
           <button id="btnSnap" class="icon-btn" title="吸附到节拍网格（拖动时按住 Shift 可自由移动）"><i class="ui-icon icon-grid"></i></button>
           <button id="btnDetectBpm" class="icon-btn" title="测速：选中片段时测选中范围，否则从第一条有音频的轨道自动检测"><i class="ui-icon icon-tempo"></i></button>
           <button id="btnMetronome" class="icon-btn" title="节拍器：播放时按 BPM 与拍号发出强弱拍"><i class="ui-icon icon-metronome"></i></button>
+          <select id="playRate" class="tempo-sig rate-select" title="监听速度：只影响播放快慢，不改工程内容（变速不变调）">
+            <option value="0.5">0.5×</option>
+            <option value="0.75">0.75×</option>
+            <option value="1" selected>1×</option>
+            <option value="1.25">1.25×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2×</option>
+          </select>
         </div>
 
         <div class="tb-fill"></div>
@@ -102,7 +110,7 @@
         <span class="tb-sep"></span>
         <div class="tb-group view-tools">
           <button id="btnToggleLibrary" class="icon-btn" title="显示 / 隐藏素材库"><i class="ui-icon icon-panel"></i></button>
-          <button id="btnImport" class="icon-btn" title="导入音频并插入当前轨道"><i class="ui-icon icon-attachment"></i></button>
+          <button id="btnImport" class="icon-btn" title="导入音频或视频（视频自动提取音轨）并插入当前轨道"><i class="ui-icon icon-attachment"></i></button>
           <button id="btnSpectrum" class="icon-btn" title="切换波形 / 频谱视图"><i class="ui-icon icon-waves"></i></button>
         </div>
 
@@ -222,14 +230,6 @@
           <div id="separator" class="processor hidden"></div>
           <div id="mixer" class="processor hidden"></div>
         </section>
-
-        <section class="panel command-panel collapsed" id="commandPanel">
-          <div class="panel-head">
-            <button class="panel-toggle" id="btnToggleCmd"><span class="caret">▸</span>命令预览</button>
-            <button id="btnCopyCmd" class="mini">复制</button>
-          </div>
-          <pre id="commandPreview" class="command"></pre>
-        </section>
       </aside>
     </main>
 
@@ -248,7 +248,7 @@
     </footer>
   </div>
 
-  <input type="file" id="fileInput" accept="audio/*,.wma,.aiff,.aif,.aifc,.ape,.dsf,.dff,.mka,.tak,.wv,.amr,.ac3,.dts,.caf,.mp4,.m4a,.opus" multiple hidden>
+  <input type="file" id="fileInput" accept="audio/*,video/*,.wma,.aiff,.aif,.aifc,.ape,.dsf,.dff,.mka,.tak,.wv,.amr,.ac3,.dts,.caf,.mp4,.m4a,.m4v,.mov,.mkv,.webm,.avi,.wmv,.flv,.ts,.m2ts,.mts,.mpg,.mpeg,.vob,.ogv,.3gp,.rmvb,.rm,.opus" multiple hidden>
   <input type="file" id="masterRefInput" accept="audio/*,.wma,.aiff,.aif" hidden>
   <div id="contextMenu" class="context-menu hidden"></div>
   <div id="spectralPanel" class="spectral-panel hidden">
@@ -275,7 +275,7 @@
     <canvas id="trackEqCanvas" class="track-eq-canvas"></canvas>
     <div id="trackEqBands" class="track-eq-band-list"></div>
   </div>
-  <div id="dropOverlay" class="drop-overlay hidden"><div>松开以导入音频或歌词</div></div>
+  <div id="dropOverlay" class="drop-overlay hidden"><div>松开以导入音频、视频（自动提取音轨）或歌词</div></div>
 
   <div id="lyricsDialog" class="modal hidden">
     <div class="modal-panel lyrics-panel">
@@ -297,6 +297,7 @@
           <button id="btnLyricsAdd" class="mini"><i class="ui-icon icon-pencil"></i>在播放头添加一句</button>
           <button id="btnLyricsTranscribe" class="mini" title="用 faster-whisper 识别选中片段的人声">AI 识别歌词</button>
           <button id="btnLyricsAddLane" class="mini">＋ 歌词轨</button>
+          <button id="btnLyricsFillDurations" class="mini" title="把当前歌词轨每句的时长补成「到下一句开始为止」，最后一句补 4 秒；已有手写时长的句子不动">补齐时长</button>
           <button id="btnLyricsPreview" class="mini">桌面歌词</button>
           <span class="lyrics-export">
             <select id="lyricsFormat">
@@ -308,9 +309,13 @@
           </span>
         </div>
         <div id="lyricsLanes" class="lyrics-lanes"></div>
+        <div class="lyrics-columns">
+          <span></span><span></span>
+          <span>开始</span><span>时长</span><span>结束</span><span>歌词</span><span></span>
+        </div>
         <div id="lyricsLines" class="lyrics-lines"></div>
         <div class="lyrics-footer">
-          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」两条歌词轨。时间线里的歌词块可直接拖动，方向键微调，Alt+↑/↓ 换轨。</span>
+          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」两条歌词轨。时间线里的歌词块可直接拖动，拖右边缘改时长，方向键微调，Alt+↑/↓ 换轨。时长留空表示「持续到下一句」。</span>
           <button id="btnLyricsSave" class="primary">保存歌词</button>
         </div>
       </div>

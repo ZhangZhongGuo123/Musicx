@@ -20,6 +20,10 @@ export const MAX_ZOOM = 2000000;
 // 保留导出：新实现不再依赖 DOM 宽度上限
 export const MAX_TIMELINE_WIDTH = 32000000;
 
+// 自绘滚动条与视口边缘的内缩，和 .tl-hbar{right:12px} / .tl-vbar{top:ruler-h;bottom:12px} 对应
+const SCROLLBAR_INSET = 12;
+const SCROLLBAR_MIN_THUMB = 28;
+
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 const FONT_UI = "'Inter', 'Microsoft YaHei', sans-serif";
 const FONT_MONO = "10px ui-monospace, Consolas, monospace";
@@ -79,6 +83,7 @@ export class Timeline {
     this._hthumb = layers.hthumb || null;
     this._vbar = layers.vbar || null;
     this._vthumb = layers.vthumb || null;
+    this._scrollSig = "";
 
     this._bindScrollbars();
 
@@ -189,7 +194,13 @@ export class Timeline {
 
   syncHeaders() {
     const inner = document.getElementById("trackHeadersInner");
-    if (inner) inner.style.transform = `translateY(${-this.scrollY}px)`;
+    if (inner) {
+      inner.style.transform = `translateY(${-this.scrollY}px)`;
+      return;
+    }
+    // 兜底：容器结构被意外替换时退回原生滚动，别让轨道名停在原地
+    const wrap = document.getElementById("trackHeaders");
+    if (wrap) wrap.scrollTop = this.scrollY;
   }
 
   sizeLayer(canvas, ctx, width, height, dpr, opaque) {
@@ -275,12 +286,13 @@ export class Timeline {
     if (this._dirty.ruler) {
       this.drawRulerLayer();
       this._dirty.ruler = false;
-      this.updateScrollbars();
     }
     if (this._dirty.overlay) {
       this.drawOverlayLayer();
       this._dirty.overlay = false;
     }
+    // 轨道增减 / 滚动 / 缩放都会改变滑块比例，统一在帧末同步一次
+    this.updateScrollbars();
   }
 
   // ------------------------------------------------------------------ 缩放/滚动
@@ -371,16 +383,32 @@ export class Timeline {
   }
 
   updateScrollbars() {
+    // 滚动条只跟这几个数有关；播放时每帧都会走 render()，没变就直接跳过，
+    // 免得 60fps 反复写同一个 transform。
+    const sig = [
+      this.width,
+      this.height,
+      Math.round(this.contentScrollWidth()),
+      Math.round(this.contentHeight()),
+      Math.round(this.scrollLeft),
+      Math.round(this.scrollY),
+      this._hbar ? this._hbar.classList.contains("hidden") : "-",
+      this._vbar ? this._vbar.classList.contains("hidden") : "-",
+    ].join("|");
+    if (sig === this._scrollSig) return;
+    this._scrollSig = sig;
+
     const hbar = this._hbar;
     const hthumb = this._hthumb;
     if (hbar && hthumb) {
-      const track = hbar.clientWidth;
+      // 尺子只能用视口尺寸量：滚动条在 display:none 时 clientWidth 为 0，
+      // 一旦按元素自身量，就会判成"该隐藏"，以后永远弹不出来。
+      const track = Math.round(this.width - SCROLLBAR_INSET);
       const total = this.contentScrollWidth();
-      if (track <= 0 || total <= track + 1) {
-        hbar.classList.add("hidden");
-      } else {
-        hbar.classList.remove("hidden");
-        const thumbWidth = Math.max(28, Math.round(track * (track / total)));
+      const overflow = track > 0 && total > track + 1;
+      hbar.classList.toggle("hidden", !overflow);
+      if (overflow) {
+        const thumbWidth = Math.max(SCROLLBAR_MIN_THUMB, Math.round(track * (track / total)));
         const maxScroll = Math.max(1, total - track);
         const left = (this.scrollLeft / maxScroll) * (track - thumbWidth);
         hthumb.style.width = `${thumbWidth}px`;
@@ -390,13 +418,12 @@ export class Timeline {
     const vbar = this._vbar;
     const vthumb = this._vthumb;
     if (vbar && vthumb) {
-      const track = vbar.clientHeight;
+      const track = Math.round(this.height - RULER_H - SCROLLBAR_INSET);
       const total = this.contentHeight();
-      if (track <= 0 || total <= this.height + 1) {
-        vbar.classList.add("hidden");
-      } else {
-        vbar.classList.remove("hidden");
-        const thumbHeight = Math.max(28, Math.round(track * (this.height / total)));
+      const overflow = track > 0 && total > this.height + 1;
+      vbar.classList.toggle("hidden", !overflow);
+      if (overflow) {
+        const thumbHeight = Math.max(SCROLLBAR_MIN_THUMB, Math.round(track * (this.height / total)));
         const maxScroll = Math.max(1, total - this.height);
         const top = (this.scrollY / maxScroll) * (track - thumbHeight);
         vthumb.style.height = `${thumbHeight}px`;
@@ -822,34 +849,33 @@ export class Timeline {
     return Math.max(0, Number(line.time) + global + local);
   }
 
-  // 歌词块几何：长度严格取歌词实际时长（下一句开始时间或格式自带的结束时间）
+  // 歌词块几何：长度取"显式时长 → 格式自带结束时间 → 下一句开始 → 兜底 4 秒"。
+  // 与 app.js 的 lyricLineEnd/lyricLineDuration 保持同一套优先级，两边不能各算一套。
   lyricChip(lane, lines, index, ctx) {
     const line = lines[index];
     const time = this.lyricsTime(lane, line);
     const x = this.timeToX(time);
-    let nextTime = null;
-    // SRT / 逐字歌词等格式自带时长，优先使用
-    const duration = Number(line.duration);
-    if (Number.isFinite(duration) && duration > 0) {
-      nextTime = time + duration;
-    } else if (line.end !== null && line.end !== undefined) {
-      const endTime = this.lyricsTime(lane, { time: line.end });
-      if (Number.isFinite(endTime) && endTime > time) nextTime = endTime;
-    }
-    if (nextTime === null) {
-      for (let next = index + 1; next < lines.length; next += 1) {
-        const value = lines[next].time;
-        if (value !== null && value !== undefined) {
-          nextTime = this.lyricsTime(lane, lines[next]);
-          break;
-        }
-      }
-    }
-    // 普通 LRC 没有结束时间：这一句一直持续到下一句；最后一句兜底 4 秒
-    if (nextTime === null || nextTime <= time) nextTime = time + 4;
+    const duration = this.lyricDuration(lane, lines, index);
+    const nextTime = time + duration;
     const span = Math.max(24, this.timeToX(nextTime) - x);
     // 不再按文字宽度截短，块的长度就是这句歌词的实际时长
-    return { x: x + 1, width: Math.max(40, span - 2), time, nextTime };
+    return { x: x + 1, width: Math.max(40, span - 2), time, nextTime, duration };
+  }
+
+  lyricDuration(lane, lines, index) {
+    const line = lines[index];
+    if (!line) return 4;
+    const start = Number(line.time);
+    if (!Number.isFinite(start)) return 4;
+    const explicit = Number(line.duration);
+    if (Number.isFinite(explicit) && explicit > 0) return explicit;
+    const endValue = Number(line.end);
+    if (Number.isFinite(endValue) && endValue > start) return endValue - start;
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const value = Number(lines[next].time);
+      if (Number.isFinite(value) && value > start) return value - start;
+    }
+    return 4;
   }
 
   drawLyricsLane(ctx) {
@@ -926,6 +952,14 @@ export class Timeline {
         ctx.fillStyle = selected ? colors.activeText : colors.text;
         ctx.fillText(line.text, chip.x + 9, top + LYRIC_LANE_H / 2);
         ctx.restore();
+        // 右边缘的时长抓手：只在块够宽时画，太窄会糊成一片
+        if (chip.width >= 44) {
+          ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;
+          ctx.globalAlpha = selected ? 0.9 : 0.55;
+          ctx.fillRect(chip.x + chip.width - 4, boxTop + 5, 1.5, boxHeight - 10);
+          ctx.fillRect(chip.x + chip.width - 2, boxTop + 5, 1.5, boxHeight - 10);
+          ctx.globalAlpha = 1;
+        }
       });
     });
   }
@@ -1470,7 +1504,17 @@ export class Timeline {
         if (line.time === null || line.time === undefined) continue;
         const chip = this.lyricChip(lane, lines, index, this.ctx);
         if (x >= chip.x - 1 && x <= chip.x + chip.width + 1) {
-          return { type: "lyric", lane: laneIndex, index, line, time };
+          // 右边缘 6px 拖动改时长；块本身拖动整体平移
+          const nearEnd = x >= chip.x + chip.width - 6;
+          return {
+            type: "lyric",
+            lane: laneIndex,
+            index,
+            line,
+            time,
+            chip,
+            edge: nearEnd ? "end" : "",
+          };
         }
       }
       return { type: "lyricLane", lane: laneIndex, time };

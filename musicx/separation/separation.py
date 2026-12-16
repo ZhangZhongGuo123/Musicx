@@ -21,6 +21,8 @@ from datetime import datetime
 from pathlib import Path
 
 from musicx.core import db, media, tasks
+from musicx.engines import base as engine_base
+from musicx.engines import registry as engine_registry
 from musicx.separation import models_registry
 from musicx.tools import uvr6
 from musicx.core.tasks import (
@@ -1116,112 +1118,99 @@ DEMUCS_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
 
 
 def uvr_paths() -> tuple[Path | None, Path]:
-    """UVR 不再有自己的虚拟环境：返回 (UVR_CLI.exe, 模型库目录)。
-
-    UVR6 是自带 torch / onnxruntime / ffmpeg 的整包应用，模型库优先复用它
-    自己的（GUI 装的模型 Musicx 直接能用），没装 UVR6 时用项目自管库。
-    """
-    exe = uvr6.cli()
-    models, _source = uvr6.models_dir()
-    return exe, models
+    """返回当前 UVR 家族引擎的可执行文件与模型库目录（兼容旧调用）。"""
+    fam = engine_registry.family_status("uvr")
+    path = Path(fam["path"]) if fam.get("path") else None
+    models_dir = fam.get("models_dir") or ""
+    models = Path(models_dir) if models_dir else DATA_DIR / "uvr_models"
+    return path, models
 
 
 def uvr_models_source() -> str:
-    return uvr6.models_dir()[1]
+    return str(engine_registry.family_status("uvr").get("models_source") or "")
 
 
 def _norm_model(text: str) -> str:
     """把文件名和显示名归一化后比较（去扩展名、去符号、小写）。"""
-    name = str(text or "").strip().lower()
-    for suffix in (".onnx", ".ckpt", ".pth", ".th", ".safetensors", ".pt"):
-        if name.endswith(suffix):
-            name = name[: -len(suffix)]
-            break
-    return re.sub(r"[^0-9a-z]+", " ", name).strip()
+    return engine_base.normalize_model(text)
+
+
+def model_index() -> list[dict]:
+    """当前 UVR 家族所有引擎的模型，摊平成统一结构。
+
+    名字（``name``）是该引擎真正要传的运行标识：UVR6 是显示名，
+    audio-separator 是文件名——由各自的 provider.resolve() 负责换算。
+    """
+    items: list[dict] = []
+    for info in engine_registry.family_models("uvr"):
+        items.append({
+            "id": info.id,
+            "name": info.id,
+            "label": info.label,
+            "method": info.method or "",
+            "file": info.file or info.id,
+            "cached": info.cached,
+            "ready": bool(info.cached and not info.needs_setup),
+            "needs_setup": bool(info.needs_setup),
+            "engine": info.engine,
+            "arch": info.arch,
+            "group": info.group,
+        })
+    return items
 
 
 def installed_models(models_dir: Path | None = None) -> list[dict]:
-    listing = uvr6.list_models(models_root=models_dir)
-    return list(listing.get("models") or [])
+    """已装且可跑的模型（``[needs setup]`` 的算没装）。"""
+    return [item for item in model_index() if item["cached"]]
 
 
-def _catalog_entry(model: str, force: bool = False) -> dict | None:
-    """按显示名或文件名在 UVR6 目录里找一条。"""
+def _catalog_entry(model: str) -> dict | None:
     wanted = _norm_model(model)
     if not wanted:
         return None
-    for entry in uvr6.catalog(force=force):
-        if wanted in {
-            _norm_model(entry.get("name")),
-            _norm_model(entry.get("file")),
-            _norm_model(entry.get("alias")),
-        }:
-            return entry
+    for item in model_index():
+        if wanted in {_norm_model(item["name"]), _norm_model(item["file"]), _norm_model(item["id"])}:
+            return item
     return None
 
 
 def resolve_uvr_model(model: str, models_dir: Path | None = None) -> tuple[str, str, str]:
-    """把前端传来的模型 id 解析成 UVR6 的 (显示名, method, 文件名)。
-
-    id 可能是 UVR5 时代的文件名（Kim_Vocal_2.onnx）、UVR6 目录里的名字
-    （MDX-Net Model: Kim Vocal 2），也可能是 ``list-models`` 打印的显示名
-    （MB-Ro-Kara-Aufr33-Viperx）。显示名才是 ``--model`` 要的值，所以这里
-    优先返回"已装且可跑"的那个名字。
-    """
-    installed = installed_models(models_dir)
-    entry = _catalog_entry(model)
-    # 文件名 -> 显示名 的官方映射表：社区模型的别名（MB-Ro-Kara-…）只有这里知道
-    alias = uvr6.name_map(models_dir).get(uvr6.stem(model), "")
-    candidates = [alias, model]
-    method = "mdx"
-    filename = model
-    if entry is not None:
-        method = entry.get("method") or "mdx"
-        filename = entry.get("file") or model
-        candidates = [alias, entry.get("alias"), entry.get("name"), filename, model]
-
-    def find(candidate: str, *, loose: bool = False) -> tuple[str, str, str] | None:
-        wanted = _norm_model(candidate)
-        if not wanted:
-            return None
-        for item in installed:
-            name = _norm_model(item["name"])
-            if name == wanted or (loose and len(name) >= 8 and (name in wanted or wanted in name)):
-                return item["name"], item.get("method") or method, filename
-        return None
-
-    for candidate in candidates:
-        found = find(str(candidate)) if candidate else None
-        if found is not None:
-            return found
-    for candidate in candidates:
-        found = find(str(candidate), loose=True) if candidate else None
-        if found is not None:
-            return found
-    if entry is not None:
-        return entry["name"], method, filename
-    return model, method, filename
+    """把前端传来的模型 id 解析成当前引擎要的运行标识 (名字, method, 文件名)。"""
+    fam = engine_registry.family_status("uvr")
+    provider = engine_registry.provider(fam.get("active") or "")
+    if provider is None:
+        return model, "mdx", model
+    resolved = provider.resolve(model)
+    method = next(
+        (item["method"] for item in model_index() if item["name"] == resolved),
+        "",
+    )
+    return resolved, method or "mdx", resolved
 
 
 def uvr_model_installed(model: str, models_dir: Path | None = None) -> bool:
     """模型是否已装且可跑（``[needs setup]`` 的算没装，不能拿来分离）。"""
-    name, _method, _file = resolve_uvr_model(model, models_dir)
-    target = _norm_model(name)
-    if not target:
+    fam = engine_registry.family_status("uvr")
+    provider = engine_registry.provider(fam.get("active") or "")
+    if provider is None:
         return False
-    for item in installed_models(models_dir):
-        if _norm_model(item["name"]) == target:
-            return bool(item.get("ready", True))
+    name = _norm_model(provider.resolve(model))
+    if not name:
+        return False
+    for info in engine_registry.family_models("uvr"):
+        alias = str((info.detail or {}).get("alias") or "")
+        if name in {_norm_model(info.id), _norm_model(info.file), _norm_model(alias)}:
+            return bool(info.cached and not info.needs_setup)
     return False
 
 
 def uvr_model_info(models_dir: Path | None = None) -> list[dict]:
-    models_dir = models_dir or uvr_paths()[1]
-    installed = {_norm_model(item["name"]) for item in installed_models(models_dir)}
+    index = model_index()
+    ready = {item["name"] for item in index if item["ready"]}
     items = []
     for spec in UVR_MODELS:
-        display, _method, _file = resolve_uvr_model(spec["id"], models_dir)
-        cached = _norm_model(display) in installed or _norm_model(spec["id"]) in installed
+        display = resolve_uvr_model(spec["id"])[0]
+        cached = display in ready or spec["id"] in ready
         items.append({
             "id": spec["id"],
             "label": spec["label"],
@@ -1229,18 +1218,18 @@ def uvr_model_info(models_dir: Path | None = None) -> list[dict]:
             "group": spec.get("group", "人声 / 伴奏"),
             "uvr6": display,
             "cached": cached,
-            "reused_from": "" if cached else "",
+            "reused_from": "",
         })
     return items
 
 
 def uvr_vocal_split_model_info(models_dir: Path | None = None) -> list[dict]:
-    models_dir = models_dir or uvr_paths()[1]
-    installed = {_norm_model(item["name"]) for item in installed_models(models_dir)}
+    index = model_index()
+    ready = {item["name"] for item in index if item["ready"]}
     items = []
     for spec in VOCAL_SPLIT_MODELS:
-        display, _method, _file = resolve_uvr_model(spec["id"], models_dir)
-        cached = _norm_model(display) in installed or _norm_model(spec["id"]) in installed
+        display = resolve_uvr_model(spec["id"])[0]
+        cached = display in ready or spec["id"] in ready
         items.append({
             "id": spec["id"],
             "label": spec["label"],
@@ -1248,57 +1237,49 @@ def uvr_vocal_split_model_info(models_dir: Path | None = None) -> list[dict]:
             "engine": spec["engine"],
             "uvr6": display,
             "cached": cached,
-            "reused_from": "" if cached else "",
+            "reused_from": "",
         })
     return items
 
 
-
 def check_uvr(force: bool = False) -> dict:
-    """检测 UVR6 外部运行时（自带 torch，不再需要单独的虚拟环境）。"""
+    """检测 UVR 家族引擎（UVR6 / audio-separator），结果缓存两分钟。"""
     now = time.time()
     cached = UVR_CACHE["status"]
     if not force and cached is not None and now - float(UVR_CACHE["checked_at"]) < 120:
         return cached  # type: ignore[return-value]
 
-    exe, models = uvr_paths()
-    source = uvr_models_source()
-    listing = uvr6.list_models(force=force, models_root=models)
-    device = uvr6.devices(force=force)
+    fam = engine_registry.family_status("uvr", force=force)
+    models_dir = Path(fam.get("models_dir") or "") if fam.get("models_dir") else DATA_DIR / "uvr_models"
     status = {
-        "available": bool(exe and listing.get("available")),
-        "engine": "uvr6",
-        "python": str(exe) if exe else "",
-        "version": uvr6.version(),
-        "device": "CUDA" if device.get("cuda") else "CPU",
-        "cuda": bool(device.get("cuda")),
-        "gpu": device.get("gpu", ""),
-        "torch": device.get("torch", ""),
-        "error": "",
-        "models": uvr_model_info(models),
-        "vocal_split_models": uvr_vocal_split_model_info(models),
+        "available": bool(fam.get("available")),
+        "engine": fam.get("active") or "",
+        "python": fam.get("path") or "",
+        "version": fam.get("version") or "",
+        "device": fam.get("device") or "CPU",
+        "cuda": bool(fam.get("cuda")),
+        "gpu": fam.get("gpu") or "",
+        "torch": fam.get("version") or "",
+        "error": fam.get("error") or "",
+        "models": uvr_model_info(models_dir),
+        "vocal_split_models": uvr_vocal_split_model_info(models_dir),
         "onnx_providers": (
             ["CUDAExecutionProvider", "CPUExecutionProvider"]
-            if device.get("cuda")
+            if fam.get("cuda")
             else ["CPUExecutionProvider"]
         ),
-        # UVR6 里 torch 与 onnxruntime 同进程同显卡，两条链一起可用
-        "onnx_cuda": bool(device.get("cuda")),
-        "models_dir": str(models),
-        "models_source": source,
-        "installed": len(listing.get("models") or []),
-        "archs": listing.get("archs") or [],
+        "onnx_cuda": bool(fam.get("cuda")),
+        "models_dir": str(models_dir),
+        "models_source": fam.get("models_source") or "",
+        "installed": fam.get("model_count") or 0,
+        "archs": [],
+        "providers": fam.get("members") or [],
     }
-    if not exe:
+    if not status["available"]:
         status["error"] = (
-            "未检测到 UVR6：安装 Ultimate Vocal Remover 6（自带 cli 与 gui）后自动启用；"
-            "也可用 MUSICX_UVR6 指定 UVR_CLI.exe 所在目录"
+            fam.get("error")
+            or "未检测到 UVR 引擎：UVR6（自带命令行）或 audio-separator（可直接用 UVR5 的权重）装一个即可"
         )
-    elif not listing.get("available"):
-        status["error"] = listing.get("error") or "UVR6 命令行不可用"
-    elif device.get("error"):
-        status["error"] = ""
-
     UVR_CACHE["checked_at"] = now
     UVR_CACHE["status"] = status
     return status
@@ -1370,10 +1351,11 @@ def _venv_script(python: Path, name: str) -> Path | None:
 
 
 def uvr_catalog(force: bool = False) -> list[dict]:
-    """UVR6 的模型目录 + 已装状态。
+    """UVR 家族的模型目录 + 已装状态。
 
-    数据来自 UVR6 自带的 ``model_catalog.json``（离线可读，不用联网），
-    再用已装列表标记 ``cached``；本项目维护的中文标签按文件名贴回去。
+    模型来源由引擎层决定：UVR6 用自带的 ``model_catalog.json``（离线可读），
+    audio-separator 用 ``--list_models``，两者都拿不到时退回内置常用列表。
+    本项目维护的中文标签按文件名贴回去。
     """
     now = time.time()
     cached = UVR_CATALOG_CACHE["items"]
@@ -1384,71 +1366,56 @@ def uvr_catalog(force: bool = False) -> list[dict]:
     ):
         return cached  # type: ignore[return-value]
 
-    models_dir = uvr_paths()[1]
-    installed = installed_models(models_dir)
-    installed_names = {_norm_model(item["name"]) for item in installed}
-
     curated: dict[str, dict] = {}
     for spec in UVR_MODELS:
         curated[_norm_model(spec["id"])] = spec
 
-    def is_cached(entry_names: list[str], filename: str) -> bool:
-        names = {_norm_model(item) for item in entry_names if item}
-        return bool(names & installed_names) or bool(
-            filename and _norm_model(filename) in installed_names
-        )
-
     items: list[dict] = []
     seen: set[str] = set()
-    for entry in uvr6.catalog(force=force):
-        name = entry["name"]
-        key = _norm_model(name)
+    for row in model_index():
+        key = _norm_model(row["file"] or row["name"])
         if key in seen:
             continue
         seen.add(key)
-        filename = entry.get("file") or ""
-        for extra in (entry.get("alias"), filename):
-            if extra:
-                seen.add(_norm_model(extra))
-        spec = curated.get(key) or curated.get(_norm_model(filename))
+        spec = curated.get(key) or curated.get(_norm_model(row["name"]))
         items.append({
-            "id": name,
-            "label": (spec or {}).get("label") or name,
-            "desc": (spec or {}).get("desc", "") or entry.get("model_type", ""),
-            "arch": entry.get("arch", ""),
-            "method": entry.get("method", ""),
-            "alias": entry.get("alias", ""),
-            "group": (spec or {}).get("group") or entry.get("group", "其他"),
+            "id": row["name"],
+            "label": (spec or {}).get("label") or row["label"],
+            "desc": (spec or {}).get("desc", "") or row["arch"],
+            "arch": row["arch"],
+            "method": row["method"],
+            "alias": row["name"],
+            "engine": row["engine"],
+            "group": (spec or {}).get("group") or row["group"] or "其他",
             "stems": [],
             "target_stem": "",
-            "download_files": [filename] if filename else [],
-            "download": bool((entry.get("download") or {}).get("files")),
-            "size": 0,
-            "cached": is_cached([name, entry.get("alias", "")], filename),
-        })
-
-    # 已装但不在官方目录里的（用户自备权重）也要能选；[needs setup] 的除外
-    for item in installed:
-        key = _norm_model(item["name"])
-        if key in seen:
-            continue
-        seen.add(key)
-        spec = curated.get(key)
-        items.append({
-            "id": item["name"],
-            "label": (spec or {}).get("label") or item["name"],
-            "desc": (spec or {}).get("desc", "") or "本地已装模型",
-            "arch": item.get("arch", ""),
-            "method": item.get("method", ""),
-            "alias": item["name"],
-            "group": (spec or {}).get("group") or "其他",
-            "stems": [],
-            "target_stem": "",
-            "download_files": [],
+            "download_files": [row["file"]] if row["file"] else [],
             "download": False,
             "size": 0,
-            "cached": bool(item.get("ready", True)),
-            "needs_setup": not item.get("ready", True),
+            "cached": row["ready"],
+            "needs_setup": row["needs_setup"],
+        })
+
+    for key, spec in curated.items():
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append({
+            "id": spec["id"],
+            "label": spec["label"],
+            "desc": spec.get("desc", ""),
+            "arch": "",
+            "method": "",
+            "alias": "",
+            "engine": "",
+            "group": spec.get("group", "人声 / 伴奏"),
+            "stems": [],
+            "target_stem": "",
+            "download_files": [spec["id"]],
+            "download": False,
+            "size": 0,
+            "cached": False,
+            "needs_setup": False,
         })
 
     order = {
@@ -1683,57 +1650,60 @@ _UVR6_STAGE = (
 )
 
 
-def _uvr6_run(
+def _engine_run(
     task_id: str,
     *,
     model: str,
     source_path: str,
     output_root: Path,
     device: str,
+    family: str = "uvr",
     what: str = "UVR",
 ) -> list[Path]:
-    """无头跑一次 UVR6 分离，返回写出的音轨文件。
+    """按能力挑引擎、拿执行计划、跑完收集音轨。
 
-    用的是 UVR6 自带的 ``UVR_CLI.exe``：它里面已经有 torch / onnxruntime，
-    我们不再为它建虚拟环境，也不再下载权重（模型由 UVR6 的模型库管理）。
+    这里不认识 UVR6 / audio-separator / MSST：只问引擎层"谁现在能用"，
+    由 provider 给出命令行、环境变量和产物收集方式。用户装的是哪个版本、
+    有没有命令行，都在 resolve() 里消化掉了。
     """
-    exe, models_dir = uvr_paths()
-    if exe is None:
-        raise RuntimeError(
-            "未检测到 UVR6：请先安装 Ultimate Vocal Remover 6，"
-            "或用 MUSICX_UVR6 指向它的安装目录"
+    fam = engine_registry.family_status(family)
+    provider = engine_registry.provider(str(fam.get("active") or ""))
+    if provider is None:
+        _provider, _status, reason = engine_registry.resolve(
+            engine_base.CAP_SEPARATE, family=family
         )
-    display, method, _filename = resolve_uvr_model(model, models_dir)
-    if not uvr_model_installed(display, models_dir):
+        raise RuntimeError(reason or "没有可用的分离引擎")
+
+    name = provider.resolve(model)
+    if not getattr(provider, "auto_download", False) and not uvr_model_installed(name):
         raise RuntimeError(
-            f"UVR6 里还没有模型「{display}」：请打开 UVR6 的 Download Center 装上它"
-            "（装完回到这里重试，模型库是共用的）"
+            f"{provider.name} 里还没有模型「{name}」：请先在它的模型管理里装上，"
+            "装完回到这里重试（模型库是共用的）"
         )
-    cpu = device != "cuda"
+
     source = Path(source_path)
     if not source.is_absolute():
         source = source.resolve()
-    args = uvr6.separate_args(
-        method=method,
-        model=display,
+    output_root.mkdir(parents=True, exist_ok=True)
+    plan = provider.plan(
+        model=name,
         source=source,
-        output=output_root,
-        models_root=models_dir,
-        cpu=cpu,
+        output_dir=output_root,
+        device=device,
     )
-    env = uvr6.base_env({"CUDA_VISIBLE_DEVICES": "-1"} if cpu else None)
 
     _set_task(
         task_id,
         status="running",
-        message=f"正在用 {display} 分离（{'CPU' if cpu else 'GPU'}）…",
+        message=f"{provider.name} · {plan.model_display or name}（{'GPU' if device == 'cuda' else 'CPU'}）…",
         progress=0.02,
     )
-    _append_task_log(task_id, "命令：" + " ".join(args))
+    _append_task_log(task_id, f"引擎：{provider.name}（{provider.id}）")
+    _append_task_log(task_id, "命令：" + " ".join(plan.argv))
 
     process = subprocess.Popen(
-        args,
-        env=env,
+        plan.argv,
+        env=plan.env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         cwd=str(output_root.parent),
@@ -1746,40 +1716,39 @@ def _uvr6_run(
             _terminate_process(process)
             break
         text_parts.append(line)
-        low = line.lower()
-        current, total = 1, 1
-        head = re.search(r"file\s+(\d+)\s*/\s*(\d+)", low)
-        if head:
-            current = max(1, int(head.group(1)))
-            total = max(1, int(head.group(2)))
-        for needle, fraction, label in _UVR6_STAGE:
-            if needle in low:
-                overall = ((current - 1) + fraction) / total
+        if plan.interpret is not None:
+            step = plan.interpret(line)
+            if step is not None:
+                progress, label = step
                 _set_task(
                     task_id,
-                    progress=round(min(0.96, overall), 3),
-                    message=f"{what} · {label}（{current}/{total}）",
+                    progress=round(min(0.96, max(0.02, progress)), 3),
+                    message=f"{what} · {label}",
                 )
-                break
         if not _is_progress_noise(line):
             _append_task_log(task_id, line)
 
     process.wait()
     if _task_cancelled(task_id):
         raise TaskCancelled()
-    written = uvr6.parse_written("\n".join(text_parts))
-    files = [path for path in written if path.exists()]
-    if not files:
-        files = sorted(output_root.rglob("*.wav"))
+    files = plan.collect(output_root, chr(10).join(text_parts))
     if not files:
         with TASK_LOCK:
             task = TASKS.get(task_id) or {}
         tail = str(task.get("log", "")).strip().splitlines()
-        reason = tail[-1] if tail else "UVR6 没有输出音轨"
+        reason = tail[-1] if tail else f"{provider.name} 没有输出音轨"
         raise RuntimeError(reason)
     if process.returncode != 0:
-        _append_task_log(task_id, f"UVR6 退出码 {process.returncode}，但已写出 {len(files)} 个文件")
+        _append_task_log(
+            task_id,
+            f"{provider.name} 退出码 {process.returncode}，但已写出 {len(files)} 个文件",
+        )
     return files
+
+
+def _uvr6_run(task_id: str, **kwargs) -> list[Path]:
+    """兼容旧调用：UVR 家族的统一入口。"""
+    return _engine_run(task_id, family="uvr", **kwargs)
 
 
 def _uvr_worker(
@@ -1828,6 +1797,117 @@ def _uvr_worker(
         SEPARATE_LOCK.release()
 
 
+def pymss_infer_args(
+    python: Path,
+    models_dir: Path,
+    model: str,
+    source_path: Path | str,
+    output_root: Path,
+    device: str = "cpu",
+) -> list[str]:
+    """组装 ``pymss infer`` 命令行。
+
+    ``--model-dir`` 是 infer 子命令自己的参数：必须写在 ``infer`` 后面。
+    放到最前面会被 pymss 顶层 argparse 当成子命令名，报
+    ``invalid choice: '<models_dir>'``——分离和下载都会静默失败，所以单独抽出来锁住顺序。
+    """
+    cli = _venv_script(python, "pymss")
+    prefix = [str(cli)] if cli is not None else [str(python), "-m", "pymss.cli"]
+    return prefix + [
+        "infer",
+        "--model-dir",
+        str(models_dir),
+        model,
+        "-i",
+        str(source_path),
+        "-o",
+        str(output_root),
+        "--save-as-folder",
+        "--device",
+        "cuda" if device == "cuda" else "cpu",
+        "--format",
+        "wav",
+    ]
+
+
+def pymss_download_args(python: Path, models_dir: Path, model: str) -> list[str]:
+    """组装 ``pymss download`` 命令行；同样要求 ``--model-dir`` 跟在子命令后面。"""
+    cli = _venv_script(python, "pymss")
+    prefix = [str(cli)] if cli is not None else [str(python), "-m", "pymss.cli"]
+    return prefix + ["download", "--model-dir", str(models_dir), model]
+
+
+def pymss_model_cached(models_dir: Path, model: str, force: bool = False) -> bool:
+    """判断 PyMSS 模型文件是否已经落在本地模型目录里。
+
+    优先用官方目录的 relpath 做精确判断（下载后的落点就是 ``models_dir / relpath``），
+    查不到条目再退回按文件名模糊匹配，兼容用户手动放进去的权重。
+    """
+    wanted = str(model or "").strip()
+    if not wanted:
+        return False
+    try:
+        for item in pymss_catalog(force=force):
+            if item.get("id") != wanted and _norm_model(str(item.get("id") or "")) != _norm_model(wanted):
+                continue
+            files = item.get("download_files") or []
+            relpath = str(files[0]) if files else ""
+            if relpath:
+                return (Path(models_dir) / relpath).exists()
+            break
+    except Exception:  # noqa: BLE001
+        pass
+    stems = [
+        name for name in _local_model_names(models_dir)
+        if name.endswith(".pth") or name.endswith(".ckpt") or name.endswith(".onnx")
+    ]
+    needle = Path(wanted).name.lower()
+    return any(needle == name or needle in name for name in stems)
+
+
+def _pymss_download(task_id: str, python: Path, models_dir: Path, model: str) -> int:
+    """在分离任务里先跑一遍 ``pymss download``，把下载进度明确报给前端。
+
+    PyMSS 的 ``infer`` 自己也会在缺模型时偷偷下载，但那段时间日志里只有加载信息，
+    用户会以为"没下载就开始跑了"。单独跑一次下载，进度和阶段都清楚。
+    """
+    args = pymss_download_args(python, models_dir, model)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env["NO_COLOR"] = "1"
+    env["PYMSS_MODEL_DIR"] = str(models_dir)
+    _append_task_log(task_id, "下载命令：" + " ".join(args))
+    process = subprocess.Popen(
+        args,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    _set_task(task_id, process=process)
+    assert process.stdout is not None
+    for line in _iter_process_lines(process.stdout):
+        if _task_cancelled(task_id):
+            _terminate_process(process)
+            break
+        match = re.search(r"(\d{1,3})%", line)
+        if match:
+            pct = min(99, int(match.group(1)))
+            _set_task(
+                task_id,
+                status="running",
+                progress=round(0.02 + pct / 100.0 * 0.22, 3),
+                message=f"正在下载模型 · {pct}%",
+            )
+            continue
+        if not _is_progress_noise(line):
+            _append_task_log(task_id, line)
+    process.wait()
+    _set_task(task_id, process=None)
+    return process.returncode
+
+
 def _pymss_worker(
     task_id: str,
     clip: sqlite3.Row,
@@ -1853,39 +1933,55 @@ def _pymss_worker(
         if device != "cuda":
             env["CUDA_VISIBLE_DEVICES"] = "-1"
 
-        cli = _venv_script(python, "pymss")
-        prefix = [str(cli)] if cli is not None else [str(python), "-m", "pymss.cli"]
-        args = prefix + [
-            "--model-dir",
-            str(models_dir),
-            "infer",
+        cached = pymss_model_cached(models_dir, model)
+        if not cached:
+            # 明确先下载，再推理；下载失败就直接报错，不把 infer 拉起来空跑
+            _set_task(
+                task_id,
+                status="running",
+                message="模型未下载，正在下载…",
+                progress=0.02,
+            )
+            _append_task_log(task_id, f"模型「{model}」不在本地，先下载到 {models_dir}")
+            code = _pymss_download(task_id, python, models_dir, model)
+            if _task_cancelled(task_id):
+                _finish_cancelled(task_id, output_root)
+                return
+            if code != 0:
+                with TASK_LOCK:
+                    task = TASKS.get(task_id) or {}
+                tail = str(task.get("log", "")).strip().splitlines()
+                raise RuntimeError(
+                    "PyMSS 模型下载失败：" + (tail[-1] if tail else f"退出码 {code}")
+                )
+            if not pymss_model_cached(models_dir, model, force=True):
+                raise RuntimeError(
+                    f"模型下载后仍没在 {models_dir} 里找到「{model}」的文件，"
+                    "可能是下载中断，请重试或在工具页手动下载"
+                )
+            _append_task_log(task_id, f"模型已下载完成：{model}")
+
+        args = pymss_infer_args(
+            python,
+            models_dir,
             model,
-            "-i",
-            str(asset["path"]),
-            "-o",
-            str(output_root),
-            "--save-as-folder",
-            "--device",
+            asset["path"],
+            output_root,
             "cuda" if device == "cuda" else "cpu",
-            "--format",
-            "wav",
-        ]
+        )
         if _task_cancelled(task_id):
             _finish_cancelled(task_id, output_root)
             return
-        cached = any(
-            model.lower() in name for name in _local_model_names(models_dir)
-        )
+        base_progress = 0.30 if not cached else 0.05
         _set_task(
             task_id,
             status="running",
             message=(
-                "正在加载 PyMSS 模型（本地缓存，"
+                "正在加载 PyMSS 模型（"
                 + ("GPU" if device == "cuda" else "CPU")
                 + "）…"
-                if cached
-                else "首次使用，正在下载 PyMSS 模型…"
             ),
+            progress=base_progress,
         )
 
         process = subprocess.Popen(
@@ -1904,16 +2000,10 @@ def _pymss_worker(
             match = re.search(r"(\d{1,3})%", line)
             if match:
                 pct = min(99, int(match.group(1)))
-                if "download" in low or "fetch" in low:
-                    label = "正在下载 PyMSS 模型"
-                elif "separat" in low or "infer" in low or "process" in low:
-                    label = "正在分离音轨"
-                else:
-                    label = "PyMSS 处理中"
                 _set_task(
                     task_id,
-                    progress=min(0.97, pct / 100.0),
-                    message=f"{label} · {pct}%",
+                    progress=round(base_progress + pct / 100.0 * (0.97 - base_progress), 3),
+                    message=f"正在分离音轨 · {pct}%",
                 )
             elif "load" in low and "model" in low and not _is_progress_noise(line):
                 _set_task(task_id, message="正在加载模型…")

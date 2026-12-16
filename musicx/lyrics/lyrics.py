@@ -432,16 +432,30 @@ def lyric_export_text(lyrics: dict, fmt: str) -> str:
                 value = item.get("time")
                 time_value = fallback if value is None else float(value)
                 time_value = max(0.0, time_value + offset + lane_offset)
-                prepared.append({"time": time_value, "text": str(item.get("text") or "")})
-                fallback = time_value + 4.0
+                entry = {"time": time_value, "text": str(item.get("text") or "")}
+                duration = _positive_float(item.get("duration"))
+                end = _positive_float(item.get("end"))
+                if duration:
+                    entry["duration"] = duration
+                elif end and end - float(item.get("time") or 0) > 0:
+                    entry["duration"] = end - float(item.get("time") or 0)
+                prepared.append(entry)
+                fallback = time_value + (entry.get("duration") or 4.0)
     else:
         fallback = 0.0
         for item in lyrics.get("lines") or []:
             value = item.get("time")
             time_value = fallback if value is None else float(value)
             time_value = max(0.0, time_value + offset)
-            prepared.append({"time": time_value, "text": str(item.get("text") or "")})
-            fallback = time_value + 4.0
+            entry = {"time": time_value, "text": str(item.get("text") or "")}
+            duration = _positive_float(item.get("duration"))
+            end = _positive_float(item.get("end"))
+            if duration:
+                entry["duration"] = duration
+            elif end and end - float(item.get("time") or 0) > 0:
+                entry["duration"] = end - float(item.get("time") or 0)
+            prepared.append(entry)
+            fallback = time_value + (entry.get("duration") or 4.0)
     prepared.sort(key=lambda entry: entry["time"])
 
     if fmt == "txt":
@@ -453,11 +467,25 @@ def lyric_export_text(lyrics: dict, fmt: str) -> str:
         for item in prepared:
             if cues and abs(cues[-1]["time"] - item["time"]) <= 0.05:
                 cues[-1]["texts"].append(item["text"])
+                if item.get("duration"):
+                    cues[-1]["duration"] = max(cues[-1].get("duration") or 0, item["duration"])
             else:
-                cues.append({"time": item["time"], "texts": [item["text"]]})
+                cues.append({
+                    "time": item["time"],
+                    "texts": [item["text"]],
+                    "duration": item.get("duration"),
+                })
         blocks = []
         for index, cue in enumerate(cues):
-            end = cues[index + 1]["time"] if index + 1 < len(cues) else cue["time"] + 4.0
+            if cue.get("duration"):
+                # 手动量好的时长优先：字幕不会因为下一句更晚才开始而一直挂着
+                end = cue["time"] + cue["duration"]
+            elif index + 1 < len(cues):
+                end = cues[index + 1]["time"]
+            else:
+                end = cue["time"] + 4.0
+            if end <= cue["time"]:
+                end = cue["time"] + 0.5
             blocks.append(
                 f"{index + 1}\n{_srt_time(cue['time'])} --> {_srt_time(end)}\n"
                 + "\n".join(cue["texts"])
@@ -490,6 +518,14 @@ def _srt_time(seconds: float) -> str:
         secs += 1
         millis -= 1000
     return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _positive_float(value) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number > 0 else 0.0
 
 
 def _lyrics_filename(lyrics: dict, fmt: str) -> str:

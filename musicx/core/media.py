@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sqlite3
 import uuid
@@ -79,6 +80,66 @@ PLAYABLE_CODECS = {
     "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8",
 }
 
+# 带画面的容器：导入时只取音轨，把视频流丢掉，避免 data/ 被几百 MB 的画面撑大
+VIDEO_EXTS = {
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv",
+    ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".vob", ".ogv", ".3gp", ".rmvb", ".rm",
+}
+# 无损音轨抽成 WAV 保留原始精度，其余转 AAC
+LOSSLESS_CODECS = {"flac", "alac", "pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8", "truehd", "mlp"}
+
+
+def is_video_name(filename: str) -> bool:
+    return Path(str(filename or "")).suffix.lower() in VIDEO_EXTS
+
+
+def extract_audio_track(source: Path, asset_id: str) -> Path:
+    """把视频容器里的第一条音轨抽成独立音频文件，返回新路径。
+
+    - 不超过双声道的 AAC 音轨直接拷贝进 m4a，不重新编码；
+    - 无损音轨（FLAC / PCM / ALAC）抽成 WAV，保住原始精度；
+    - 其它编码（AC3 / DTS / Opus / 多声道 AAC…）转成 256k 立体声 AAC。
+
+    多声道一律下混成双声道：时间线的增益、波形与采样编辑都按立体声处理，
+    留着 5.1 只会让这几处逻辑各自去猜声道布局。
+    """
+    try:
+        meta = probe_audio(source)
+    except RuntimeError:
+        raise RuntimeError("这个视频里没有可用的音轨") from None
+    codec = (meta.get("codec") or "").lower()
+    channels = int(meta.get("channels") or 0)
+
+    if codec == "aac" and 0 < channels <= 2:
+        target = ASSET_DIR / f"{asset_id}.m4a"
+        command = [
+            FFMPEG, "-v", "error", "-y", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-c:a", "copy", str(target),
+        ]
+    elif codec in LOSSLESS_CODECS and 0 < channels <= 2:
+        target = ASSET_DIR / f"{asset_id}.wav"
+        command = [
+            FFMPEG, "-v", "error", "-y", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-c:a", "pcm_s24le", str(target),
+        ]
+    else:
+        target = ASSET_DIR / f"{asset_id}.m4a"
+        command = [
+            FFMPEG, "-v", "error", "-y", "-i", str(source),
+            "-map", "0:a:0", "-vn", "-ac", "2",
+            "-c:a", "aac", "-b:a", "256k", str(target),
+        ]
+
+    result = subprocess.run(command, capture_output=True)
+    if result.returncode != 0 or not target.exists() or target.stat().st_size == 0:
+        target.unlink(missing_ok=True)
+        tail = (result.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+        reason = tail[-1] if tail else "FFmpeg 抽取音轨失败"
+        raise RuntimeError(f"无法从视频中提取音轨：{reason}")
+    # 取到音轨后就不再保留原始视频
+    source.unlink(missing_ok=True)
+    return target
+
 
 def ensure_playable(path: Path, codec: str, asset_id: str) -> str:
     """为浏览器不支持的格式生成试听副本，返回副本路径（不需要时为空字符串）。"""
@@ -94,6 +155,7 @@ def ensure_playable(path: Path, codec: str, asset_id: str) -> str:
         target.unlink(missing_ok=True)
         return ""
     return str(target)
+
 
 
 def add_asset(
@@ -164,9 +226,37 @@ def delete_asset_if_unused(asset_id: str | None) -> None:
     execute("DELETE FROM assets WHERE id = ?", (asset_id,))
 
 
+def parse_rack(raw) -> list[dict]:
+    """效果机架 JSON → 步骤数组；坏数据按空机架处理，不让接口崩。"""
+    if not raw:
+        return []
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    steps = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        operation = str(item.get("operation") or "")
+        if not operation:
+            continue
+        params = item.get("params")
+        steps.append({
+            "operation": operation,
+            "params": params if isinstance(params, dict) else {},
+            "bypass": bool(item.get("bypass")),
+        })
+    return steps
+
+
 def serialize_clip(row: sqlite3.Row) -> dict:
     length = max(0.0, float(row["src_out"]) - float(row["src_in"]))
     raw_envelope = row["envelope"] if "envelope" in row.keys() else "[]"
+    raw_rack = row["rack"] if "rack" in row.keys() else ""
+    rack_source = row["rack_source_id"] if "rack_source_id" in row.keys() else ""
     return {
         "id": row["id"],
         "track_id": row["track_id"],
@@ -179,6 +269,8 @@ def serialize_clip(row: sqlite3.Row) -> dict:
         "fade_in": float(row["fade_in"]),
         "fade_out": float(row["fade_out"]),
         "envelope": parse_envelope(raw_envelope),
+        "rack": parse_rack(raw_rack),
+        "rack_source_id": rack_source or "",
         "length": length,
         "end": float(row["start"]) + length,
     }

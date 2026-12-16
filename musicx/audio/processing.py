@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sqlite3
@@ -62,6 +63,141 @@ def process_args(clip: sqlite3.Row, chain: list[str], output: Path) -> list[str]
         "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
         str(output),
     ]
+
+
+def _source_render_args(source: sqlite3.Row, chain: list[str], output: Path) -> list[str]:
+    """整段渲染原始素材：不裁剪，保证渲染结果与原件等长，片段裁剪仍然有效。"""
+    filters = ["aresample=48000", *chain, "aresample=48000"]
+    return [
+        FFMPEG, "-y", "-i", source["path"], "-vn",
+        "-af", ",".join(filters),
+        "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le",
+        str(output),
+    ]
+
+
+def apply_clip_rack(clip: sqlite3.Row, steps: list[dict], label: str = "效果") -> dict:
+    """把片段的效果机架渲染成素材，并把片段指过去（自动应用的后端）。
+
+    两条规则：
+    - 机架为空（或全部旁通）：回到 ``rack_source_id`` 指向的原件，等于"关掉所有效果"，
+      不产生新文件。
+    - 有可执行效果：**永远从原件出发**重新渲染，写一个新素材。因为每次重算的输入
+      都是未处理的原件，反复调参不会叠加失真、也不会越改越糊——这是"自动应用"
+      能安全存在的前提。
+    """
+    from musicx.audio.effects import build_chain
+
+    current = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
+    if current is None:
+        raise LookupError("片段引用的素材不存在")
+
+    source_id = str(clip["rack_source_id"] or "") if "rack_source_id" in clip.keys() else ""
+    source = query_one("SELECT * FROM assets WHERE id = ?", (source_id,)) if source_id else None
+    if source is None:
+        source, source_id = current, str(current["id"])
+
+    chain = build_chain(steps)
+    if not chain:
+        had_render = bool(clip["rack"]) if "rack" in clip.keys() else False
+        previous_id = str(clip["asset_id"])
+        execute(
+            "UPDATE clips SET asset_id = ?, rack = '', rack_source_id = '' WHERE id = ?",
+            (source_id, clip["id"]),
+        )
+        if had_render and previous_id not in {"", source_id}:
+            media.delete_asset_if_unused(previous_id)
+        restored = query_one("SELECT * FROM clips WHERE id = ?", (clip["id"],))
+        return {
+            "clip": serialize_clip(restored),
+            "asset": serialize_asset(source),
+            "reverted": True,
+            "command": "",
+            "elapsed": 0.0,
+        }
+
+    new_asset_id = uuid.uuid4().hex
+    output = ASSET_DIR / f"{new_asset_id}.wav"
+    args = _source_render_args(source, chain, output)
+
+    started = time.perf_counter()
+    result = subprocess.run(
+        args, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
+    elapsed = time.perf_counter() - started
+    if result.returncode != 0:
+        output.unlink(missing_ok=True)
+        tail = result.stderr.strip().splitlines()
+        raise RuntimeError("效果渲染失败：" + (tail[-1] if tail else "未知错误"))
+
+    try:
+        meta = probe_audio(output)
+    except Exception as exc:  # noqa: BLE001
+        output.unlink(missing_ok=True)
+        raise RuntimeError(f"渲染结果无法读取：{exc}") from exc
+
+    try:
+        peaks = compute_peaks(output, meta["duration"])
+    except Exception:  # noqa: BLE001
+        peaks = []
+    write_peak_cache(new_asset_id, peaks)
+
+    safe_label = label.replace("/", "").replace("\\", "").replace(" ", "")
+    # 原件本身就是上一次的渲染结果时，别叠成 xxx_效果_效果.wav
+    base_name = safe_file_stem(source["filename"])
+    suffix = f"_{safe_label}"
+    display_name = f"{base_name if base_name.endswith(suffix) else base_name + suffix}.wav"
+    execute(
+        "INSERT INTO assets(id, project_id, filename, path, duration, sample_rate, "
+        "channels, bitrate, codec, size, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            new_asset_id,
+            source["project_id"],
+            display_name,
+            str(output),
+            meta["duration"],
+            meta["sample_rate"],
+            meta["channels"],
+            meta["bitrate"],
+            meta["codec"],
+            meta["size"],
+            now_iso(),
+        ),
+    )
+    # 保留用户的裁剪：渲染结果与原素材等长，只在超出时收敛
+    duration = float(meta["duration"])
+    src_in = max(0.0, min(float(clip["src_in"]), duration))
+    src_out = float(clip["src_out"]) or duration
+    src_out = max(src_in, min(src_out, duration))
+    execute(
+        "UPDATE clips SET asset_id = ?, src_in = ?, src_out = ?, rack = ?, "
+        "rack_source_id = ? WHERE id = ?",
+        (
+            new_asset_id,
+            src_in,
+            src_out,
+            json.dumps(steps, ensure_ascii=False),
+            source_id,
+            clip["id"],
+        ),
+    )
+
+    # 上一次自动应用生成的素材已经没人引用了，顺手摘掉它的数据库行，
+    # 免得用户每转一次旋钮就在素材库里多一条（文件由存储清理按孤儿回收）。
+    previous_id = str(clip["asset_id"])
+    previous_was_render = bool(clip["rack"]) if "rack" in clip.keys() else False
+    if previous_was_render and previous_id not in {source_id, new_asset_id}:
+        media.delete_asset_if_unused(previous_id)
+
+    new_clip = query_one("SELECT * FROM clips WHERE id = ?", (clip["id"],))
+    new_asset = query_one("SELECT * FROM assets WHERE id = ?", (new_asset_id,))
+    return {
+        "clip": serialize_clip(new_clip),
+        "asset": serialize_asset(new_asset),
+        "reverted": False,
+        "command": format_command(args),
+        "elapsed": round(elapsed, 2),
+    }
 
 
 def process_clip_chain(clip: sqlite3.Row, chain: list[str], label: str) -> dict:

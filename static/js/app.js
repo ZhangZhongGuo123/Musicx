@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { AUDIO_SPEC, applyAudioSpec, trackEqBands } from "./audio-spec.js";
-import { Player } from "./player.js";
+import { Player, clampRate } from "./player.js";
 import { Timeline, RULER_H, TRACK_H, LYRIC_LANE_H, MAX_TIMELINE_WIDTH } from "./timeline.js";
 
 const $ = (id) => document.getElementById(id);
@@ -125,6 +125,7 @@ const state = {
   bpm: 120,
   timeSig: "4/4",
   metronome: false,
+  playRate: 1,
   snapGrid: false,
   spectralView: false,
   spectralSelection: null,
@@ -193,8 +194,12 @@ const scrollEl = {
 };
 
 let drag = null;
+// 拖拽贴到视口边缘时的自动滚动方向，{x:0,y:0} 表示不滚
+let activeDragEdge = { x: 0, y: 0 };
+let edgeScrollFrame = 0;
 let sampleDrag = null;
 let lyricDrag = null;
+let lyricDurationDrag = null;
 let lyricMarquee = null;
 let lyricSaveTimer = null;
 let lyricsImportMode = "replace";
@@ -209,6 +214,8 @@ let processPreviewTimer = null;
 let enginesStatus = null;
 let enginesPromise = null;
 let separationTask = null;
+// 分离任务栏里也可能在跑"模型下载"阶段，按钮/状态文案要区分开
+let separationTaskKind = "separate";
 let separationTaskClipId = null;
 let separationTimer = null;
 let vocalSplitTask = null;
@@ -379,6 +386,14 @@ function formatDuration(seconds) {
   const minutes = Math.floor(safe / 60);
   const secs = Math.floor(safe % 60);
   return `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatBytes(bytes) {
+  const value = Number(bytes || 0);
+  if (!value) return "";
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(0)} MB`;
+  return `${Math.round(value / 1024)} KB`;
 }
 
 function formatTimecode(seconds) {
@@ -1073,9 +1088,6 @@ function applyProject(data, options = {}) {
   renderAssets();
   renderTrackHeaders();
   renderInspector();
-  $("commandPreview").textContent = data.render && data.render.command
-    ? data.render.command
-    : "（时间线为空）";
 
   if (options.preserveView) {
     state.pxPerSec = clamp(zoom, 2, maxZoom());
@@ -1331,14 +1343,21 @@ function renderTrackHeaders() {
     `;
   }).join("");
 
-  // innerHTML 会重置滚动位置，重建后恢复纵向滚动，保持与时间线对齐
-  const headerScrollTop = scrollEl.scrollTop;
-  wrap.innerHTML = `
+  // 轨道头必须写进持久的内层容器：纵向滚动是靠给 #trackHeadersInner 做 translateY 同步的，
+  // 如果每次重建都把它一起替换掉，滚动后轨道名就会和波形错位、也再拖不动。
+  let inner = $("trackHeadersInner");
+  if (!inner || inner.parentElement !== wrap) {
+    inner = document.createElement("div");
+    inner.className = "headers-inner";
+    inner.id = "trackHeadersInner";
+    wrap.replaceChildren(inner);
+  }
+  inner.innerHTML = `
     <div class="headers-spacer"></div>
     ${lyricRows}
     ${rows}
   `;
-  wrap.scrollTop = headerScrollTop;
+  timeline.syncHeaders();
   updateLyricsPreview();
 }
 
@@ -1685,32 +1704,6 @@ function defaultValues(operation) {
   return Object.fromEntries(operation.params.map((param) => [param.key, param.default]));
 }
 
-function ensureRack() {
-  if (!operations || !operations.length) return;
-  if (!effectRack.length) {
-    effectRack.push({
-      id: `fx${++fxSeq}`,
-      operation: operations[0].id,
-      params: defaultValues(operations[0]),
-      bypass: false,
-    });
-  }
-  effectRack.forEach((step) => {
-    if (!operations.some((item) => item.id === step.operation)) {
-      step.operation = operations[0].id;
-      step.params = defaultValues(operations[0]);
-    }
-  });
-}
-
-function rackSteps() {
-  return effectRack.map((step) => ({
-    operation: step.operation,
-    params: step.params,
-    bypass: step.bypass,
-  }));
-}
-
 async function loadFavorites() {
   try {
     favorites = await api.getFavorites();
@@ -1736,7 +1729,8 @@ function loadFavorite(favoriteId) {
   }
   ensureRack();
   renderProcessor();
-  setStatus(`已载入收藏：${favorite.name}`);
+  markRackDirty();
+  setStatus(`已载入预设：${favorite.name}`);
 }
 
 async function saveFavorite() {
@@ -1773,127 +1767,402 @@ async function removeFavorite(favoriteId) {
   }
 }
 
-function rackOperationOptions(selectedId) {
-  const categoryOrder = ["音量", "动态", "均衡与滤波", "修复", "空间", "时间与音高"];
-  const categories = new Map();
-  operations.forEach((item) => {
+// ---------------------------------------------------------------------------
+// 效果机架：像 AU / Cubase 那样的一条紧凑链
+//
+// 设计取舍：
+// 1. 一条链、一目了然：每个效果是一张窄卡片，只有名字、开关、参数，没有解释文案；
+// 2. 自动应用：参数一动就防抖渲染，永远从原始素材出发重算，不会越叠越糊；
+// 3. 加效果走卡片选择器，不再用下拉框「先加一个默认效果再改成别的」。
+// ---------------------------------------------------------------------------
+
+const FX_CATEGORY_ORDER = ["动态", "均衡与滤波", "修复", "音量", "空间", "时间与音高"];
+const FX_CATEGORY_COLORS = {
+  音量: "#a78bfa",
+  动态: "#fbbf24",
+  均衡与滤波: "#22d3ee",
+  修复: "#34d399",
+  空间: "#60a5fa",
+  "时间与音高": "#fb7185",
+  其他: "#8b98a5",
+};
+// 参数单位后缀：认出来的显示成小字，认不出来就不显示
+const FX_UNITS = {
+  db: "dB", threshold_db: "dB", ceiling: "dB", tp: "dBTP", nf: "dB",
+  makeup: "×", ratio: ":1", frequency: "Hz", i: "LUFS", framelen: "ms",
+  delay: "ms", intensity: "%", mix: "%",
+};
+const RACK_AUTO_DELAY = 650;
+
+let rackClipId = null;
+let rackAutoTimer = null;
+let rackAutoState = "idle";   // idle | pending | rendering | done | error
+let rackAppliedSig = "[]";
+let rackElapsed = 0;
+let rackError = "";
+let rackPickerOpen = false;
+let rackDragId = null;
+
+function rackSignature(steps) {
+  return JSON.stringify((steps || []).map((step) => ({
+    o: step.operation,
+    p: step.params,
+    b: Boolean(step.bypass),
+  })));
+}
+
+function rackSteps() {
+  return effectRack.map((step) => ({
+    operation: step.operation,
+    params: { ...step.params },
+    bypass: Boolean(step.bypass),
+  }));
+}
+
+function rackOperation(step) {
+  return operations.find((item) => item.id === step.operation) || null;
+}
+
+function ensureRack() {
+  if (!operations || !operations.length) return;
+  for (const step of effectRack) {
+    if (!operations.some((item) => item.id === step.operation)) {
+      step.operation = operations[0].id;
+      step.params = defaultValues(operations[0]);
+    }
+  }
+}
+
+// 机架跟着片段走：切片段就换一套，参数存在 clips.rack 里，刷新页面也在
+function bindRack(clip) {
+  if (!clip) {
+    rackClipId = null;
+    effectRack.length = 0;
+    rackAppliedSig = "[]";
+    return;
+  }
+  if (rackClipId === clip.id) return;
+  rackClipId = clip.id;
+  effectRack.length = 0;
+  for (const step of clip.rack || []) {
+    const operation = operations.find((item) => item.id === step.operation);
+    if (!operation) continue;
+    effectRack.push({
+      id: `fx${++fxSeq}`,
+      operation: operation.id,
+      params: { ...defaultValues(operation), ...(step.params || {}) },
+      bypass: Boolean(step.bypass),
+    });
+  }
+  rackAppliedSig = rackSignature(rackSteps());
+  rackAutoState = effectRack.length ? "done" : "idle";
+  rackElapsed = 0;
+  rackError = "";
+}
+
+function rackStatusText() {
+  if (rackAutoState === "rendering") return "渲染中…";
+  if (rackAutoState === "pending") return "待应用…";
+  if (rackAutoState === "error") return `渲染失败：${rackError}`;
+  if (!effectRack.length) return "空机架 · 点右上角 ＋ 加效果";
+  if (rackAutoState === "done" && rackElapsed > 0) return `已自动应用 · ${rackElapsed.toFixed(1)}s`;
+  return "已自动应用";
+}
+
+function updateRackStatus() {
+  const status = $("rackStatus");
+  if (!status) return;
+  status.textContent = rackStatusText();
+  status.dataset.state = rackAutoState;
+}
+
+function markRackDirty() {
+  rackAutoState = "pending";
+  updateRackStatus();
+  clearTimeout(rackAutoTimer);
+  // 把片段和参数当场快照下来：防抖期间用户可能切到别的片段，
+  // 那时不能拿新片段的机架去渲染旧片段。
+  const clipId = rackClipId;
+  const steps = rackSteps();
+  rackAutoTimer = setTimeout(() => runRackApply(clipId, steps), RACK_AUTO_DELAY);
+}
+
+async function runRackApply(clipId = rackClipId, steps = rackSteps()) {
+  const clip = findClip(clipId);
+  if (!clip) return;
+  const sameClip = rackClipId === clipId;
+  if (rackSignature(steps) === rackAppliedSig && sameClip) {
+    rackAutoState = "done";
+    updateRackStatus();
+    return;
+  }
+  if (sameClip) {
+    rackAutoState = "rendering";
+    updateRackStatus();
+  }
+  try {
+    const result = await api.applyRack(clip.id, steps);
+    applyRackResult(result);
+    if (sameClip) {
+      rackAppliedSig = rackSignature(result.clip.rack || []);
+      rackElapsed = Number(result.elapsed) || 0;
+      rackError = "";
+      rackAutoState = "done";
+      if (!steps.length) setStatus("已回退到原声", "ok");
+    }
+  } catch (error) {
+    if (sameClip) {
+      rackAutoState = "error";
+      rackError = error.message;
+    }
+    setStatus(`效果渲染失败：${error.message}`, "error");
+  }
+  if (sameClip) {
+    updateRackStatus();
+    const revert = $("btnRackRevert");
+    if (revert) {
+      const clipNow = findClip(clipId);
+      revert.classList.toggle("hidden", !(clipNow && clipNow.rack_source_id));
+    }
+  }
+}
+
+// 渲染结果是新素材：把片段和素材表就地更新，避免整包重载把机架状态冲掉
+function applyRackResult(result) {
+  if (result.clip) {
+    const clip = findClip(result.clip.id);
+    if (clip) Object.assign(clip, result.clip);
+  }
+  if (result.asset) {
+    state.assetMap.set(result.asset.id, result.asset);
+    const index = state.assets.findIndex((item) => item.id === result.asset.id);
+    if (index >= 0) state.assets[index] = result.asset;
+    else state.assets.unshift(result.asset);
+  }
+  updateViewDuration();
+  updateInspectorValues();
+  timeline.layout();
+}
+
+// ---------------------------------------------------------------------------
+// 机架渲染
+// ---------------------------------------------------------------------------
+
+function rackCardHtml(step, index) {
+  const operation = rackOperation(step);
+  if (!operation) return "";
+  const params = operation.params.map((param) => {
+    const value = step.params[param.key] ?? param.default;
+    const unit = FX_UNITS[param.key] || "";
+    const label = String(param.label).replace(/\s*[（(].*?[)）]\s*/g, "");
+    return `
+      <label class="rack-param" title="${escapeHtml(param.label)} · ${param.min} – ${param.max}">
+        <span class="rack-param-label">${escapeHtml(label)}</span>
+        <span class="rack-param-input">
+          <input type="number" data-fx-param="${step.id}:${param.key}"
+                 min="${param.min}" max="${param.max}" step="${param.step}" value="${value}">
+          ${unit ? `<em>${escapeHtml(unit)}</em>` : ""}
+        </span>
+      </label>
+    `;
+  }).join("");
+  const category = operation.category || "其他";
+  return `
+    <div class="rack-card ${step.bypass ? "off" : ""}" data-fx-id="${step.id}"
+         data-cat="${escapeHtml(category)}" draggable="true">
+      <div class="rack-card-head">
+        <span class="rack-grip" title="拖动排序">⋮⋮</span>
+        <span class="rack-slot">${String(index + 1).padStart(2, "0")}</span>
+        <span class="rack-name">${escapeHtml(operation.label)}</span>
+        <button class="rack-power" data-fx-bypass="${step.id}"
+                title="${step.bypass ? "启用" : "旁通"}" aria-pressed="${step.bypass ? "true" : "false"}">
+          <span class="rack-power-dot"></span>
+        </button>
+        <button class="rack-del" data-fx-remove="${step.id}" title="移除">×</button>
+      </div>
+      <div class="rack-params">${params}</div>
+    </div>
+  `;
+}
+
+const RACK_QUICK_OPS = ["compressor", "eq", "denoise", "reverb", "limiter"];
+
+function rackEmptyHtml() {
+  const quick = RACK_QUICK_OPS
+    .map((id) => operations.find((item) => item.id === id))
+    .filter(Boolean)
+    .map((item) => `<button class="rack-quick" data-op="${item.id}">${escapeHtml(item.label)}</button>`)
+    .join("");
+  return `
+    <div class="rack-blank">
+      <div class="rack-blank-title">这条片段还没有效果</div>
+      <div class="rack-blank-quick">${quick}</div>
+    </div>
+  `;
+}
+
+function rackPresetsHtml() {
+  if (!(favorites || []).length) return "";
+  return `
+    <div class="rack-presets">
+      ${favorites.map((fav) => `
+        <span class="rack-preset">
+          <button class="rack-preset-load" data-fav-load="${fav.id}" title="载入预设">${escapeHtml(fav.name)}</button>
+          <button class="rack-preset-del" data-fav-remove="${fav.id}" title="删除预设">×</button>
+        </span>
+      `).join("")}
+    </div>
+  `;
+}
+
+function rackPickerHtml() {
+  const groups = new Map();
+  for (const item of operations) {
     const category = item.category || "其他";
-    if (!categories.has(category)) categories.set(category, []);
-    categories.get(category).push(item);
+    if (!groups.has(category)) groups.set(category, []);
+    groups.get(category).push(item);
+  }
+  const order = [...groups.keys()].sort((a, b) => {
+    const ai = FX_CATEGORY_ORDER.indexOf(a);
+    const bi = FX_CATEGORY_ORDER.indexOf(b);
+    return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
   });
-  return [...categories.keys()]
-    .sort((a, b) => {
-      const ai = categoryOrder.indexOf(a);
-      const bi = categoryOrder.indexOf(b);
-      return (ai === -1 ? 99 : ai) - (bi === -1 ? 99 : bi);
-    })
-    .map((category) => `
-      <optgroup label="${escapeHtml(category)}">
-        ${categories.get(category).map((item) => `
-          <option value="${item.id}" ${item.id === selectedId ? "selected" : ""}>${escapeHtml(item.label)}</option>
+  const body = order.map((category) => `
+    <section class="fx-group">
+      <h5>${escapeHtml(category)}</h5>
+      <div class="fx-cards">
+        ${groups.get(category).map((item) => `
+          <button class="fx-pick" data-op="${item.id}"
+                  data-search="${escapeHtml(`${item.label} ${item.desc} ${category}`.toLowerCase())}">
+            <span class="fx-pick-icon" style="--fx-tint: ${FX_CATEGORY_COLORS[category] || "#8b98a5"}"></span>
+            <span class="fx-pick-text">
+              <span class="fx-pick-name">${escapeHtml(item.label)}</span>
+              <span class="fx-pick-desc">${escapeHtml(item.desc)}</span>
+            </span>
+          </button>
         `).join("")}
-      </optgroup>
-    `).join("");
+      </div>
+    </section>
+  `).join("");
+  return `
+    <div class="fx-picker${rackPickerOpen ? "" : " hidden"}" id="fxPicker">
+      <div class="fx-picker-head">
+        <input id="fxSearch" class="fx-search" type="search" placeholder="搜索效果，或直接点卡片" autocomplete="off">
+        <button class="rack-icon" id="btnFxPickerClose" title="关闭">×</button>
+      </div>
+      <div class="fx-picker-body" id="fxPickerBody">${body}</div>
+    </div>
+  `;
 }
 
 function renderProcessor() {
   const box = $("processor");
   const clip = findClip(state.selection);
   if (!clip) {
-    box.innerHTML = '<div class="empty">先在时间线中选择一个片段，再选择处理方式。</div>';
+    rackClipId = null;
+    box.innerHTML = '<div class="rack-blank standalone">在时间线上选中一个片段，这里会出现它的效果链。</div>';
     return;
   }
   if (!operations) {
-    box.innerHTML = '<div class="empty">正在加载处理能力…</div>';
+    box.innerHTML = '<div class="rack-blank standalone">正在加载效果列表…</div>';
     ensureOperations()
       .then(renderProcessor)
       .catch((error) => {
-        box.innerHTML = `<div class="empty">加载失败：${escapeHtml(error.message)}</div>`;
+        box.innerHTML = `<div class="rack-blank standalone">加载失败：${escapeHtml(error.message)}</div>`;
       });
     return;
   }
 
+  bindRack(clip);
   ensureRack();
+
+  const multi = state.selectedIds.size > 1 ? state.selectedIds.size : 0;
   box.innerHTML = `
-    <div class="ai-actions">
-      <button id="btnAiDenoise" class="mini" title="DeepFilterNet3 AI 降噪">AI 降噪</button>
-      <button id="btnMasterRef" class="mini" title="用一首参考成品做母带匹配">参考母带</button>
-    </div>
-    <div class="fx-rack-head">
-      <span>效果机架</span>
-      <div class="fx-head-actions">
-        <button id="btnSaveFavorite" class="mini" title="把当前效果链保存为收藏"><i class="ui-icon icon-star"></i>收藏</button>
-        <button id="btnAddFx" class="mini">+ 添加效果</button>
-      </div>
-    </div>
-    ${(favorites || []).length ? `
-      <div class="fx-favorites">
-        ${favorites.map((fav) => `
-          <div class="fx-favorite">
-            <button class="fx-fav-load" data-fav-load="${fav.id}" title="载入此收藏"><i class="ui-icon icon-star"></i>${escapeHtml(fav.name)}</button>
-            <button class="fx-fav-remove" data-fav-remove="${fav.id}" title="删除收藏">×</button>
-          </div>
-        `).join("")}
-      </div>
-    ` : ""}
-    ${effectRack.map((step, index) => {
-      const operation = operations.find((item) => item.id === step.operation) || operations[0];
-      return `
-        <div class="fx-item ${step.bypass ? "bypassed" : ""}">
-          <div class="fx-head">
-            <span class="fx-index">${index + 1}</span>
-            <select data-fx-op="${step.id}">${rackOperationOptions(operation.id)}</select>
-            <button class="fx-toggle" data-fx-bypass="${step.id}" title="旁通此效果">${step.bypass ? "已旁通" : "旁通"}</button>
-            <button class="fx-remove" data-fx-remove="${step.id}" title="移除">×</button>
-          </div>
-          <div class="op-desc">${escapeHtml(operation.desc)}</div>
-          <div class="op-params">
-            ${operation.params.map((param) => `
-              <div class="field">
-                <label>${escapeHtml(param.label)}</label>
-                <input type="number" data-fx-param="${step.id}:${param.key}" min="${param.min}" max="${param.max}" step="${param.step}" value="${step.params[param.key]}">
-              </div>
-            `).join("")}
-          </div>
+    <div class="rack">
+      <div class="rack-top">
+        <div class="rack-top-text">
+          <div class="rack-clip" title="${escapeHtml(clip.name)}">${escapeHtml(clip.name)}</div>
+          <div class="rack-status" id="rackStatus" data-state="${rackAutoState}">${escapeHtml(rackStatusText())}</div>
         </div>
-      `;
-    }).join("")}
-    <button id="btnApplyProcess" class="primary block">应用效果链</button>
-    <pre id="processCommand" class="command mini-command">生成命令中…</pre>
+        <div class="rack-top-actions">
+          <button class="rack-icon" id="btnRackFav" title="把这条链存为预设">☆</button>
+          <button class="rack-icon accent" id="btnRackAdd" title="添加效果">＋</button>
+        </div>
+      </div>
+      ${rackPresetsHtml()}
+      <div class="rack-chain" id="rackChain">
+        ${effectRack.length
+          ? effectRack.map((step, index) => rackCardHtml(step, index)).join("")
+          : rackEmptyHtml()}
+      </div>
+      <button class="rack-revert${clip.rack_source_id ? "" : " hidden"}" id="btnRackRevert">回退到原声</button>
+      ${multi ? `<button class="rack-batch" id="btnRackBatch">把这条链应用到选中的 ${multi} 个片段</button>` : ""}
+      <div class="rack-ai">
+        <span class="rack-ai-title">整段 AI</span>
+        <button class="rack-ai-btn" id="btnAiDenoise">AI 降噪</button>
+        <button class="rack-ai-btn" id="btnMasterRef">参考母带</button>
+      </div>
+      ${rackPickerHtml()}
+    </div>
   `;
 
-  $("btnAddFx").addEventListener("click", () => {
+  const picker = $("fxPicker");
+  const openPicker = (open) => {
+    rackPickerOpen = open;
+    picker.classList.toggle("hidden", !open);
+    if (open) {
+      const search = $("fxSearch");
+      if (search) {
+        search.value = "";
+        filterPicker("");
+        search.focus();
+      }
+    }
+  };
+
+  function filterPicker(keyword) {
+    const needle = keyword.trim().toLowerCase();
+    $("fxPickerBody").querySelectorAll(".fx-group").forEach((group) => {
+      let visible = 0;
+      group.querySelectorAll(".fx-pick").forEach((button) => {
+        const hit = !needle || (button.dataset.search || "").includes(needle);
+        button.classList.toggle("hidden", !hit);
+        if (hit) visible += 1;
+      });
+      group.classList.toggle("hidden", visible === 0);
+    });
+  }
+
+  function addOperation(operationId) {
+    const operation = operations.find((item) => item.id === operationId);
+    if (!operation) return;
     effectRack.push({
       id: `fx${++fxSeq}`,
-      operation: operations[0].id,
-      params: defaultValues(operations[0]),
+      operation: operation.id,
+      params: defaultValues(operation),
       bypass: false,
     });
+    openPicker(false);
     renderProcessor();
+    markRackDirty();
+  }
+
+  $("btnRackAdd").addEventListener("click", () => openPicker(picker.classList.contains("hidden")));
+  $("btnFxPickerClose").addEventListener("click", () => openPicker(false));
+  $("fxSearch").addEventListener("input", (event) => filterPicker(event.target.value));
+  picker.querySelectorAll(".fx-pick").forEach((button) => {
+    button.addEventListener("click", () => addOperation(button.dataset.op));
+  });
+  box.querySelectorAll(".rack-quick").forEach((button) => {
+    button.addEventListener("click", () => addOperation(button.dataset.op));
   });
 
-  $("btnAiDenoise").addEventListener("click", () => runAiDenoise(clip.id));
-  $("btnMasterRef").addEventListener("click", () => startMastering(clip.id));
-
-  $("btnSaveFavorite").addEventListener("click", saveFavorite);
-
+  $("btnRackFav").addEventListener("click", saveFavorite);
   box.querySelectorAll("[data-fav-load]").forEach((button) => {
     button.addEventListener("click", () => loadFavorite(button.dataset.favLoad));
   });
-
   box.querySelectorAll("[data-fav-remove]").forEach((button) => {
     button.addEventListener("click", () => removeFavorite(button.dataset.favRemove));
-  });
-
-  box.querySelectorAll("[data-fx-op]").forEach((select) => {
-    select.addEventListener("change", () => {
-      const step = effectRack.find((item) => item.id === select.dataset.fxOp);
-      const operation = operations.find((item) => item.id === select.value);
-      if (!step || !operation) return;
-      step.operation = operation.id;
-      step.params = defaultValues(operation);
-      renderProcessor();
-    });
   });
 
   box.querySelectorAll("[data-fx-bypass]").forEach((button) => {
@@ -1902,6 +2171,7 @@ function renderProcessor() {
       if (!step) return;
       step.bypass = !step.bypass;
       renderProcessor();
+      markRackDirty();
     });
   });
 
@@ -1909,8 +2179,8 @@ function renderProcessor() {
     button.addEventListener("click", () => {
       const index = effectRack.findIndex((item) => item.id === button.dataset.fxRemove);
       if (index >= 0) effectRack.splice(index, 1);
-      ensureRack();
       renderProcessor();
+      markRackDirty();
     });
   });
 
@@ -1919,50 +2189,101 @@ function renderProcessor() {
       const [stepId, key] = input.dataset.fxParam.split(":");
       const step = effectRack.find((item) => item.id === stepId);
       if (!step) return;
-      const operation = operations.find((item) => item.id === step.operation);
+      const operation = rackOperation(step);
       const spec = operation ? operation.params.find((param) => param.key === key) : null;
       let value = Number(input.value);
-      if (!Number.isFinite(value)) value = spec ? spec.default : 0;
+      if (!Number.isFinite(value)) return;
       if (spec) value = clamp(value, spec.min, spec.max);
       step.params[key] = value;
-      requestProcessPreview();
+      markRackDirty();
+    });
+    // 输入非法值（空、字母）时按上一个有效值回填，不让机架停在半截状态
+    input.addEventListener("change", () => {
+      const [stepId, key] = input.dataset.fxParam.split(":");
+      const step = effectRack.find((item) => item.id === stepId);
+      const spec = step ? rackOperation(step)?.params.find((param) => param.key === key) : null;
+      if (!spec) return;
+      const value = Number(input.value);
+      if (!Number.isFinite(value)) {
+        input.value = step.params[key] ?? spec.default;
+        return;
+      }
+      input.value = clamp(value, spec.min, spec.max);
     });
   });
 
-  $("btnApplyProcess").addEventListener("click", applyProcess);
-  requestProcessPreview();
+  // 拖动排序：卡片可拖，放下时把该卡片挪到目标位置
+  box.querySelectorAll(".rack-card").forEach((card) => {
+    card.querySelectorAll("input").forEach((input) => {
+      input.addEventListener("pointerdown", () => card.setAttribute("draggable", "false"));
+      input.addEventListener("blur", () => card.setAttribute("draggable", "true"));
+    });
+    card.addEventListener("dragstart", (event) => {
+      rackDragId = card.dataset.fxId;
+      card.classList.add("dragging");
+      event.dataTransfer.effectAllowed = "move";
+      try {
+        event.dataTransfer.setData("text/plain", rackDragId);
+      } catch (error) {
+        // 某些浏览器要求 setData，失败也不影响排序
+      }
+    });
+    card.addEventListener("dragend", () => {
+      rackDragId = null;
+      box.querySelectorAll(".rack-card").forEach((item) => item.classList.remove("dragging", "drop-target"));
+    });
+    card.addEventListener("dragover", (event) => {
+      if (!rackDragId || rackDragId === card.dataset.fxId) return;
+      event.preventDefault();
+      card.classList.add("drop-target");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("drop-target"));
+    card.addEventListener("drop", (event) => {
+      event.preventDefault();
+      card.classList.remove("drop-target");
+      const targetId = card.dataset.fxId;
+      if (!rackDragId || rackDragId === targetId) return;
+      const from = effectRack.findIndex((item) => item.id === rackDragId);
+      const to = effectRack.findIndex((item) => item.id === targetId);
+      if (from < 0 || to < 0) return;
+      const [moved] = effectRack.splice(from, 1);
+      effectRack.splice(to, 0, moved);
+      renderProcessor();
+      markRackDirty();
+    });
+  });
+
+  const revert = $("btnRackRevert");
+  if (revert) {
+    revert.addEventListener("click", () => {
+      effectRack.length = 0;
+      renderProcessor();
+      markRackDirty();
+    });
+  }
+
+  const batch = $("btnRackBatch");
+  if (batch) batch.addEventListener("click", applyProcessToSelection);
+
+  $("btnAiDenoise").addEventListener("click", () => runAiDenoise(clip.id));
+  $("btnMasterRef").addEventListener("click", () => startMastering(clip.id));
+
+  requestAnimationFrame(() => syncRackStatusTone());
 }
 
-function requestProcessPreview() {
-  clearTimeout(processPreviewTimer);
-  processPreviewTimer = setTimeout(async () => {
-    const clip = findClip(state.selection);
-    if (!clip) return;
-    try {
-      const result = await api.previewProcess(clip.id, rackSteps());
-      const preview = $("processCommand");
-      if (preview) preview.textContent = result.command;
-    } catch (error) {
-      const preview = $("processCommand");
-      if (preview) preview.textContent = `命令生成失败：${error.message}`;
-    }
-  }, 160);
+function syncRackStatusTone() {
+  const status = $("rackStatus");
+  if (status) status.dataset.state = rackAutoState;
 }
 
-async function applyProcess() {
+// 多选时把当前链一次性套到所有选中的片段（显式批量，不走防抖）
+async function applyProcessToSelection() {
   const clips = selectedClips();
   if (!clips.length) return;
   const steps = rackSteps();
   if (!steps.length) return;
-
-  const button = $("btnApplyProcess");
   const total = clips.length;
-  if (button) {
-    button.disabled = true;
-    button.textContent = total > 1 ? `处理中（${total} 个片段）…` : "处理中…";
-  }
   setStatus(total > 1 ? `正在批量处理 ${total} 个片段…` : "正在处理片段…");
-
   try {
     if (total === 1) {
       const result = await api.processClip(clips[0].id, steps);
@@ -1978,22 +2299,18 @@ async function applyProcess() {
       });
       setSelection(ids, ids[0]);
       await refreshAfterEdit();
-      const okCount = result.results.length;
       const failCount = result.failures.length;
-      if (failCount) {
-        setStatus(
-          `批量处理完成：成功 ${okCount} 个，失败 ${failCount} 个（${result.failures[0].error}）`,
-          "warn",
-        );
-      } else {
-        setStatus(`批量处理完成：${okCount} 个片段`, "ok");
-      }
+      setStatus(
+        failCount
+          ? `批量完成：成功 ${result.results.length} 个，失败 ${failCount} 个（${result.failures[0].error}）`
+          : `批量完成：${result.results.length} 个片段`,
+        failCount ? "warn" : "ok",
+      );
     }
-    renderProcessor();
   } catch (error) {
     setStatus(`处理失败：${error.message}`, "error");
-    renderProcessor();
   }
+  renderProcessor();
 }
 
 let diagnosis = null;
@@ -2468,9 +2785,14 @@ document.querySelectorAll(".panel-head.tabs .tab").forEach((tab) => {
 async function ensureEngines(force = false) {
   if (enginesStatus && !force) return enginesStatus;
   if (!enginesPromise) {
-    enginesPromise = api.getEngines()
+    enginesPromise = api.getEngines(force)
       .then((result) => {
         enginesStatus = result;
+        // 强制刷新会重建 engine.models（只剩内置常用列表），
+        // 已经并过一次的官方目录要允许重新合并，否则选中项和缓存状态会丢
+        Object.keys(fullCatalogState).forEach((key) => {
+          fullCatalogState[key].loaded = false;
+        });
         return result;
       })
       .finally(() => {
@@ -2492,17 +2814,33 @@ function ensureFullCatalog(engineId) {
       const engine = enginesStatus && enginesStatus[engineId];
       if (!engine) return;
       const current = engine.models || [];
+      const keyOf = (item) => String((item && item.id) || "")
+        .toLowerCase()
+        .replace(/\.(pth|ckpt|onnx|safetensors|bin)$/i, "");
       const seen = new Set();
       const merged = [];
       // 内置推荐模型排在最前，官方目录里的其余模型追加在后面。
       current.forEach((item) => {
-        if (!item || !item.id || seen.has(item.id)) return;
-        seen.add(item.id);
+        if (!item || !item.id) return;
+        const key = keyOf(item);
+        if (seen.has(key)) return;
+        seen.add(key);
         merged.push(item);
       });
       (data.models || []).forEach((item) => {
-        if (!item.id || item.supported === false || seen.has(item.id)) return;
-        seen.add(item.id);
+        if (!item.id || item.supported === false) return;
+        const key = keyOf(item);
+        if (seen.has(key)) {
+          // 同一个模型的两种写法（内置 UVR-DeNoise-Lite / 官方 UVR-DeNoise-Lite.pth）：
+          // 只留内置那条，把官方目录的大小和缓存状态补过来
+          const hit = merged.find((entry) => keyOf(entry) === key);
+          if (hit) {
+            if (!hit.size) hit.size = Number(item.size || 0);
+            if (item.cached) hit.cached = true;
+          }
+          return;
+        }
+        seen.add(key);
         merged.push({
           id: item.id,
           label: item.label || item.id,
@@ -2511,6 +2849,7 @@ function ensureFullCatalog(engineId) {
           cached: Boolean(item.cached),
           reused_from: "",
           stems: Array.isArray(item.stems) ? item.stems.length : 0,
+          size: Number(item.size || 0),
         });
       });
       engine.models = merged;
@@ -2624,9 +2963,10 @@ function updateTaskUI() {
   const progress = Math.round((separationTask.progress || 0) * 100);
   if (fill) fill.style.width = `${progress}%`;
   if (pctEl) pctEl.textContent = `${progress}%`;
+  const downloading = separationTaskKind === "download";
   const labels = {
     queued: "排队中",
-    running: "分离中",
+    running: downloading ? "下载模型" : "分离中",
     cancelling: "取消中",
     cancelled: "已取消",
     done: "完成",
@@ -2647,7 +2987,9 @@ function updateTaskUI() {
     const engineId = normalizeEngine(separationOptions.engine);
     const ready = enginesStatus && enginesStatus[engineId] && enginesStatus[engineId].available;
     button.disabled = running || !ready || !separationOptions.model;
-    button.textContent = running ? "分离中…" : "开始分离";
+    button.textContent = running
+      ? (downloading ? `下载模型 ${progress}%…` : "分离中…")
+      : "开始分离";
   }
 }
 
@@ -2926,6 +3268,9 @@ function renderSeparatePanel() {
       <div class="sep-model-desc">
         <p>${escapeHtml((modelInfo && modelInfo.desc) || "选择模型后这里会显示用途与速度说明。")}</p>
         <p class="${modelInfo && (modelInfo.cached || modelInfo.reused_from) ? "is-ok" : "is-warn"}">${escapeHtml(cacheHint)}</p>
+        ${engineId === "pymss" && modelInfo && !modelInfo.cached && !modelInfo.reused_from && !running && engine.available
+          ? `<button type="button" class="sep-link sep-prefetch" id="btnPrefetchModel">先下载这个模型${modelInfo.size ? `（${formatBytes(modelInfo.size)}）` : ""}</button>`
+          : ""}
         ${extraHint ? `<p>${escapeHtml(extraHint)}</p>` : ""}
       </div>
     </div>
@@ -3053,12 +3398,74 @@ function renderSeparatePanel() {
       separationOptions.place = event.target.checked;
     });
   }
+  const prefetch = $("btnPrefetchModel");
+  if (prefetch) {
+    prefetch.addEventListener("click", async () => {
+      prefetch.disabled = true;
+      prefetch.textContent = "下载中…";
+      await downloadSepModel(engineId, modelId);
+    });
+  }
   const button = $("btnSeparate");
   if (button) button.addEventListener("click", startSeparation);
   const cancelButton = $("btnCancelSeparate");
   if (cancelButton) cancelButton.addEventListener("click", cancelSeparation);
 
   updateTaskUI();
+}
+
+function pymssNeedsDownload(engineId, modelId) {
+  if (engineId !== "pymss" || !modelId) return false;
+  const engine = enginesStatus && enginesStatus[engineId];
+  if (!engine) return false;
+  const info = (engine.models || []).find((item) => item.id === modelId);
+  // 找不到条目时不额外下载：后端分离任务里也会先下载，不会跳过
+  return Boolean(info && !info.cached && !info.reused_from);
+}
+
+// 把模型下载单独跑一遍，进度显示在分离任务栏里；成功才放行开始分离
+async function downloadSepModel(engineId, modelId) {
+  setStatus(`模型「${modelId}」尚未下载，正在下载…`);
+  try {
+    const result = await api.downloadModel(engineId, modelId);
+    separationTaskKind = "download";
+    separationTask = {
+      id: result.task_id,
+      status: "queued",
+      progress: 0,
+      message: "正在下载模型…",
+      log: "",
+      result: null,
+    };
+    separationShowPicker = false;
+    renderSeparatePanel();
+    await waitForTask(result.task_id, (task) => {
+      separationTask = task;
+      updateTaskUI();
+    }, 400);
+  } catch (error) {
+    separationTaskKind = "separate";
+    if (separationTask) {
+      separationTask = { ...separationTask, status: "error", message: error.message };
+      updateTaskUI();
+    }
+    setStatus(`模型下载失败：${error.message}`, "error");
+    return false;
+  }
+  separationTaskKind = "separate";
+  separationTask = null;
+  const engine = enginesStatus && enginesStatus[engineId];
+  const info = engine && (engine.models || []).find((item) => item.id === modelId);
+  if (info) info.cached = true;
+  renderSeparatePanel();
+  ensureEngines(true)
+    .then(() => {
+      updateEngineList();
+      if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
+    })
+    .catch(() => {});
+  setStatus(`模型下载完成：${modelId}`, "ok");
+  return true;
 }
 
 async function startSeparation() {
@@ -3077,6 +3484,22 @@ async function startSeparation() {
   }
 
   const button = $("btnSeparate");
+  // PyMSS 缺模型时先显式下载（带进度），下完再分离，不让 infer 在后台偷偷下
+  if (pymssNeedsDownload(engineId, separationOptions.model)) {
+    if (button) {
+      button.disabled = true;
+      button.textContent = "下载模型中…";
+    }
+    const ready = await downloadSepModel(engineId, separationOptions.model);
+    if (!ready) {
+      if (button) {
+        button.disabled = false;
+        button.textContent = "开始分离";
+      }
+      return;
+    }
+  }
+
   if (button) {
     button.disabled = true;
     button.textContent = "分离中…";
@@ -3254,18 +3677,6 @@ function pollVocalSplit() {
 // 混音 / 再平衡
 // ---------------------------------------------------------------------------
 
-function refreshRenderCommand() {
-  clearTimeout(renderRefreshTimer);
-  renderRefreshTimer = setTimeout(async () => {
-    try {
-      const render = await api.getRender();
-      $("commandPreview").textContent = render.command || "（时间线为空）";
-    } catch (error) {
-      // 预览刷新失败不打断操作
-    }
-  }, 180);
-}
-
 function updateHeaderVolume(track) {
   const header = document.querySelector(`.track-header[data-track="${track.id}"]`);
   if (!header) return;
@@ -3383,7 +3794,6 @@ function renderMixer() {
       mixerSaveTimer = setTimeout(async () => {
         try {
           await api.patchTrack(track.id, { volume: track.volume });
-          refreshRenderCommand();
         } catch (error) {
           setStatus(`音量保存失败：${error.message}`, "error");
         }
@@ -3408,7 +3818,6 @@ function renderMixer() {
         if (fader) fader.value = Math.round(volume * 100);
         updateHeaderVolume(track);
         player.applyMix(state);
-        refreshRenderCommand();
         try {
           await api.patchTrack(track.id, { volume });
         } catch (error) {
@@ -3432,7 +3841,6 @@ function renderMixer() {
       draw();
       try {
         await api.patchTrack(track.id, { muted: track.muted, solo: track.solo });
-        refreshRenderCommand();
       } catch (error) {
         setStatus(`轨道更新失败：${error.message}`, "error");
       }
@@ -3456,7 +3864,6 @@ async function resetMixer() {
   player.applyMix(state);
   renderTrackHeaders();
   renderMixer();
-  refreshRenderCommand();
   setStatus("混音已重置为 100%");
   try {
     await Promise.all(tracks.map((track) => api.patchTrack(track.id, {
@@ -3793,6 +4200,33 @@ async function duplicateSelection() {
   }
 }
 
+/**
+ * 把 [from, to] 区间里的歌词按 factor 缩放（起点不动）。
+ * 用于片段伸缩后同步歌词：整段被拉长 2 倍，落在里面的句子也该往后摊 2 倍，
+ * 否则时间轴上的词和唱出来的声音会越走越远。
+ */
+function scaleLyricsInRange(from, to, factor) {
+  if (!(factor > 0) || Math.abs(factor - 1) < 1e-6) return 0;
+  let changed = 0;
+  for (const lane of state.lyrics.lanes || []) {
+    for (const line of lane.lines || []) {
+      const time = Number(line.time);
+      if (!Number.isFinite(time) || time < from - 1e-6 || time > to + 1e-6) continue;
+      line.time = Math.round((from + (time - from) * factor) * 1000) / 1000;
+      const duration = Number(line.duration);
+      if (Number.isFinite(duration) && duration > 0) {
+        line.duration = Math.round(duration * factor * 1000) / 1000;
+        line.end = Math.round((line.time + line.duration) * 1000) / 1000;
+      } else if (Number(line.end) > 0) {
+        line.end = Math.round((line.time + (Number(line.end) - time) * factor) * 1000) / 1000;
+      }
+      changed += 1;
+    }
+    sortLaneLines(lane);
+  }
+  return changed;
+}
+
 async function stretchSelection() {
   const clips = selectedClips();
   if (!clips.length) {
@@ -3816,19 +4250,46 @@ async function stretchSelection() {
     return;
   }
 
+  // 伸缩前的选区时间范围：歌词同步以这个范围为界，只动被伸缩段落里的句子
+  const rangeFrom = Math.min(...clips.map((clip) => clip.start));
+  const rangeTo = Math.max(...clips.map((clip) => clip.start + (clip.src_out - clip.src_in)));
+  const coveredLyrics = (state.lyrics.lanes || []).reduce((total, lane) => (
+    total + (lane.lines || []).filter((line) => {
+      const time = Number(line.time);
+      return Number.isFinite(time) && time >= rangeFrom - 1e-6 && time <= rangeTo + 1e-6;
+    }).length
+  ), 0);
+
+  let syncLyrics = false;
+  if (coveredLyrics > 0) {
+    syncLyrics = await askConfirm(
+      "同步歌词",
+      `选中段落里有 ${coveredLyrics} 句歌词。是否把它们的时间按 ${percent}% 一起缩放，保持词曲对齐？`,
+    );
+  }
+
   setStatus(`正在伸缩 ${clips.length} 个片段…`);
   try {
     const result = await api.stretchClips(clips.map((clip) => clip.id), factor);
+    let lyricCount = 0;
+    if (syncLyrics) {
+      lyricCount = scaleLyricsInRange(rangeFrom, rangeTo, factor);
+      if (lyricCount) {
+        await persistLyrics();
+        if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+      }
+    }
     await refreshAfterEdit();
     const okCount = result.results.length;
     const failCount = result.failures.length;
+    const lyricNote = lyricCount ? `，同步了 ${lyricCount} 句歌词` : "";
     if (failCount) {
       setStatus(
-        `伸缩完成：成功 ${okCount} 个，失败 ${failCount} 个（${result.failures[0].error}）`,
+        `伸缩完成：成功 ${okCount} 个，失败 ${failCount} 个（${result.failures[0].error}）${lyricNote}`,
         "warn",
       );
     } else {
-      setStatus(`伸缩完成：${okCount} 个片段（${percent}%）`, "ok");
+      setStatus(`伸缩完成：${okCount} 个片段（${percent}%）${lyricNote}`, "ok");
     }
   } catch (error) {
     setStatus(`伸缩失败：${error.message}`, "error");
@@ -4005,20 +4466,37 @@ async function splitSelected() {
   }
 }
 
+// 可直接导入的媒体：音频文件，以及由后端抽取音轨的视频容器
+const AUDIO_EXTENSIONS = /^(mp3|wav|flac|m4a|aac|ogg|oga|opus|aiff?|aifc|wma|ape|dsf|dff|mka|tak|wv|amr|ac3|dts|caf|weba|webm|mp4)$/i;
+const VIDEO_EXTENSIONS = /^(mp4|m4v|mov|mkv|webm|avi|wmv|flv|ts|m2ts|mts|mpg|mpeg|vob|ogv|3gp|rmvb|rm)$/i;
+
+function mediaExtension(file) {
+  return String(file.name || "").split(".").pop().toLowerCase();
+}
+
+function isImportableMedia(file) {
+  const extension = mediaExtension(file);
+  if (AUDIO_EXTENSIONS.test(extension) || VIDEO_EXTENSIONS.test(extension)) return true;
+  return file.type.startsWith("audio/") || file.type.startsWith("video/");
+}
+
+function isVideoFile(file) {
+  return VIDEO_EXTENSIONS.test(mediaExtension(file)) || file.type.startsWith("video/");
+}
+
 async function uploadFiles(files) {
-  const audioFiles = [...files].filter((file) =>
-    file.type.startsWith("audio/") || /\.(mp3|wav|flac|m4a|aac|ogg|opus|aiff?)$/i.test(file.name)
-  );
-  if (!audioFiles.length) {
-    setStatus("没有可用的音频文件", "warn");
+  const mediaFiles = [...files].filter(isImportableMedia);
+  if (!mediaFiles.length) {
+    setStatus("没有可用的音频或视频文件", "warn");
     return;
   }
+  const videoCount = mediaFiles.filter(isVideoFile).length;
 
   const usedTracks = new Set();
   let overflow = Math.max(projectEnd(), state.playhead);
   let createdAny = false;
 
-  for (const file of audioFiles) {
+  for (const file of mediaFiles) {
     setStatus(`上传中：${file.name}`);
     try {
       const asset = await api.uploadAsset(file);
@@ -4041,13 +4519,14 @@ async function uploadFiles(files) {
         }
       }
     } catch (error) {
-      setStatus(`上传失败：${error.message}`, "error");
+      setStatus(`上传失败（${file.name}）：${error.message}`, "error");
       return;
     }
   }
 
   await refreshAfterEdit();
-  setStatus(`已导入 ${audioFiles.length} 个文件并放入轨道`);
+  const suffix = videoCount ? `（其中 ${videoCount} 个视频已提取音轨）` : "";
+  setStatus(`已导入 ${mediaFiles.length} 个文件并放入轨道${suffix}`);
 }
 
 const EXPORT_FORMATS = {
@@ -4358,6 +4837,29 @@ canvas.addEventListener("pointerdown", (event) => {
 
   if (hit.type === "lyric") {
     if (state.tool !== "select") return;
+    if (hit.edge === "end") {
+      // 拖右边缘改这句的时长：直接写入显式 duration，块长从此不再受下一句约束
+      const lane = state.lyrics.lanes[hit.lane];
+      if (!lane) return;
+      clearSelection();
+      setLyricSelection(hit.lane, hit.index, false);
+      state.activeLyricLane = hit.lane;
+      renderTrackHeaders();
+      lyricDurationDrag = {
+        lane: hit.lane,
+        index: hit.index,
+        start: Number(hit.line.time) || 0,
+        originDuration: lyricLineDuration(lane, lane.lines, hit.index),
+        startX: point.x,
+        moved: false,
+      };
+      canvas.setPointerCapture(event.pointerId);
+      canvas.style.cursor = "ew-resize";
+      event.preventDefault();
+      if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+      draw();
+      return;
+    }
     const additive = event.ctrlKey || event.metaKey;
     const already = lyricSelected(hit.lane, hit.index);
     if (additive) {
@@ -4557,6 +5059,38 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 });
 
+// 拖拽贴边自动滚动：轨道铺满视口后，把片段/歌词顶到边缘就能继续翻页
+function dragEdgeDirs(point) {
+  const margin = 26;
+  const dirs = { x: 0, y: 0 };
+  if (point.y > timeline.height - 14 - margin) dirs.y = 1;
+  else if (point.y < RULER_H + margin) dirs.y = -1;
+  if (point.x > timeline.width - margin) dirs.x = 1;
+  else if (point.x < margin) dirs.x = -1;
+  return dirs;
+}
+
+function tickDragEdgeScroll() {
+  edgeScrollFrame = 0;
+  const dirs = activeDragEdge;
+  if (!dirs || (!dirs.x && !dirs.y)) return;
+  let moved = false;
+  if (dirs.y) moved = timeline.setScrollTop(timeline.scrollTop + dirs.y * 12) || moved;
+  if (dirs.x) {
+    moved = timeline.setOrigin(timeline.viewOrigin + (dirs.x * 18) / timeline.pxPerSec) || moved;
+  }
+  if (!moved) return; // 已经顶到头，等下一次指针移动再判断
+  draw();
+  edgeScrollFrame = requestAnimationFrame(tickDragEdgeScroll);
+}
+
+function updateDragEdgeScroll(point) {
+  activeDragEdge = dragEdgeDirs(point);
+  if ((activeDragEdge.x || activeDragEdge.y) && !edgeScrollFrame) {
+    edgeScrollFrame = requestAnimationFrame(tickDragEdgeScroll);
+  }
+}
+
 canvas.addEventListener("pointermove", (event) => {
   // 中键平移时不要重算光标，否则手形会被悬停逻辑改回箭头
   if (pan) return;
@@ -4584,6 +5118,39 @@ canvas.addEventListener("pointermove", (event) => {
     state.sampleOverrides.set(`${sampleDrag.asset.id}:${sampleDrag.index}`, value);
     sampleDrag.value = value;
     if (Math.abs(point.y - sampleDrag.startY) >= 2) sampleDrag.moved = true;
+    draw();
+    return;
+  }
+  if (lyricDurationDrag) {
+    const point = pointOf(event);
+    const lane = state.lyrics.lanes[lyricDurationDrag.lane];
+    if (!lane) {
+      lyricDurationDrag = null;
+      return;
+    }
+    const delta = (point.x - lyricDurationDrag.startX) / state.pxPerSec;
+    if (Math.abs(point.x - lyricDurationDrag.startX) >= 3) lyricDurationDrag.moved = true;
+    const duration = Math.max(
+      LYRIC_MIN_DURATION,
+      Math.round((lyricDurationDrag.originDuration + delta) * 1000) / 1000,
+    );
+    setLyricLineDuration(lane, lane.lines, lyricDurationDrag.index, duration);
+    if (!$("lyricsDialog").classList.contains("hidden")) {
+      const durInput = document.querySelector(
+        `[data-lyric-dur="${lyricDurationDrag.index}"]`,
+      );
+      if (durInput) {
+        durInput.value = duration.toFixed(2);
+        durInput.classList.remove("auto");
+        durInput.classList.add("manual");
+      }
+      const endInput = document.querySelector(
+        `[data-lyric-end="${lyricDurationDrag.index}"]`,
+      );
+      if (endInput) {
+        endInput.value = (Number(lane.lines[lyricDurationDrag.index].end) || 0).toFixed(2);
+      }
+    }
     draw();
     return;
   }
@@ -4718,7 +5285,9 @@ canvas.addEventListener("pointermove", (event) => {
       if (hit && hit.type === "ruler") cursor = CURSOR_TIME;
       if (hit && hit.type === "marker") cursor = "pointer";
       if (hit && hit.type === "sample") cursor = "ns-resize";
-      if (hit && hit.type === "lyric") cursor = CURSOR_SELECT;
+      if (hit && hit.type === "lyric") {
+        cursor = hit.edge === "end" ? "ew-resize" : CURSOR_SELECT;
+      }
       if (hit && hit.type === "lyricLane") cursor = CURSOR_SELECT;
       if (hit && hit.type === "clip") {
         if (hit.envelope !== undefined) cursor = "ns-resize";
@@ -4730,6 +5299,7 @@ canvas.addEventListener("pointermove", (event) => {
   }
 
   const point = pointOf(event);
+  updateDragEdgeScroll(point);
   const time = timeline.xToTime(point.x);
   const clip = drag.clip;
   const origin = drag.origin;
@@ -4804,6 +5374,8 @@ canvas.addEventListener("pointermove", (event) => {
 });
 
 async function finishDrag(event) {
+  // 任何拖拽结束都要停掉贴边自动滚动
+  activeDragEdge = { x: 0, y: 0 };
   if (spectralDrag) {
     spectralDrag = null;
     try {
@@ -4904,6 +5476,26 @@ async function finishDrag(event) {
     }
     renderTrackHeaders();
     draw();
+    return;
+  }
+  if (lyricDurationDrag) {
+    const current = lyricDurationDrag;
+    lyricDurationDrag = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    canvas.style.cursor = toolCursor();
+    const lane = state.lyrics.lanes[current.lane];
+    if (!current.moved || !lane || !lane.lines[current.index]) {
+      draw();
+      return;
+    }
+    if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+    draw();
+    persistLyrics();
+    setStatus(`歌词时长：${lyricLineDuration(lane, lane.lines, current.index).toFixed(2)}s`);
     return;
   }
   if (lyricDrag) {
@@ -5055,10 +5647,15 @@ async function finishDrag(event) {
 canvas.addEventListener("pointerup", finishDrag);
 canvas.addEventListener("pointercancel", finishDrag);
 
-// 中键 / 右键拖动平移时间线（鼠标事件在 Windows 上更可靠）
+// 中键拖动平移时间线（横向 + 纵向，鼠标事件在 Windows 上更可靠）
 canvas.addEventListener("mousedown", (event) => {
   if (event.button !== 1) return;
-  pan = { startX: event.clientX, startLeft: scrollEl.scrollLeft };
+  pan = {
+    startX: event.clientX,
+    startY: event.clientY,
+    startLeft: scrollEl.scrollLeft,
+    startTop: timeline.scrollTop,
+  };
   state.panning = true;
   canvas.style.cursor = CURSOR_HAND_ACTIVE;
   event.preventDefault();
@@ -5068,6 +5665,8 @@ window.addEventListener("mousemove", (event) => {
   if (!pan) return;
   event.preventDefault();
   scrollEl.scrollLeft = Math.max(0, pan.startLeft - (event.clientX - pan.startX));
+  // 轨道铺满屏幕后，纵向也必须能跟着手走
+  timeline.setScrollTop(pan.startTop - (event.clientY - pan.startY));
   draw();
 });
 
@@ -5080,19 +5679,49 @@ window.addEventListener("mouseup", (event) => {
   }
 });
 
-canvas.addEventListener("wheel", (event) => {
-  if (event.ctrlKey) {
-    event.preventDefault();
-    const point = pointOf(event);
-    const anchor = timeline.xToTime(point.x);
-    const factor = event.deltaY < 0 ? 1.35 : 0.74;
-    setZoom(state.pxPerSec * factor, anchor);
-  } else {
-    event.preventDefault();
-    scrollEl.scrollLeft += event.deltaY;
-    draw();
+// 滚轮：纵向优先（轨道多了要能翻到下面），Shift / 横向手势走水平，Ctrl 缩放
+function wheelUnit(event) {
+  if (event.deltaMode === 1) return 16;          // 行
+  if (event.deltaMode === 2) return timeline.height; // 页
+  return 1;
+}
+
+function applyWheel(event, x) {
+  const unit = wheelUnit(event);
+  if (event.ctrlKey || event.metaKey) {
+    const anchor = timeline.xToTime(x === undefined ? timeline.width / 2 : x);
+    setZoom(state.pxPerSec * (event.deltaY < 0 ? 1.35 : 0.74), anchor);
+    return;
   }
+  const horizontal = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+  if (horizontal) {
+    const delta = (Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY) * unit;
+    timeline.setOrigin(timeline.viewOrigin + delta / timeline.pxPerSec);
+    return;
+  }
+  if (timeline.maxScrollTop() > 0) {
+    timeline.setScrollTop(timeline.scrollTop + event.deltaY * unit);
+    updateLyricsPreview();
+  } else {
+    timeline.setOrigin(timeline.viewOrigin + (event.deltaY * unit) / timeline.pxPerSec);
+  }
+}
+
+canvas.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  const point = pointOf(event);
+  applyWheel(event, point.x);
 }, { passive: false });
+
+// 轨道头是独立容器，滚轮落在它上面时也要能纵向滚动整条时间线
+const trackHeadersEl = $("trackHeaders");
+if (trackHeadersEl) {
+  trackHeadersEl.addEventListener("wheel", (event) => {
+    if (timeline.maxScrollTop() <= 0) return;
+    event.preventDefault();
+    applyWheel(event, undefined);
+  }, { passive: false });
+}
 
 // 轨道管理菜单：时间线空白处与轨道头右键共用
 function trackContextItems(track, index) {
@@ -5370,14 +5999,14 @@ function isLyricFile(file) {
 
 function handleDroppedFiles(files) {
   const lyricFiles = files.filter(isLyricFile);
-  const audioFiles = files.filter((file) => !isLyricFile(file));
+  const mediaFiles = files.filter((file) => !isLyricFile(file));
   if (lyricFiles.length) {
     importLyricsFile(lyricFiles[0]);
     if (lyricFiles.length > 1) {
       setStatus("一次导入一个歌词文件，已导入第一个", "warn");
     }
   }
-  if (audioFiles.length) uploadFiles(audioFiles);
+  if (mediaFiles.length) uploadFiles(mediaFiles);
 }
 
 $("btnUpload").addEventListener("click", () => $("fileInput").click());
@@ -5597,13 +6226,6 @@ $("btnHideLibrary").addEventListener("click", () => setLibraryVisible(false));
   });
 })();
 
-$("btnToggleCmd").addEventListener("click", () => {
-  const panel = $("commandPanel");
-  panel.classList.toggle("collapsed");
-  const caret = $("btnToggleCmd").querySelector(".caret");
-  if (caret) caret.textContent = panel.classList.contains("collapsed") ? "▸" : "▾";
-});
-
 $("projectSelect").addEventListener("change", (event) => {
   switchProject(Number(event.target.value));
 });
@@ -5647,6 +6269,18 @@ $("lyricsFileInput").addEventListener("change", async (event) => {
 $("btnLyricsAdd").addEventListener("click", () => addLyricAt(state.playhead));
 $("btnLyricsTranscribe").addEventListener("click", transcribeSelectedLyrics);
 $("btnLyricsAddLane").addEventListener("click", () => addLyricLane());
+$("btnLyricsFillDurations").addEventListener("click", () => {
+  const lane = activeLyricLane();
+  if (!lane.lines.length) {
+    setStatus("这条歌词轨还没有内容", "warn");
+    return;
+  }
+  const filled = fillLyricDurations(lane, false);
+  renderLyricsLines();
+  draw();
+  persistLyrics();
+  setStatus(filled ? `已补齐 ${filled} 句歌词的时长` : "所有句子都已经有显式时长了", filled ? "ok" : "");
+});
 $("btnLyricsPreview").addEventListener("click", () => {
   const box = $("lyricsPreview");
   setLyricsPreviewVisible(box.classList.contains("hidden"));
@@ -6189,6 +6823,82 @@ function lyricLineOffset(lane) {
   ) / 1000;
 }
 
+// ---------------------------------------------------------------------------
+// 歌词时长：LRC 只给了开始时间，所以"实际有多长"必须单独算。
+// 优先级：手动量好的 duration → 格式自带的 end → 下一句的开始时间 → 兜底 4 秒。
+// 时间线画块、桌面歌词、SRT 导出、拖动右边缘全都走这一套，避免四处各算一遍。
+// ---------------------------------------------------------------------------
+
+const LYRIC_MIN_DURATION = 0.1;
+const LYRIC_FALLBACK_DURATION = 4;
+
+function lyricNextStart(lane, lines, index) {
+  for (let next = index + 1; next < lines.length; next += 1) {
+    const value = lines[next].time;
+    if (value !== null && value !== undefined && Number.isFinite(Number(value))) {
+      return Number(value);
+    }
+  }
+  return null;
+}
+
+/** 一句歌词的结束时间（原始时间轴，未加轨偏移）。 */
+function lyricLineEnd(lane, lines, index) {
+  const line = lines[index];
+  if (!line) return null;
+  const start = Number(line.time);
+  if (!Number.isFinite(start)) return null;
+  const duration = Number(line.duration);
+  if (Number.isFinite(duration) && duration > 0) return start + duration;
+  const end = Number(line.end);
+  if (Number.isFinite(end) && end > start) return end;
+  const next = lyricNextStart(lane, lines, index);
+  if (next !== null && next > start) return next;
+  return start + LYRIC_FALLBACK_DURATION;
+}
+
+/** 一句歌词的时长；返回的永远是正数，供输入框和拖拽使用。 */
+function lyricLineDuration(lane, lines, index) {
+  const line = lines[index];
+  if (!line) return LYRIC_FALLBACK_DURATION;
+  const start = Number(line.time);
+  const end = lyricLineEnd(lane, lines, index);
+  if (!Number.isFinite(start) || end === null) return LYRIC_FALLBACK_DURATION;
+  return Math.max(LYRIC_MIN_DURATION, end - start);
+}
+
+/** 显式写出结束时间，把"隐式的下一句"固化成可编辑的数值。 */
+function setLyricLineEnd(lane, lines, index, endValue) {
+  const line = lines[index];
+  if (!line) return;
+  const start = Number(line.time) || 0;
+  const end = Math.max(start + LYRIC_MIN_DURATION, Number(endValue) || 0);
+  line.duration = Math.round((end - start) * 1000) / 1000;
+  line.end = Math.round(end * 1000) / 1000;
+}
+
+function setLyricLineDuration(lane, lines, index, seconds) {
+  const line = lines[index];
+  if (!line) return;
+  const duration = Math.max(LYRIC_MIN_DURATION, Number(seconds) || 0);
+  line.duration = Math.round(duration * 1000) / 1000;
+  line.end = Math.round(((Number(line.time) || 0) + duration) * 1000) / 1000;
+}
+
+/** 把整条轨的时长按"到下一句为止"补齐，只补没写过的，不动手工量过的。 */
+function fillLyricDurations(lane, overwrite = false) {
+  if (!lane || !Array.isArray(lane.lines)) return 0;
+  const lines = lane.lines;
+  let filled = 0;
+  lines.forEach((line, index) => {
+    if (!overwrite && Number(line.duration) > 0) return;
+    if (!Number.isFinite(Number(line.time))) return;
+    setLyricLineDuration(lane, lines, index, lyricLineDuration(lane, lines, index));
+    filled += 1;
+  });
+  return filled;
+}
+
 function sortLaneLines(lane) {
   if (!lane) return;
   lane.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
@@ -6221,11 +6931,17 @@ function renderLyricsLines() {
   }
   box.innerHTML = lines.map((line, index) => {
     const selected = lyricSelected(state.activeLyricLane, index);
+    const start = Number(line.time) || 0;
+    const end = lyricLineEnd(lane, lines, index);
+    const duration = lyricLineDuration(lane, lines, index);
+    const manual = Number(line.duration) > 0 || Number(line.end) > 0;
     return `
     <div class="lyric-row ${selected ? "active" : ""}">
       <button class="lyric-seek" data-lyric-seek="${index}" title="跳到这句">▶</button>
       <button class="lyric-set" data-lyric-set="${index}" title="把开始时间设为播放头">⏱</button>
-      <input class="lyric-time" type="number" min="0" step="0.01" value="${(Number(line.time) || 0).toFixed(2)}" data-lyric-time="${index}" title="开始时间（秒）">
+      <input class="lyric-time" type="number" min="0" step="0.01" value="${start.toFixed(2)}" data-lyric-time="${index}" title="开始时间（秒）">
+      <input class="lyric-dur ${manual ? "manual" : "auto"}" type="number" min="0.1" step="0.01" value="${duration.toFixed(2)}" data-lyric-dur="${index}" title="${manual ? "已量好的持续时长" : "自动推算：持续到下一句，最后一句兜底 4 秒"}">
+      <input class="lyric-end" type="number" min="0" step="0.01" value="${end === null ? "" : end.toFixed(2)}" data-lyric-end="${index}" title="结束时间（秒）">
       <input class="lyric-text" type="text" maxlength="500" value="${escapeHtml(line.text)}" data-lyric-text="${index}">
       <button class="lyric-del" data-lyric-del="${index}" title="删除这句">×</button>
     </div>
@@ -6236,14 +6952,88 @@ function renderLyricsLines() {
     input.addEventListener("input", () => {
       const target = activeLyricLane().lines[Number(input.dataset.lyricText)];
       if (target) target.text = input.value;
+      draw();
+      scheduleLyricSave();
     });
   });
   box.querySelectorAll("[data-lyric-time]").forEach((input) => {
     input.addEventListener("input", () => {
-      const target = activeLyricLane().lines[Number(input.dataset.lyricTime)];
+      const laneNow = activeLyricLane();
+      const target = laneNow.lines[Number(input.dataset.lyricTime)];
       if (!target) return;
       const value = Number(input.value);
       target.time = Number.isFinite(value) ? Math.max(0, value) : 0;
+      // 时长是显式的：改开始时间时结束时间跟着走，避免句子被拉长/缩短
+      if (Number(target.duration) > 0) {
+        target.end = Math.round((target.time + Number(target.duration)) * 1000) / 1000;
+      }
+      draw();
+      scheduleLyricSave();
+    });
+  });
+  box.querySelectorAll("[data-lyric-dur]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const laneNow = activeLyricLane();
+      const index = Number(input.dataset.lyricDur);
+      const line = laneNow.lines[index];
+      if (!line) return;
+      // 清空输入框 = 回到"持续到下一句"的自动模式，不能把空值当成 0 写成 0.1 秒
+      if (input.value.trim() === "") {
+        delete line.duration;
+        delete line.end;
+        input.classList.remove("manual");
+        input.classList.add("auto");
+        const endInput = box.querySelector(`[data-lyric-end="${index}"]`);
+        const autoEnd = lyricLineEnd(laneNow, laneNow.lines, index);
+        if (endInput) endInput.value = autoEnd === null ? "" : autoEnd.toFixed(2);
+        draw();
+        scheduleLyricSave();
+        return;
+      }
+      const value = Number(input.value);
+      if (!Number.isFinite(value) || value <= 0) return;
+      setLyricLineDuration(laneNow, laneNow.lines, index, value);
+      input.classList.remove("auto");
+      input.classList.add("manual");
+      const endInput = box.querySelector(`[data-lyric-end="${index}"]`);
+      if (endInput) endInput.value = (Number(laneNow.lines[index].end) || 0).toFixed(2);
+      draw();
+      scheduleLyricSave();
+    });
+  });
+  box.querySelectorAll("[data-lyric-end]").forEach((input) => {
+    input.addEventListener("input", () => {
+      const laneNow = activeLyricLane();
+      const index = Number(input.dataset.lyricEnd);
+      const line = laneNow.lines[index];
+      if (!line) return;
+      const durInput = box.querySelector(`[data-lyric-dur="${index}"]`);
+      // 结束时间也可以清空，表示交给下一句决定
+      if (input.value.trim() === "") {
+        delete line.duration;
+        delete line.end;
+        input.classList.add("auto");
+        if (durInput) {
+          durInput.classList.remove("manual");
+          durInput.classList.add("auto");
+          durInput.value = lyricLineDuration(laneNow, laneNow.lines, index).toFixed(2);
+        }
+        draw();
+        scheduleLyricSave();
+        return;
+      }
+      const value = Number(input.value);
+      if (!Number.isFinite(value)) return;
+      setLyricLineEnd(laneNow, laneNow.lines, index, value);
+      input.classList.remove("auto");
+      input.classList.add("manual");
+      if (durInput) {
+        durInput.classList.remove("auto");
+        durInput.classList.add("manual");
+        durInput.value = (Number(laneNow.lines[index].duration) || 0).toFixed(2);
+      }
+      draw();
+      scheduleLyricSave();
     });
   });
   box.querySelectorAll("[data-lyric-seek]").forEach((button) => {
@@ -6956,7 +7746,6 @@ async function flushTrackEq() {
   try {
     await api.patchTrack(trackId, { eq: payload });
     player.applyMix(state);
-    refreshRenderCommand();
   } catch (error) {
     setStatus(`轨道 EQ 保存失败：${error.message}`, "error");
   }
@@ -7249,7 +8038,6 @@ function editTrackVolume(track, element) {
     if (slider) slider.value = volume;
     player.applyMix(state);
     updateMixerFader(track);
-    refreshRenderCommand();
     try {
       await api.patchTrack(track.id, { volume });
     } catch (error) {
@@ -7331,7 +8119,6 @@ $("trackHeaders").addEventListener("input", (event) => {
   setVolumeText(volumeLabel, Math.round(track.volume * 100));
   player.applyMix(state);
   updateMixerFader(track);
-  refreshRenderCommand();
   clearTimeout(volumeTimer);
   volumeTimer = setTimeout(async () => {
     try {
@@ -7439,6 +8226,38 @@ $("btnMetronome").addEventListener("click", () => {
   player.setMetronome(state.metronome, state);
   setStatus(state.metronome ? "节拍器已开启（播放时按 BPM 发声）" : "节拍器已关闭");
 });
+
+// 监听速度：改的是播放倍数，不是工程数据。歌词/波形/节拍器都跟同一条
+// 播放头时钟走，所以不需要给它们单独做一套"加速"，也不会错位。
+async function applyPlayRate(value) {
+  const rate = clampRate(value);
+  state.playRate = rate;
+  player.setRate(rate);
+  const select = $("playRate");
+  if (select) select.classList.toggle("engaged", Math.abs(rate - 1) > 0.001);
+  if (player.playing) {
+    // 播放中改速度：从当前播放头重新调度，素材时间点不变
+    const position = player.currentTime();
+    state.playhead = position;
+    try {
+      const result = await player.play(position, state);
+      reportSkippedPlaybackClips(result);
+      startTick();
+    } catch (error) {
+      setStatus(`切换速度失败：${error.message}`, "error");
+    }
+  }
+  if (Math.abs(rate - 1) > 0.001) {
+    setStatus(`监听速度 ${rate}×（不影响工程与导出）`);
+  } else {
+    setStatus("监听速度已恢复正常");
+  }
+  updateLyricsPreview();
+}
+
+$("playRate").addEventListener("change", (event) => {
+  applyPlayRate(Number(event.target.value));
+});
 $("timecode").addEventListener("click", (event) => {
   const seg = event.target.closest(".tc-seg");
   if (seg) {
@@ -7489,16 +8308,6 @@ $("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 2, view
 $("btnUndo").addEventListener("click", undoEdit);
 $("btnRedo").addEventListener("click", redoEdit);
 
-$("btnCopyCmd").addEventListener("click", async () => {
-  const command = $("commandPreview").textContent;
-  if (!command || command.startsWith("（")) return;
-  try {
-    await navigator.clipboard.writeText(command);
-    setStatus("命令已复制到剪贴板", "ok");
-  } catch (error) {
-    setStatus("复制失败，请手动选择文本", "error");
-  }
-});
 
 // ---------------------------------------------------------------------------
 // 键盘快捷键

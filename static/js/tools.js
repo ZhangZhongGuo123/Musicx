@@ -16,9 +16,11 @@
       cached: 0,
       loading: false,
       loaded: false,
-      error: ''
+      error: '',
+      reqId: 0
     },
     search: '',
+    download: null,
     installQueue: null,
     batchIndex: 0,
     batchTotal: 0,
@@ -317,26 +319,85 @@
     if (item.supported === false) meta.push('当前版本不支持');
     var engineTool = (state.data && state.data.tools || []).find(function (tool) { return tool.id === engine; });
     var engineReady = Boolean(engineTool && engineTool.status && engineTool.status.available);
-    var canDownload = engine !== 'demucs' && engineReady && !cached;
+    var dl = state.download && state.download.engine === engine && state.download.model === item.id ? state.download : null;
+    var buttonLabel = engine === 'uvr' ? '在 UVR6 安装' : '下载';
     var action = '';
-    if (canDownload) {
-      action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '">下载</button>';
-    } else if (engine !== 'demucs' && !cached) {
+    if (cached || engine === 'demucs' || !state.data) {
+      // 工具还在检测时不渲染按钮，避免把"还在检测"误报成"先安装引擎"
+      action = '';
+    } else if (!engineReady) {
       action = '<span class="catalog-badge">先安装引擎</span>';
+    } else if (dl && dl.status === 'running') {
+      // 保留 data-download：paintDownloadRow 靠它找到按钮才能刷新百分比
+      action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '" disabled>下载中 ' + dl.pct + '%</button>';
+    } else if (dl && dl.status === 'error') {
+      action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '">重试</button>';
+    } else {
+      action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '">' + buttonLabel + '</button>';
     }
     var label = String(item.label || item.id);
     var showId = label.toLowerCase() !== String(item.id).toLowerCase();
+    var running = Boolean(dl && dl.status === 'running');
+    var failed = Boolean(dl && dl.status === 'error');
     return [
-      '<div class="catalog-model' + (cached ? ' is-cached' : '') + '">',
-      '  <div class="catalog-model-main">',
-      '    <span class="catalog-model-name">' + esc(label) + '</span>',
-      showId ? '    <span class="catalog-model-id">' + esc(item.id) + '</span>' : '',
+      '<div class="catalog-model-item" data-row-engine="' + esc(engine) + '" data-row-model="' + esc(item.id) + '">',
+      '  <div class="catalog-model' + (cached ? ' is-cached' : '') + (running ? ' is-downloading' : '') + '">',
+      '    <div class="catalog-model-main">',
+      '      <span class="catalog-model-name">' + esc(label) + '</span>',
+      showId ? '      <span class="catalog-model-id">' + esc(item.id) + '</span>' : '',
+      '    </div>',
+      meta.length ? '    <span class="catalog-model-meta">' + esc(meta.join(' · ')) + '</span>' : '',
+      '    <span class="catalog-badge' + (cached ? ' ok' : '') + '">' + (item.reused_from ? '复用本地' : cached ? '已下载' : '未下载') + '</span>',
+      '    ' + action,
       '  </div>',
-      meta.length ? '<span class="catalog-model-meta">' + esc(meta.join(' · ')) + '</span>' : '',
-      '  <span class="catalog-badge' + (cached ? ' ok' : '') + '">' + (item.reused_from ? '复用本地' : cached ? '已下载' : '未下载') + '</span>',
-      action,
+      '  <div class="catalog-row-progress' + (running ? '' : ' hidden') + '"><div class="catalog-row-fill" style="width:' + ((dl && dl.pct) || 0) + '%"></div></div>',
+      '  <div class="catalog-row-error' + (failed ? '' : ' hidden') + '">' + (failed ? esc(dl.error || '下载失败') : '') + '</div>',
       '</div>'
-    ].join('');
+    ].join('\n');
+  }
+
+  // 只改正在下载/失败的那一行，避免每秒重绘 345 行导致列表闪烁
+  function paintDownloadRow() {
+    var body = state.root && state.root.querySelector('#catalogBody');
+    if (!body) return;
+    var dl = state.download;
+    body.querySelectorAll('.catalog-model-item').forEach(function (wrap) {
+      if (!dl || wrap.getAttribute('data-row-engine') !== dl.engine || wrap.getAttribute('data-row-model') !== dl.model) {
+        var staleBar = wrap.querySelector('.catalog-row-progress');
+        if (staleBar) staleBar.classList.add('hidden');
+        var staleErr = wrap.querySelector('.catalog-row-error');
+        if (staleErr) staleErr.classList.add('hidden');
+        var staleRow = wrap.querySelector('.catalog-model');
+        if (staleRow) staleRow.classList.remove('is-downloading');
+        return;
+      }
+      var running = dl.status === 'running';
+      var failed = dl.status === 'error';
+      var row = wrap.querySelector('.catalog-model');
+      var btn = wrap.querySelector('[data-download]');
+      var bar = wrap.querySelector('.catalog-row-progress');
+      var fill = wrap.querySelector('.catalog-row-fill');
+      var err = wrap.querySelector('.catalog-row-error');
+      if (row) row.classList.toggle('is-downloading', running);
+      if (bar) bar.classList.toggle('hidden', !running);
+      if (fill) fill.style.width = dl.pct + '%';
+      if (err) {
+        err.classList.toggle('hidden', !failed);
+        if (failed) err.textContent = dl.error || '下载失败';
+      }
+      if (btn) {
+        if (running) {
+          btn.disabled = true;
+          btn.textContent = '下载中 ' + dl.pct + '%';
+        } else if (failed) {
+          btn.disabled = false;
+          btn.textContent = '重试';
+        } else {
+          btn.disabled = false;
+          btn.textContent = btn.getAttribute('data-engine') === 'uvr' ? '在 UVR6 安装' : '下载';
+        }
+      }
+    });
   }
 
   function renderCatalogBody() {
@@ -472,7 +533,9 @@
       taskClose.addEventListener('click', function () {
         state.task = null;
         state.busy = null;
+        if (state.download && state.download.status !== 'running') state.download = null;
         renderTask();
+        renderCatalogBody();
       });
     }
     state.root.querySelectorAll('[data-install]').forEach(function (button) {
@@ -489,6 +552,9 @@
         state.catalog.total = 0;
         state.catalog.cached = 0;
         state.catalog.loaded = false;
+        // 上一个引擎的目录请求可能还在飞：不复位 loading 会让新引擎永远等不到加载
+        state.catalog.loading = false;
+        state.catalog.error = '';
         state.search = '';
         try { localStorage.setItem('musicx.tools.engine', engine); } catch (err) { /* 忽略 */ }
         render();
@@ -507,11 +573,16 @@
         loadCatalog(state.catalog.engine, true);
       });
     }
-    state.root.querySelectorAll('[data-download]').forEach(function (button) {
-      button.addEventListener('click', function () {
-        downloadModel(button.getAttribute('data-engine'), button.getAttribute('data-download'));
+    // 目录行由 renderCatalogBody 异步生成，绑在会一直被替换的按钮上会失效，
+    // 这里委托给 #catalogBody 容器（容器只在 render() 重建时换一次）。
+    var catalogBody = state.root.querySelector('#catalogBody');
+    if (catalogBody) {
+      catalogBody.addEventListener('click', function (event) {
+        var target = event.target && event.target.closest ? event.target.closest('[data-download]') : null;
+        if (!target) return;
+        downloadModel(target.getAttribute('data-engine'), target.getAttribute('data-download'));
       });
-    });
+    }
   }
 
   function loadTools(force) {
@@ -534,10 +605,14 @@
     state.catalog.engine = engine;
     state.catalog.loading = true;
     state.catalog.error = '';
+    state.catalog.reqId = Number(state.catalog.reqId || 0) + 1;
+    var reqId = state.catalog.reqId;
     renderCatalogBody();
     var summary = state.root.querySelector('[data-role="catalog-summary"]');
     if (summary) summary.textContent = catalogSummaryText();
     api('/api/models/catalog?engine=' + encodeURIComponent(engine) + (force ? '&force=1' : '')).then(function (data) {
+      // 期间切了引擎：丢弃旧请求的结果，别把上个目录的内容灌进来
+      if (reqId !== state.catalog.reqId) return;
       state.catalog.items = data.models || [];
       state.catalog.total = Number(data.total || 0);
       state.catalog.cached = Number(data.cached || 0);
@@ -545,6 +620,7 @@
       state.catalog.loading = false;
       renderCatalogBody();
     }).catch(function (error) {
+      if (reqId !== state.catalog.reqId) return;
       state.catalog.loading = false;
       state.catalog.loaded = true;
       state.catalog.error = error.message;
@@ -642,22 +718,92 @@
   }
 
   function downloadModel(engine, model) {
-    if (state.busy) return;
-    state.task = { status: 'running', message: '正在启动下载…', progress: 0.01, log: '' };
+    if (state.download && state.download.status === 'running') {
+      setTaskError('正在下载「' + state.download.model + '」，等它完成再下一个');
+      return;
+    }
+    state.download = {
+      engine: engine,
+      model: model,
+      status: 'running',
+      pct: 0,
+      message: '正在启动下载 ' + model + '…',
+      error: ''
+    };
+    state.task = { status: 'running', message: '正在启动下载 ' + model + '…', progress: 0.01, log: '' };
+    renderCatalogBody();
     renderTask();
     api('/api/models/download', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ engine: engine, model: model })
     }).then(function (data) {
-      pollTask(data.task_id, '正在下载模型…', function (success) {
-        if (!success) return;
-        loadCatalog(engine, true);
-        loadTools(false);
-      });
+      pollDownload(engine, model, data.task_id);
     }).catch(function (error) {
-      setTaskError(error.message);
+      state.download.status = 'error';
+      state.download.error = error.message;
+      state.task = { status: 'error', message: error.message, progress: 0, log: error.message };
+      renderCatalogBody();
+      renderTask();
     });
+  }
+
+  function pollDownload(engine, model, taskId) {
+    clearTimeout(state.pollTimer);
+    var tick = function () {
+      api('/api/tasks/' + encodeURIComponent(taskId)).then(function (task) {
+        state.task = task;
+        var dl = state.download;
+        if (task.status === 'queued' || task.status === 'running') {
+          if (dl && dl.model === model) {
+            dl.pct = Math.round((task.progress || 0) * 100);
+            dl.message = task.message || '';
+            paintDownloadRow();
+          }
+          renderTask();
+          state.pollTimer = setTimeout(tick, 500);
+          return;
+        }
+        if (task.status === 'done') {
+          if (dl && dl.model === model) {
+            dl.status = 'done';
+            dl.pct = 100;
+          }
+          // 先在本地把这一行翻成"已下载"，再后台重读目录确认
+          var hit = (state.catalog.items || []).find(function (item) { return item.id === model; });
+          if (hit && !hit.cached) {
+            hit.cached = true;
+            state.catalog.cached = Math.min(
+              Number(state.catalog.cached || 0) + 1,
+              Number(state.catalog.total || 0) || (state.catalog.items || []).length
+            );
+          }
+          renderTask();
+          if (state.catalog.engine === engine) renderCatalogBody();
+          // 工具卡上的"模型 x/y"计数跟着更新；目录本身已经就地改好，
+          // 不再整表重读（重读会让摘要闪一下"正在读取模型目录…"）
+          loadTools(false);
+          setTimeout(function () {
+            if (state.download && state.download.model === model && state.download.status === 'done') {
+              state.download = null;
+              if (state.catalog.engine === engine) renderCatalogBody();
+            }
+          }, 4000);
+          return;
+        }
+        var message = task.message || (task.status === 'cancelled' ? '已取消' : '下载失败');
+        if (dl && dl.model === model) {
+          dl.status = 'error';
+          dl.error = message;
+          paintDownloadRow();
+        }
+        renderTask();
+        state.pollTimer = setTimeout(tick, 800);
+      }).catch(function (error) {
+        setTaskError(error.message);
+      });
+    };
+    tick();
   }
 
   function mount(root, options) {

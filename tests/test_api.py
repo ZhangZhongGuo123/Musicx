@@ -360,6 +360,31 @@ class LyricsApiTest(ApiCase):
         self.assertEqual(payload["title"], "导入测试")
         self.assertGreaterEqual(len(payload["lanes"]), 1)
 
+    def test_import_encrypted_krc_is_rejected(self):
+        import io
+
+        # 官方 .krc 是加密的二进制，别解析成乱码歌词
+        content = b"krc1" + bytes(range(0, 80)) + b"\xff\xfe\x00\x01"
+        response = self.client.post(
+            "/api/lyrics/import",
+            data={"file": (io.BytesIO(content), "demo.krc")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 400, response.get_json())
+        self.assertIn("加密", response.get_json()["error"])
+
+    def test_import_utf16_lyrics_still_works(self):
+        import io
+
+        content = "[00:01.00]第一句\n[00:03.00]第二句\n".encode("utf-16")
+        response = self.client.post(
+            "/api/lyrics/import",
+            data={"file": (io.BytesIO(content), "utf16.lrc")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()["imported_lines"], 2)
+
 
 class MetaApiTest(ApiCase):
     def test_health_and_operations(self):
@@ -477,6 +502,103 @@ class AssetHistoryTest(ApiCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn("音量", response.get_json()["error"])
+
+
+class VideoImportTest(ApiCase):
+    """视频容器导入：只留音轨，画面不进 data/。"""
+
+    def setUp(self):
+        super().setUp()
+        from musicx.audio import waveform_cache
+        from musicx.core import media as media_module
+
+        self.assets = self.tmp / "assets"
+        for folder in (self.assets, self.tmp / "spectra", self.tmp / "peaks"):
+            folder.mkdir(parents=True, exist_ok=True)
+
+        original = (media_module.ASSET_DIR, media_module.SPEC_DIR, waveform_cache.PEAK_DIR)
+        original_app_asset_dir = musicx.ASSET_DIR
+
+        def restore():
+            media_module.configure(original[0], original[1], "ffmpeg", lambda: musicx.DB_PATH)
+            waveform_cache.configure(original[2], "ffmpeg", "ffprobe")
+            musicx.ASSET_DIR = original_app_asset_dir
+
+        self.addCleanup(restore)
+        media_module.configure(self.assets, self.tmp / "spectra", "ffmpeg", lambda: musicx.DB_PATH)
+        waveform_cache.configure(self.tmp / "peaks", "ffmpeg", "ffprobe")
+        musicx.ASSET_DIR = self.assets
+
+    def _make_video(self, name, *, duration=1.0, codec="aac", audio=True):
+        import subprocess
+
+        target = self.tmp / name
+        args = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=c=black:s=64x48:d={duration}", "-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        if audio:
+            args = [
+                "ffmpeg", "-v", "error", "-y",
+                "-f", "lavfi", "-i", f"sine=frequency=440:duration={duration}",
+                "-f", "lavfi", "-i", f"color=c=black:s=64x48:d={duration}",
+                "-map", "1:v", "-map", "0:a", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", codec,
+            ]
+        args.append(str(target))
+        result = subprocess.run(args, capture_output=True)
+        if result.returncode != 0:
+            self.skipTest(f"本机 FFmpeg 无法生成测试视频：{result.stderr[-200:]}")
+        return target
+
+    def test_mp4_upload_extracts_audio_track(self):
+        video = self._make_video("clip.mp4")
+        with video.open("rb") as handle:
+            response = self.client.post(
+                "/api/assets",
+                data={"file": (handle, "clip.mp4")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 201, response.get_json())
+        asset = response.get_json()
+        self.assertIn("视频音轨", asset["name"])
+        self.assertAlmostEqual(asset["duration"], 1.0, places=1)
+
+        stored = musicx.query_one("SELECT * FROM assets WHERE id = ?", (asset["id"],))
+        stored_path = Path(stored["path"])
+        self.assertEqual(stored_path.suffix, ".m4a")
+        self.assertTrue(stored_path.exists(), "视频应被替换成抽取后的音轨")
+        # 原始 .mp4 不能留在素材目录里
+        self.assertFalse((self.assets / f"{asset['id']}.mp4").exists())
+
+    def test_video_without_audio_is_rejected(self):
+        video = self._make_video("silent.mp4", audio=False)
+        with video.open("rb") as handle:
+            response = self.client.post(
+                "/api/assets",
+                data={"file": (handle, "silent.mp4")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("音轨", response.get_json()["error"])
+        # 失败时要清掉落盘的临时视频，不能留垃圾
+        self.assertEqual(list(self.assets.glob("*.mp4")), [])
+
+    def test_audio_upload_is_untouched(self):
+        import io
+        import wave
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(48000)
+            handle.writeframes(b"\x00\x00" * 4800)
+        buffer.seek(0)
+        response = self.client.post(
+            "/api/assets",
+            data={"file": (buffer, "plain.wav")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(response.get_json()["name"], "plain.wav")
 
 
 if __name__ == "__main__":

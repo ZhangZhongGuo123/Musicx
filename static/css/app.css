@@ -166,7 +166,7 @@ input {
 }
 
 .tool-btn {
-  width: 28px;
+  width: 30px;
   height: 26px;
   padding: 0;
   display: inline-flex;
@@ -180,8 +180,8 @@ input {
 
 .tool-btn svg {
   display: block;
-  width: 13px;
-  height: 13px;
+  width: 15px;
+  height: 15px;
 }
 
 .tool-btn:hover {
@@ -210,10 +210,16 @@ input {
   pointer-events: none;
 }
 
-.icon-btn .ui-icon,
+.icon-btn .ui-icon {
+  width: 15px;
+  height: 15px;
+  vertical-align: middle;
+}
+
+/* 工具按钮的图标是 24 网格、墨迹约 80%，给 17px 才能和 15px 的常规图标等重 */
 .tool-btn .ui-icon {
-  width: 14px;
-  height: 14px;
+  width: 17px;
+  height: 17px;
   vertical-align: middle;
 }
 
@@ -240,15 +246,16 @@ input {
 .icon-zoom-fit { --icon: url("/static/assets/buttons/ZoomFit.svg"); }
 .icon-pencil { --icon: url("/static/assets/buttons/Pencil.svg"); }
 .icon-scissors { --icon: url("/static/assets/buttons/Scissors.svg"); }
-.icon-cutter { --icon: url("/static/assets/cursors/Cutter.svg"); }
+/* 工具栏图标一律取 buttons/ 下的 24 网格版本：cursors/ 里的同名文件是给
+   CSS cursor 用的，热点在内核里、墨迹只占视框一小块，拿来当按钮图标会明显偏小。 */
+.icon-cutter { --icon: url("/static/assets/buttons/Cutter.svg"); }
 .icon-attachment { --icon: url("/static/assets/buttons/Attachment.svg"); }
 .icon-waves { --icon: url("/static/assets/buttons/Waves.svg"); }
 .icon-speaker { --icon: url("/static/assets/buttons/Speaker.svg"); }
 .icon-glue { --icon: url("/static/assets/buttons/Glue.svg"); }
 .icon-eraser { --icon: url("/static/assets/buttons/Eraser.svg"); }
-.icon-reverse { --icon: url("/static/assets/dc-reverse.svg"); }
 .icon-drag { --icon: url("/static/assets/cursors/Drag.svg"); }
-.icon-select { --icon: url("/static/assets/cursors/Select.svg"); }
+.icon-select { --icon: url("/static/assets/buttons/Select.svg"); }
 .icon-text { --icon: url("/static/assets/cursors/Text.svg"); }
 .icon-scroll { --icon: url("/static/assets/cursors/Scroll.svg"); }
 .icon-play { --icon: url("/static/assets/buttons/Play.svg"); }
@@ -261,8 +268,9 @@ input {
 .icon-more { --icon: url("/static/assets/buttons/More.svg"); }
 .icon-track-add { --icon: url("/static/assets/buttons/TrackAdd.svg"); }
 .icon-search { --icon: url("/static/assets/buttons/Search.svg"); }
+/* 缩放工具用带指针的放大镜，和「放大」按钮区分开 */
 .icon-zoom-tool {
-  --icon: url("/static/assets/buttons/ZoomIn.svg");
+  --icon: url("/static/assets/buttons/ZoomTool.svg");
 }
 
 .project-select {
@@ -353,6 +361,18 @@ input {
 
 .tempo-sig:focus {
   border-color: var(--accent-line);
+}
+
+/* 监听速度：非 1x 时高亮，避免"听着怪但忘了为什么" */
+.rate-select {
+  min-width: 54px;
+  color: var(--muted);
+}
+
+.rate-select.engaged {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
 }
 
 .sr-badge {
@@ -1401,9 +1421,9 @@ main {
 /* 自绘滚动条 */
 .tl-scrollbar {
   position: absolute;
-  z-index: 4;
-  background: rgba(12, 15, 17, 0.55);
-  border-radius: 6px;
+  z-index: 5;
+  background: rgba(8, 11, 13, 0.42);
+  border-radius: 7px;
 }
 
 .tl-scrollbar.hidden {
@@ -1414,14 +1434,14 @@ main {
   left: 0;
   right: 12px;
   bottom: 0;
-  height: 10px;
+  height: 12px;
 }
 
 .tl-vbar {
   top: var(--ruler-h);
   right: 0;
   bottom: 12px;
-  width: 10px;
+  width: 12px;
 }
 
 .tl-thumb {
@@ -1429,8 +1449,8 @@ main {
   top: 0;
   left: 0;
   border-radius: 6px;
-  background: rgba(125, 138, 148, 0.42);
-  border: 1px solid rgba(125, 138, 148, 0.28);
+  background: rgba(148, 163, 184, 0.46);
+  border: 1px solid rgba(148, 163, 184, 0.3);
 }
 
 .tl-hbar .tl-thumb {
@@ -1444,7 +1464,8 @@ main {
 }
 
 .tl-thumb:hover {
-  background: rgba(34, 211, 238, 0.55);
+  background: rgba(34, 211, 238, 0.62);
+  border-color: rgba(34, 211, 238, 0.5);
 }
 
 /* ---------------- 检查器 ---------------- */
@@ -1566,16 +1587,6 @@ main {
 
 /* ---------------- 效果机架 ---------------- */
 
-.ai-actions {
-  display: flex;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-
-.ai-actions .mini {
-  flex: 1;
-}
-
 .mini.block {
   display: block;
   width: 100%;
@@ -1605,154 +1616,543 @@ main {
   color: var(--text);
 }
 
-.fx-rack-head {
+/* .rack 是一条“信号链”：上方固定片段信息 + 状态，下方是可滚动的效果卡片 */
+.rack {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.rack-top {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
-  font-size: 11px;
-  letter-spacing: 0.04em;
-  color: var(--muted);
 }
 
-.fx-head-actions {
+.rack-top-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.rack-clip {
+  font-size: 11.5px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rack-status {
+  margin-top: 1px;
+  font-size: 9.5px;
+  color: var(--muted-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rack-status[data-state="pending"] {
+  color: var(--warn);
+}
+
+.rack-status[data-state="done"] {
+  color: var(--ok);
+}
+
+.rack-status[data-state="error"] {
+  color: var(--danger);
+}
+
+.rack-status[data-state="rendering"] {
+  color: var(--accent);
+  animation: rackPulse 1s ease-in-out infinite;
+}
+
+@keyframes rackPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+.rack-top-actions {
   display: flex;
-  gap: 6px;
+  gap: 4px;
 }
 
-.fx-favorites {
+.rack-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+}
+
+.rack-icon:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.rack-icon.accent {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 预设（收藏的效果链）——一行小药丸，不占地方 */
+.rack-presets {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
+  gap: 4px;
 }
 
-.fx-favorite {
-  display: flex;
+.rack-preset {
+  display: inline-flex;
   align-items: center;
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 999px;
   background: var(--panel-2);
   overflow: hidden;
 }
 
-.fx-fav-load {
-  max-width: 150px;
-  height: 20px;
-  padding: 0 8px;
+.rack-preset-load {
+  max-width: 140px;
+  padding: 2px 8px;
   border: 0;
   background: transparent;
-  color: var(--accent);
+  color: var(--muted);
   font-size: 10px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.fx-fav-load:hover {
-  background: var(--accent-soft);
+.rack-preset-load:hover {
+  color: var(--accent);
 }
 
-.fx-fav-remove {
+.rack-preset-del {
   width: 18px;
-  height: 20px;
   padding: 0;
   border: 0;
   border-left: 1px solid var(--border);
   background: transparent;
-  color: var(--muted);
+  color: var(--muted-2);
   font-size: 11px;
   line-height: 1;
 }
 
-.fx-fav-remove:hover {
+.rack-preset-del:hover {
   color: var(--danger);
 }
 
-.fx-item {
-  padding: 8px;
-  margin-bottom: 8px;
+/* 单张效果卡片：一行头 + 一行参数，尽量矮 */
+.rack-chain {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.rack-card {
+  position: relative;
+  padding: 5px 7px 7px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-left: 2px solid var(--fx-tint, var(--accent-line));
+  border-radius: 6px;
   background: var(--panel-2);
+  cursor: default;
 }
 
-.fx-item.bypassed {
-  opacity: 0.55;
+/* 每类效果一个色标：一眼能看出这条链在干什么 */
+.rack-card[data-cat="动态"] { --fx-tint: #fbbf24; }
+.rack-card[data-cat="均衡与滤波"] { --fx-tint: #22d3ee; }
+.rack-card[data-cat="修复"] { --fx-tint: #34d399; }
+.rack-card[data-cat="音量"] { --fx-tint: #a78bfa; }
+.rack-card[data-cat="空间"] { --fx-tint: #60a5fa; }
+.rack-card[data-cat="时间与音高"] { --fx-tint: #fb7185; }
+
+/* 卡片之间的指向箭头，表示信号从上往下流 */
+.rack-card + .rack-card::before {
+  content: "▾";
+  position: absolute;
+  top: -9px;
+  left: 12px;
+  font-size: 8px;
+  line-height: 1;
+  color: var(--muted-2);
 }
 
-.fx-head {
+.rack-card.off {
+  opacity: 0.45;
+  border-left-color: var(--border);
+}
+
+.rack-card.dragging {
+  opacity: 0.4;
+}
+
+.rack-card.drop-target {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent-line) inset;
+}
+
+.rack-card-head {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-bottom: 6px;
+  height: 18px;
 }
 
-.fx-index {
-  flex: none;
+.rack-grip {
+  color: var(--muted-2);
+  font-size: 9px;
+  letter-spacing: -1px;
+  cursor: grab;
+}
+
+.rack-slot {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 9px;
+  color: var(--fx-tint, var(--muted-2));
+  opacity: 0.85;
+}
+
+.rack-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rack-power,
+.rack-del {
   display: grid;
   place-items: center;
   width: 18px;
   height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
   border-radius: 50%;
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 10px;
-  font-weight: 600;
+  background: transparent;
+  color: var(--muted-2);
+  font-size: 11px;
+  line-height: 1;
 }
 
-.fx-head select {
-  flex: 1;
+/* 电源键用一个小圆点表示开 / 关，不依赖字体符号 */
+.rack-power-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid currentColor;
+  background: currentColor;
+}
+
+.rack-card.off .rack-power-dot {
+  background: transparent;
+}
+
+.rack-card:not(.off) .rack-power {
+  color: var(--fx-tint, var(--accent));
+}
+
+.rack-power:hover,
+.rack-del:hover {
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.rack-card.off .rack-power {
+  color: var(--warn);
+}
+
+.rack-del:hover {
+  color: var(--danger);
+}
+
+.rack-params {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(62px, 1fr));
+  gap: 4px 6px;
+  margin-top: 4px;
+}
+
+.rack-param {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
   min-width: 0;
-  height: 24px;
+}
+
+.rack-param-label {
+  font-size: 8.5px;
+  letter-spacing: 0.02em;
+  color: var(--muted-2);
+  white-space: nowrap;
+}
+
+.rack-param-input {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  height: 20px;
   padding: 0 4px;
-  border-radius: var(--radius);
   border: 1px solid var(--border);
-  background: #0f1316;
+  border-radius: 4px;
+  background: var(--bg);
+}
+
+.rack-param-input:focus-within {
+  border-color: var(--accent-line);
+}
+
+.rack-param-input input {
+  width: 100%;
+  min-width: 26px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 10.5px;
+  text-align: right;
+  outline: none;
+  -moz-appearance: textfield;
+}
+
+.rack-param-input input::-webkit-outer-spin-button,
+.rack-param-input input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.rack-param-input em {
+  font-style: normal;
+  font-size: 8.5px;
+  color: var(--muted-2);
+}
+
+/* 空机架：给几个常用效果的快捷入口，不要空白 */
+.rack-blank {
+  padding: 14px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  text-align: center;
+}
+
+.rack-blank.standalone {
+  margin: 10px;
+  color: var(--muted-2);
+  font-size: 10.5px;
+  line-height: 1.6;
+}
+
+.rack-blank-title {
+  font-size: 10px;
+  color: var(--muted-2);
+}
+
+.rack-blank-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: center;
+  margin-top: 8px;
+}
+
+.rack-quick {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.rack-quick:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.rack-revert,
+.rack-batch {
+  align-self: flex-end;
+  padding: 2px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-2);
+  font-size: 10px;
+}
+
+.rack-batch {
+  align-self: stretch;
+  height: 24px;
+  border-color: var(--border);
+  color: var(--muted);
+}
+
+.rack-revert:hover,
+.rack-batch:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+.rack-ai {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-soft);
+}
+
+.rack-ai-title {
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  color: var(--muted-2);
+}
+
+.rack-ai-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.rack-ai-btn:hover {
+  border-color: var(--accent-line);
+  color: var(--text);
+}
+
+/* 添加效果：卡片式选择器，覆盖在机架上方，用完即关 */
+.fx-picker {
+  position: absolute;
+  top: 34px;
+  left: 0;
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  max-height: 320px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.55);
+  overflow: hidden;
+}
+
+.fx-picker.hidden {
+  display: none;
+}
+
+.fx-picker-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px;
+  border-bottom: 1px solid var(--border);
+}
+
+.fx-search {
+  flex: 1;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
   color: var(--text);
   font-size: 11px;
   outline: none;
 }
 
-.fx-head select:focus {
+.fx-search:focus {
   border-color: var(--accent-line);
 }
 
-.fx-toggle,
-.fx-remove {
-  flex: none;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 10px;
+.fx-picker-body {
+  flex: 1;
+  padding: 6px 7px 10px;
+  overflow-y: auto;
+}
+
+.fx-group.hidden {
+  display: none;
+}
+
+.fx-group h5 {
+  margin: 6px 0 5px;
+  font-size: 9px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--muted-2);
+}
+
+.fx-cards {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+
+.fx-pick {
+  display: flex;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 6px 7px;
   border: 1px solid var(--border);
-  background: transparent;
-  color: var(--muted);
-  font-size: 10px;
-  white-space: nowrap;
+  border-radius: 6px;
+  background: var(--panel-2);
+  text-align: left;
 }
 
-.fx-toggle:hover,
-.fx-remove:hover {
+.fx-pick.hidden {
+  display: none;
+}
+
+.fx-pick:hover {
   border-color: var(--accent-line);
+  background: var(--accent-soft);
+}
+
+.fx-pick-icon {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 4px;
+  border-radius: 2px;
+  background: var(--fx-tint, var(--accent));
+}
+
+.fx-pick-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.fx-pick-name {
+  font-size: 10.5px;
   color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.fx-item.bypassed .fx-toggle {
-  border-color: var(--warn);
-  color: var(--warn);
-}
-
-.fx-remove {
-  width: 20px;
-  padding: 0;
-  border-radius: 50%;
-  font-size: 12px;
-  line-height: 1;
-}
-
-.fx-item .op-desc {
-  margin: 0 0 6px;
+.fx-pick-desc {
+  display: -webkit-box;
+  margin-top: 1px;
+  font-size: 9px;
+  line-height: 1.35;
+  color: var(--muted-2);
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .checkbox-row {
@@ -2914,8 +3314,11 @@ a.sep-link {
   padding: 8px 0 2px;
 }
 
-.lyrics-panel {
-  width: 600px;
+/* 必须带上 .modal-panel 前缀：基础 .modal-panel 的 380px 在后面定义，
+   同特异性会被它覆盖，导致三列时间输入被压扁 */
+.modal-panel.lyrics-panel {
+  width: 760px;
+  max-width: calc(100vw - 32px);
 }
 
 .lyrics-meta {
@@ -3068,6 +3471,64 @@ a.sep-link {
   color: var(--danger);
 }
 
+/* 列标题与行用同一套固定宽度，数字列才对得齐 */
+.lyrics-columns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 2px;
+  color: var(--muted-2);
+  font-size: 9.5px;
+  letter-spacing: 0.4px;
+}
+
+.lyrics-columns > span:nth-child(1),
+.lyrics-columns > span:nth-child(2) {
+  width: 22px;
+  flex: none;
+}
+
+.lyrics-columns > span:nth-child(3),
+.lyrics-columns > span:nth-child(4),
+.lyrics-columns > span:nth-child(5) {
+  width: 68px;
+  flex: none;
+}
+
+.lyrics-columns > span:nth-child(6) {
+  flex: 1;
+  min-width: 0;
+}
+
+.lyrics-columns > span:nth-child(7) {
+  width: 22px;
+  flex: none;
+}
+
+.lyric-dur,
+.lyric-end {
+  flex: none;
+  width: 68px;
+  height: 24px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: #0f1316;
+  color: var(--text);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 自动推算的时长用弱色，手工量过的用正文色——一眼能看出哪些还没定 */
+.lyric-dur.auto {
+  color: var(--muted-2);
+  border-style: dashed;
+}
+
+.lyric-dur.manual {
+  color: var(--text);
+}
+
 .lyric-time {
   flex: none;
   width: 68px;
@@ -3101,9 +3562,17 @@ a.sep-link {
 }
 
 .lyrics-footer .hint {
+  flex: 1;
+  min-width: 0;
   font-size: 9.5px;
   color: var(--muted-2);
   line-height: 1.5;
+}
+
+/* 提示文字会把按钮挤成两行，这里锁住按钮尺寸 */
+.lyrics-footer .primary {
+  flex: none;
+  white-space: nowrap;
 }
 
 .diag-divider {
@@ -3773,4 +4242,26 @@ a.sep-link {
   .divider {
     display: none;
   }
+}
+
+/* 分离面板里“先下载这个模型”：跟缓存提示同一行，弱化成链接按钮 */
+.sep-prefetch {
+  display: inline-block;
+  margin: 2px 0 4px;
+  padding: 3px 10px;
+  border: 1px solid var(--accent-line);
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.sep-prefetch:hover {
+  border-color: var(--accent);
+}
+
+.sep-prefetch:disabled {
+  opacity: 0.55;
+  cursor: default;
 }

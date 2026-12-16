@@ -149,6 +149,13 @@ export const api = {
     body: JSON.stringify({ steps }),
   }),
 
+  // 效果机架：渲染结果会替换片段引用，前端调它做自动应用
+  applyRack: (id, steps) => request(`/api/clips/${id}/rack`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ steps }),
+  }),
+
   processClip: (id, steps) => request(`/api/clips/${id}/process`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

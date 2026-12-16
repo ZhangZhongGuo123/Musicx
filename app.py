@@ -42,6 +42,7 @@ from musicx.audio.effects import OPERATIONS
 from musicx.audio.processing import (
     _batch_process_worker,
     _fft,
+    apply_clip_rack,
     measure_lufs,
     process_args,
     process_clip_chain,
@@ -115,6 +116,8 @@ from musicx.lyrics.lyrics import (
     split_lyric_lanes,
     _lyrics_filename,
 )
+from musicx.engines import base as engine_base
+from musicx.engines import registry as engine_registry
 from musicx.separation import models_registry, separation
 from musicx.separation.separation import (
     DEMUCS_MODELS,
@@ -563,12 +566,26 @@ def cleanup_storage(categories: list[str], min_age_hours: float = 6.0) -> dict:
 # 撤销 / 重做（内存快照，重启后清空）
 # ---------------------------------------------------------------------------
 
+_rack_history_clip: str | None = None
+
+
 @app.before_request
 def prepare_history():
     if request.method not in {"POST", "PATCH", "PUT", "DELETE"}:
         return None
     path = request.path
     if path in {"/api/undo", "/api/redo"}:
+        return None
+    # 效果机架是"边调边自动应用"，每次旋钮都入栈会把撤销历史淹掉。
+    # 这里给每个片段只记一次入口快照：撤销能回到"还没加效果"的那一刻，够用且不吵。
+    if path.startswith("/api/clips/") and path.endswith("/rack"):
+        clip_id = path.split("/")[3]
+        global _rack_history_clip
+        if clip_id == _rack_history_clip:
+            return None
+        _rack_history_clip = clip_id
+        project = active_project()
+        g.history_snapshot = (project["id"], capture_snapshot(project["id"]))
         return None
     editable = (
         path == "/api/separate"
@@ -605,6 +622,8 @@ def commit_history(response):
 
 @app.post("/api/undo")
 def api_undo():
+    global _rack_history_clip
+    _rack_history_clip = None
     project_id = active_project()["id"]
     stack = _history.get(project_id)
     if not stack or not stack["undo"]:
@@ -1369,6 +1388,7 @@ def api_tools():
         "categories": tools_catalog.CATEGORIES,
         "model_root": models_registry.get_model_root(),
         "system": {"gpu": tools_gpu.detect_gpu()},
+        "engines": [item.as_dict() for item in engine_registry.statuses(force=force)],
     })
 
 
@@ -1585,8 +1605,19 @@ def api_upload_asset():
     path = ASSET_DIR / f"{asset_id}{suffix}"
     upload.save(path)
 
+    # 视频容器先抽音轨：data/ 只留音频，播放和解码都不用等整段画面
+    display_name = upload.filename
+    if media.is_video_name(upload.filename):
+        try:
+            path = media.extract_audio_track(path, asset_id)
+        except RuntimeError as exc:
+            path.unlink(missing_ok=True)
+            return json_error(str(exc))
+        # 素材库里标明这是从视频里抽出来的音轨，扩展名换成实际产物
+        display_name = f"{Path(upload.filename).stem}（视频音轨）{path.suffix}"
+
     try:
-        asset = add_asset(path, upload.filename, active_project()["id"], asset_id=asset_id)
+        asset = add_asset(path, display_name, active_project()["id"], asset_id=asset_id)
     except Exception as exc:  # noqa: BLE001
         path.unlink(missing_ok=True)
         return json_error(f"无法读取音频：{exc}")
@@ -1913,13 +1944,43 @@ def api_patch_clip(clip_id: str):
 
 @app.get("/api/engines")
 def api_engines():
+    """分离引擎清单：旧字段保持不变，新增引擎层的统一视图。
+
+    每个 check_* 都要起子进程探测（6-10 秒），串行跑一轮能拖到一分钟；
+    这里四个互不依赖的检测并行做，打开分离面板不用干等。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
     force = request.args.get("force", "") in {"1", "true", "yes"}
+    capability = str(request.args.get("capability") or engine_base.CAP_SEPARATE)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        ff_future = pool.submit(check_ffmpeg, force)
+        demucs_future = pool.submit(check_demucs, force)
+        uvr_future = pool.submit(check_uvr, force)
+        pymss_future = pool.submit(check_pymss, force)
+        ffmpeg_status = ff_future.result()
+        demucs_status = demucs_future.result()
+        uvr_status = uvr_future.result()
+        pymss_status = pymss_future.result()
+
+    # 引擎层状态走 registry 自己的缓存：check_uvr 已经顺带探测过 uvr6，
+    # 这里再 force 重测一遍纯属浪费二十多秒
+    providers = engine_registry.statuses(force=False)
+    usable = [item for item in providers if item.available and capability in item.capabilities]
     return jsonify({
-        "ffmpeg": check_ffmpeg(force=force),
-        "demucs": check_demucs(force=force),
+        "ffmpeg": ffmpeg_status,
+        "demucs": demucs_status,
         "rubberband": {"available": has_filter("rubberband")},
-        "uvr": check_uvr(force=force),
-        "pymss": check_pymss(force=force),
+        "uvr": uvr_status,
+        "pymss": pymss_status,
+        # 引擎层：装了什么、能干什么、缺什么
+        "capability": capability,
+        "capability_label": engine_base.CAPABILITIES.get(capability, capability),
+        "providers": [item.as_dict() for item in providers],
+        "usable": [item.id for item in usable],
+        "active": usable[0].id if usable else "",
+        "guidance": "" if usable else engine_registry.guidance(capability),
+        "uvr_family": engine_registry.family_status("uvr", force=False),
     })
 
 
@@ -2054,7 +2115,9 @@ def _model_download_command(engine: str, model: str) -> list[str]:
         models_dir.mkdir(parents=True, exist_ok=True)
         cli = python.parent / ("pymss" + (".exe" if os.name == "nt" else ""))
         prefix = [str(cli)] if cli.exists() else [str(python), "-m", "pymss.cli"]
-        return prefix + ["--model-dir", str(models_dir), "download", model]
+        # --model-dir 是 download 子命令的参数：写在子命令前面会被顶层 argparse
+        # 当成未知参数，整个下载直接失败（pymss: error: invalid choice）。
+        return prefix + ["download", "--model-dir", str(models_dir), model]
     raise RuntimeError("不支持的模型引擎")
 
 
@@ -2067,15 +2130,50 @@ def _model_download_worker(task_id: str, engine: str, model: str) -> None:
             progress=0.02,
         )
         args = _model_download_command(engine, model)
-        code = _run_setup_command(task_id, args)
+        # 不能用 _run_setup_command：它只写日志不推进度，下载大模型时会一直停在 2%。
+        # 这里自己读输出，把 tqdm 的百分比映射到任务进度，并支持取消。
+        process = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=_setup_env(),
+        )
+        _set_task(task_id, process=process)
+        assert process.stdout is not None
+        file_label = model
+        try:
+            for line in _iter_process_lines(process.stdout):
+                if _task_cancelled(task_id):
+                    _terminate_process(process)
+                    break
+                match = re.search(r"(\d{1,3})%", line)
+                if match:
+                    pct = min(99, int(match.group(1)))
+                    # tqdm 行形如 "UVR-DeNoise-Lite.pth: 23%|██▎ ..."
+                    head = line.split(":", 1)[0].strip()
+                    if head and len(head) < 80 and not head.endswith("%"):
+                        file_label = head
+                    _set_task(
+                        task_id,
+                        progress=min(0.97, 0.02 + pct / 100.0 * 0.95),
+                        message=f"正在下载 {file_label} · {pct}%",
+                    )
+                    continue
+                if _is_progress_noise(line):
+                    continue
+                # "downloaded xxx" 这类结果行留在日志里，失败时能看出来是哪个文件
+                _append_task_log(task_id, line)
+            process.wait()
+        finally:
+            _set_task(task_id, process=None)
         if _task_cancelled(task_id):
             _set_task(task_id, status="cancelled", message="已取消", process=None)
             return
-        if code != 0:
+        if process.returncode != 0:
             with TASK_LOCK:
                 task = TASKS.get(task_id) or {}
             tail = str(task.get("log", "")).strip().splitlines()
-            raise RuntimeError(tail[-1] if tail else "模型下载失败")
+            raise RuntimeError(tail[-1] if tail else "模型下载失败（无输出）")
         invalidate_model_catalog(engine)
         _set_task(
             task_id,
@@ -2643,6 +2741,48 @@ def api_process_clip(clip_id: str):
         return jsonify(process_clip_chain(clip, chain, label))
     except LookupError as exc:
         return json_error(str(exc), 404)
+    except RuntimeError as exc:
+        return json_error(str(exc), 500)
+
+
+@app.post("/api/clips/<clip_id>/rack")
+def api_clip_rack(clip_id: str):
+    """片段效果机架的自动应用：从原始素材重算，结果替换片段引用。
+
+    前端参数一动就调这里（带防抖），所以接口必须幂等：同样的机架反复调用，
+    结果一致，且每次都从原件出发，不会越叠越糊。
+    """
+    clip = query_one("SELECT * FROM clips WHERE id = ?", (clip_id,))
+    if clip is None:
+        return json_error("片段不存在", 404)
+
+    data = request.get_json(silent=True) or {}
+    steps = data.get("steps")
+    if steps is None:
+        steps = []
+    if not isinstance(steps, list):
+        return json_error("效果机架格式不正确")
+
+    cleaned: list[dict] = []
+    for item in steps:
+        if not isinstance(item, dict):
+            continue
+        operation = str(item.get("operation") or "")
+        if not operation:
+            continue
+        params = item.get("params")
+        cleaned.append({
+            "operation": operation,
+            "params": params if isinstance(params, dict) else {},
+            "bypass": bool(item.get("bypass")),
+        })
+
+    try:
+        return jsonify(apply_clip_rack(clip, cleaned))
+    except LookupError as exc:
+        return json_error(str(exc), 404)
+    except ValueError as exc:
+        return json_error(str(exc))
     except RuntimeError as exc:
         return json_error(str(exc), 500)
 
@@ -4185,6 +4325,27 @@ def api_put_lyrics():
     return jsonify(save_lyrics(project["id"], data))
 
 
+def _looks_binary_lyric(raw: bytes) -> bool:
+    """判断歌词文件是不是加密/二进制格式（官方 KRC、QRC 等）。
+
+    正常的 LRC/SRT/TXT 是纯文本，即便带 NUL（UTF-16 编码）也能按 BOM 认出来，
+    所以先放过带 UTF-16/UTF-32 BOM 的文件，再按控制字符占比判断。
+    """
+    # UTF-16/32 的 BOM 是正经文本，不能被当成二进制
+    if raw[:4] in (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"):
+        return False
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return False
+
+    sample = raw[:4096]
+    if not sample:
+        return False
+    if b"\x00" in sample:
+        return True
+    control = sum(1 for byte in sample if byte < 0x09 or (0x0E <= byte < 0x20))
+    return control / len(sample) > 0.1
+
+
 @app.post("/api/lyrics/import")
 def api_import_lyrics():
     project = active_project()
@@ -4194,6 +4355,13 @@ def api_import_lyrics():
     raw = upload.read()
     if len(raw) > 2 * 1024 * 1024:
         return json_error("歌词文件过大")
+    # 官方 KRC / QRC 是加密或带二进制头的，直接解码只会得到一堆乱码。
+    # 明确拒绝，比让用户看到乱码歌词更有用。
+    if _looks_binary_lyric(raw):
+        return json_error(
+            "这个歌词文件是加密或二进制的（官方 KRC/QRC 常见），无法直接解析。"
+            "请导出成 LRC 或 SRT 后再导入。"
+        )
     text = decode_lyric_bytes(raw)
     parsed = parse_lyrics_text(text)
     extension = Path(upload.filename).suffix.lower().lstrip(".")

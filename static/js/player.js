@@ -14,6 +14,7 @@ export class Player {
     this.playing = false;
     this.startPos = 0;
     this.startTime = 0;
+    this.rate = 1;
     this.metronomeTimer = null;
     this.metroNextIndex = null;
     this.metronomeState = null;
@@ -94,6 +95,11 @@ export class Player {
     if (ctx.state === "suspended") await ctx.resume();
     if (generation !== this.playGeneration) return;
 
+    // 监听速度：1 表示原速。时间轴一律按"素材秒"走，实际耗时是 素材秒 / rate，
+    // 所以下面所有 AudioContext 时间都要除以 rate，播放头读数反而不用改。
+    const rate = clampRate(state.playRate);
+    this.rate = rate;
+
     const soloMode = state.tracks.some((track) => track.solo);
     const jobs = [];
     for (const track of state.tracks) {
@@ -169,10 +175,14 @@ export class Player {
 
       const source = ctx.createBufferSource();
       source.buffer = buffer;
+      // preservesPitch 默认 true：变速不变调，和"伸缩（保持音高）"的处理链一致
+      source.playbackRate.value = rate;
 
       const gainNode = ctx.createGain();
       const base = clip.gain ?? 1;
-      const when = clip.start > from ? now + (clip.start - from) : now;
+      // 素材时间 → AudioContext 时间要除以 rate；playbackRate 只负责音高，
+      // 单独设它不会让 offset / duration 的意思保持一致
+      const when = clip.start > from ? now + (clip.start - from) / rate : now;
       const offset = clip.src_in + Math.max(0, from - clip.start);
       const playLength = end - Math.max(from, clip.start);
       // 从片段内部开始播放时，已经消耗掉的时间
@@ -216,12 +226,13 @@ export class Player {
       marks2.slice(1).forEach((time) => {
         gainNode.gain.linearRampToValueAtTime(
           valueAt(time),
-          when + Math.max(0.0001, time - elapsed),
+          when + Math.max(0.0001, (time - elapsed) / rate),
         );
       });
 
       source.connect(gainNode);
       gainNode.connect(this.trackGains.get(track.id));
+      // 第三个参数是"素材里要播多长"，按素材秒给；实际耗时由 playbackRate 决定
       source.start(when, offset, playLength);
       this.nodes.push(source);
     }
@@ -270,7 +281,8 @@ export class Player {
     for (;;) {
       const beatIndex = this.metroNextIndex;
       const timelineTime = beatIndex * beat;
-      const when = this.startTime + (timelineTime - this.startPos);
+      // 节拍按"素材时间"排，落到 AudioContext 时间要除以 rate，否则 2x 时拍点会错
+      const when = this.startTime + (timelineTime - this.startPos) / this.rate;
       if (when > horizon) break;
       if (when >= ctx.currentTime - 0.02) {
         this.clickMetronome(when, beatIndex % beatsPerBar === 0);
@@ -405,6 +417,18 @@ export class Player {
 
   currentTime() {
     if (!this.playing || !this.ctx) return this.startPos;
-    return this.startPos + Math.max(0, this.ctx.currentTime - this.startTime);
+    // 播放头读的是"素材秒"：墙上过了多久 × 速度
+    return this.startPos + Math.max(0, this.ctx.currentTime - this.startTime) * this.rate;
   }
+
+  setRate(rate) {
+    this.rate = clampRate(rate);
+  }
+}
+
+// 监听速度：0.25–4 是 Web Audio 的常规可用区间，超出会明显失真
+export function clampRate(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number <= 0) return 1;
+  return Math.min(4, Math.max(0.25, number));
 }
