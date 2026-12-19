@@ -307,7 +307,7 @@ node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
 
 ## 许可证
 
-Musicx 项目代码与文档采用 [MIT License](LICENSE)。第三方库、图标、工具和模型权重可能有各自独立的许可条款；使用或再分发前请核对其上游许可。用户导入的音频和项目内容不属于本项目许可证授权范围。
+Musicx 项目代码与文档采用 [MIT License](LICENSE)。第三方库、图标、工具和模型权重可能有各自独立的许可条款；Lucide 图标声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)，使用或再分发其他第三方组件前请核对其上游许可。用户导入的音频和项目内容不属于本项目许可证授权范围。
 
 ## 安全说明
 
