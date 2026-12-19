@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import time
 
+from musicx.core import status_cache
 from musicx.engines import base
 
 _PREFERENCE = ("uvr6", "audio_separator", "pymss", "demucs", "msst")
@@ -31,9 +32,36 @@ _FAMILIES = {
     "msst": ("msst",),
 }
 
-_TTL = 60.0
-# 每个 provider 的探测结果单独缓存：查 uvr 家族时不必连 pymss/demucs 一起等
-_cache: dict = {"providers": None, "by_id": {}}
+# 每个 provider 的探测结果存在 status_cache（内存 + data/status_cache.json），
+# 查 uvr 家族时只读 uvr 家族的条目，不会把 pymss / demucs 一起拖进来重测
+_TTL = status_cache.TTL
+_cache: dict = {"providers": None}
+
+
+def _provider_key(provider_id: str) -> str:
+    return f"provider:{provider_id}"
+
+
+def _status_from_dict(data: dict) -> base.EngineStatus:
+    return base.EngineStatus(
+        id=str(data.get("id") or ""),
+        name=str(data.get("name") or ""),
+        kind=str(data.get("kind") or "missing"),
+        available=bool(data.get("available")),
+        version=str(data.get("version") or ""),
+        path=str(data.get("path") or ""),
+        models_dir=str(data.get("models_dir") or ""),
+        models_source=str(data.get("models_source") or ""),
+        cuda=bool(data.get("cuda")),
+        device=str(data.get("device") or "CPU"),
+        gpu=str(data.get("gpu") or ""),
+        capabilities=frozenset(data.get("capabilities") or ()),
+        model_count=int(data.get("model_count") or 0),
+        error=str(data.get("error") or ""),
+        notes=list(data.get("notes") or []),
+        outdated=bool(data.get("outdated")),
+        min_version=str(data.get("min_version") or ""),
+    )
 
 
 def _build() -> list:
@@ -83,31 +111,28 @@ def _probe_one(provider) -> base.EngineStatus:
         )
 
 
-def _probe_many(targets: list, force: bool = False) -> list[base.EngineStatus]:
-    """并行探测一组 provider，命中缓存的直接复用。
+def _provider_status(provider, force: bool = False) -> base.EngineStatus:
+    data = status_cache.cached_status(
+        _provider_key(provider.id),
+        force,
+        lambda: _probe_one(provider).as_dict(),
+        ttl=_TTL,
+    )
+    return _status_from_dict(data)
 
-    每个探测都要起子进程（pymss/demucs 还得 import torch，单次 6-10 秒），
-    串行跑一轮二十多秒；并行后总耗时约等于最慢的那个。结果按 provider id
-    单独缓存，查 UVR 家族时不会把无关引擎一起拖进来重测。
+
+def _probe_many(targets: list, force: bool = False) -> list[base.EngineStatus]:
+    """并行取一组 provider 的状态：内存/磁盘缓存直接秒回，没缓存的才起子进程。
+
+    每个探测要起子进程（pymss/demucs 还得 import torch，单次 6-10 秒），
+    并行后冷启动总耗时约等于最慢的那个；结果写进 status_cache，重启后依然有效。
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    now = time.time()
-    by_id = _cache["by_id"]
-    results: dict[str, base.EngineStatus] = {}
-    todo = []
-    for provider in targets:
-        hit = by_id.get(provider.id)
-        if not force and hit and now - float(hit[0]) < _TTL:
-            results[provider.id] = hit[1]
-        else:
-            todo.append(provider)
-    if todo:
-        with ThreadPoolExecutor(max_workers=min(5, len(todo))) as pool:
-            for provider, current in zip(todo, pool.map(_probe_one, todo)):
-                by_id[provider.id] = (time.time(), current)
-                results[provider.id] = current
-    return [results[p.id] for p in targets]
+    if not targets:
+        return []
+    with ThreadPoolExecutor(max_workers=min(5, len(targets))) as pool:
+        return list(pool.map(lambda provider: _provider_status(provider, force), targets))
 
 
 def statuses(force: bool = False) -> list[base.EngineStatus]:
@@ -127,8 +152,11 @@ def status(engine_id: str, force: bool = False) -> base.EngineStatus | None:
 
 
 def invalidate() -> None:
-    _cache["by_id"] = {}
+    known = set(_PREFERENCE)
+    if _cache["providers"] is not None:
+        known.update(p.id for p in _cache["providers"])
     _cache["providers"] = None
+    status_cache.invalidate([_provider_key(engine_id) for engine_id in known])
 
 
 def _ordered(capability: str, prefer: str | None, family: str | None) -> list:

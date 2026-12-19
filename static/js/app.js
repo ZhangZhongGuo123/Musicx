@@ -1,7 +1,50 @@
-import { api } from "./api.js";
-import { AUDIO_SPEC, applyAudioSpec, trackEqBands } from "./audio-spec.js";
+import { api, setApiProjectId } from "./api.js";
+import {
+  createAppState,
+  FOLLOW_MODE_LABELS,
+  FOLLOW_MODES,
+  RULER_UNIT_LABELS,
+  RULER_UNITS,
+  TRACK_COLORS,
+} from "./app-state.js";
+import { renderAssetPanel } from "./asset-panel.js";
+import { AUDIO_SPEC, applyAudioSpec } from "./audio-spec.js";
+import {
+  fillLyricDurations,
+  LYRIC_LANE_KIND_NAMES,
+  LYRIC_MIN_DURATION,
+  lyricLineDuration,
+  lyricLineEnd,
+  newLyricLane,
+  normalizeLyrics,
+  setLyricLineDuration,
+  setLyricLineEnd,
+  sortLaneLines,
+} from "./lyrics-model.js";
+import { createMixerController, loadMasterVolume } from "./mixer-panel.js";
 import { Player, clampRate } from "./player.js";
-import { Timeline, RULER_H, TRACK_H, LYRIC_LANE_H, MAX_TIMELINE_WIDTH } from "./timeline.js";
+import { ProjectContext } from "./project-context.js";
+import { RackSession, rackSignature } from "./rack-session.js";
+import {
+  mergeCatalogIntoEngine,
+  downloadedSeparationModels,
+  modelCategory,
+  modelsForSeparationCategory,
+  normalizeEngine,
+  pymssNeedsDownload,
+  separationClipChoices,
+  separationModelGroups,
+  separationOutputCount,
+  separationModelSpec,
+  separationModelTitle,
+  vocalModelsFromEngines,
+} from "./separation-model.js";
+import { TaskRunner } from "./task-runner.js";
+import { Timeline, RULER_H, TRACK_H, LYRIC_LANE_H, MAX_TIMELINE_WIDTH, locatorTimesOf } from "./timeline.js";
+import { createTimelineMath, MIN_CLIP } from "./timeline-math.js";
+import { createTrackEqController } from "./track-eq.js";
+import * as trackModel from "./track-model.js";
+import { renderTrackHeadersContent } from "./track-panel.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -82,67 +125,14 @@ $("promptDialog").addEventListener("keydown", (event) => {
     resolvePromptDialog(null);
   }
 });
-const MIN_CLIP = 0.05;
-const MAX_ZOOM = 2000000;
-const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
-
-const TRACK_EQ_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24"];
-const LYRIC_TRACK_COLORS = {
-  original: "#fbbf24",
-  translation: "#22d3ee",
-  transliteration: "#a78bfa",
-  custom: "#60a5fa",
-};
-
-const RULER_UNITS = ["bars", "seconds", "samples"];
-const RULER_UNIT_LABELS = { bars: "小节 / 拍", seconds: "秒", samples: "采样点" };
-
-function loadRulerUnit() {
-  try {
-    const saved = localStorage.getItem("musicx.rulerUnit");
-    return RULER_UNITS.includes(saved) ? saved : "bars";
-  } catch (error) {
-    return "bars";
-  }
-}
-
-const state = {
-  project: null,
-  projects: [],
-  activeProjectId: null,
-  assets: [],
-  assetMap: new Map(),
-  markers: [],
-  tracks: [],
-  selection: null,
-  selectedIds: new Set(),
-  activeTrackIndex: 0,
-  playhead: 0,
-  pxPerSec: 60,
-  viewDuration: 30,
-  loop: false,
-  marquee: null,
-  bpm: 120,
-  timeSig: "4/4",
-  metronome: false,
-  playRate: 1,
-  snapGrid: false,
-  spectralView: false,
-  spectralSelection: null,
-  selectedAssetId: null,
-  assetFilter: "",
-  collapsedAssets: new Set(),
-  tool: "select",
-  dropPreview: null,
-  draggingAssetId: null,
-  lyrics: { title: "", artist: "", album: "", offset_ms: 0, export_format: "lrc", lines: [], lanes: [] },
-  selectedLyric: null,
-  selectedLyrics: new Set(),
-  activeLyricLane: 0,
-  viewOrigin: 0,
-  rulerUnit: loadRulerUnit(),
-  sampleOverrides: new Map(),
-};
+const state = createAppState();
+const projectContext = new ProjectContext({
+  apiClient: api,
+  state,
+  setProjectId: setApiProjectId,
+  applyProject,
+});
+const taskRunner = new TaskRunner(api);
 
 const player = new Player();
 
@@ -193,6 +183,29 @@ const scrollEl = {
   removeEventListener() {},
 };
 
+const {
+  clamp,
+  maxZoom,
+  viewCenterTime,
+  projectSpan,
+  ensureTimeVisible,
+  formatDuration,
+  formatBytes,
+  formatTimecode,
+  projectEnd,
+  snapTime,
+  updateViewDuration,
+  sampleRate,
+  beatsPerBar,
+  secondsPerBeat,
+  positionParts,
+  formatBars,
+  parseBars,
+  parseGoto,
+  formatGotoValue,
+  replacePositionSegment,
+} = createTimelineMath({ state, timeline, viewport: scrollEl });
+
 let drag = null;
 // 拖拽贴到视口边缘时的自动滚动方向，{x:0,y:0} 表示不滚
 let activeDragEdge = { x: 0, y: 0 };
@@ -207,6 +220,9 @@ let pan = null;
 let marqueeDrag = null;
 let spectralDrag = null;
 let scrub = null;
+let loopDrag = null;
+let auditionDrag = null;
+let auditionSeq = 0;
 let tickGeneration = 0;
 let contextTarget = null;
 let operations = null;
@@ -223,13 +239,11 @@ let vocalSplitTimer = null;
 let vocalSplitModelId = "UVR_MDXNET_KARA_2.onnx";
 let separationShowPicker = false;
 let separationModelScroll = 0;
+let separationModelSearch = "";
 const fullCatalogState = {
-  uvr: { loaded: false, loading: false },
-  pymss: { loaded: false, loading: false },
+  uvr: { loaded: false, loading: false, error: "" },
+  pymss: { loaded: false, loading: false, error: "" },
 };
-function normalizeEngine(value) {
-  return value === "uvr" || value === "pymss" ? value : "demucs";
-}
 
 function savedSetupEngine() {
   try {
@@ -240,50 +254,19 @@ function savedSetupEngine() {
 }
 const separationOptions = {
   engine: savedSetupEngine(),
+  categoryEngines: {},
+  categoryEngineChosen: {},
   model: null,
   modelByEngine: { demucs: null, uvr: null, pymss: null },
   device: "cuda",
   place: true,
   mode: "remix",
 };
-let mixerMeterTimer = null;
-let mixerSaveTimer = null;
 let renderRefreshTimer = null;
 
 // ---------------------------------------------------------------------------
 // 工具函数
 // ---------------------------------------------------------------------------
-
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
-
-function maxZoom() {
-  // 采用虚拟时间窗口后，不再受整首时长限制，可直接放大到单采样级
-  return MAX_ZOOM;
-}
-
-function viewCenterTime() {
-  return timeline.xToTime(scrollEl.clientWidth / 2);
-}
-
-function projectSpan() {
-  return Math.max(
-    30,
-    state.viewDuration || 30,
-    scrollEl.clientWidth / Math.max(1, state.pxPerSec),
-  );
-}
-
-// 让某个时间点回到可见窗口内；只移动视图，不改画布尺寸
-function ensureTimeVisible(time, margin = 24) {
-  const width = scrollEl.clientWidth;
-  const x = timeline.timeToX(time);
-  if (x >= margin && x <= width - margin) return false;
-  const span = width / Math.max(1, state.pxPerSec);
-  // 播放跟随时把播放头放到视口左侧 20%，避免每次都跳到正中间
-  return timeline.setOrigin(time - span * 0.2);
-}
 
 function escapeHtml(value) {
   return String(value)
@@ -381,39 +364,6 @@ function startInlineNumber(element, initial, onCommit) {
   });
 }
 
-function formatDuration(seconds) {
-  const safe = Math.max(0, Number(seconds) || 0);
-  const minutes = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
-  return `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-}
-
-function formatBytes(bytes) {
-  const value = Number(bytes || 0);
-  if (!value) return "";
-  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
-  if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(0)} MB`;
-  return `${Math.round(value / 1024)} KB`;
-}
-
-function formatTimecode(seconds) {
-  const safe = Math.max(0, Number(seconds) || 0);
-  const minutes = Math.floor(safe / 60);
-  const secs = Math.floor(safe % 60);
-  const millis = Math.floor((safe - Math.floor(safe)) * 1000);
-  return `${String(minutes).padStart(2, "0")}:${String(secs).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
-}
-
-function projectEnd() {
-  let end = 0;
-  for (const track of state.tracks) {
-    for (const clip of track.clips) {
-      end = Math.max(end, clip.start + clip.src_out - clip.src_in);
-    }
-  }
-  return end;
-}
-
 function findClip(clipId) {
   if (!clipId) return null;
   for (const track of state.tracks) {
@@ -437,6 +387,7 @@ function setSelection(ids, primary = null) {
   state.selection = primary && state.selectedIds.has(primary)
     ? primary
     : (valid[0] || null);
+  if (valid.length) clearTrackSelection();
 }
 
 function clearSelection() {
@@ -444,11 +395,118 @@ function clearSelection() {
   state.selection = null;
 }
 
+// ---------------------------------------------------------------------------
+// 轨道选择（对标 Cubase）：单击选中 / Ctrl 加减选 / Shift 连续选择
+// 与片段选择互斥：选中轨道就清掉片段与歌词选择，Delete 才不会误删别的对象。
+// ---------------------------------------------------------------------------
+
+function selectedTrackList() {
+  const ids = state.selectedTrackIds instanceof Set ? state.selectedTrackIds : new Set();
+  return state.tracks.filter((track) => ids.has(track.id));
+}
+
+function hasTrackSelection() {
+  return state.selectedTrackIds instanceof Set && state.selectedTrackIds.size > 0;
+}
+
+function clearTrackSelection() {
+  if (!hasTrackSelection()) return false;
+  state.selectedTrackIds = new Set();
+  state.trackSelectAnchor = null;
+  renderTrackHeaders();
+  timeline.requestDraw("wave");
+  return true;
+}
+
+// 轨道选区的统一入口：event 里带 ctrlKey/metaKey/shiftKey
+function updateTrackSelection(track, index, event = {}) {
+  const additive = Boolean(event.ctrlKey || event.metaKey);
+  const range = Boolean(event.shiftKey);
+  const previous = state.selectedTrackIds instanceof Set ? state.selectedTrackIds : new Set();
+  const next = new Set();
+  if (range) {
+    const anchor = Number.isInteger(state.trackSelectAnchor)
+      ? clamp(state.trackSelectAnchor, 0, state.tracks.length - 1)
+      : index;
+    const from = Math.min(anchor, index);
+    const to = Math.max(anchor, index);
+    if (additive) previous.forEach((id) => next.add(id));
+    for (let cursor = from; cursor <= to; cursor += 1) next.add(state.tracks[cursor].id);
+    if (!Number.isInteger(state.trackSelectAnchor)) state.trackSelectAnchor = index;
+  } else if (additive) {
+    previous.forEach((id) => next.add(id));
+    if (next.has(track.id)) next.delete(track.id);
+    else next.add(track.id);
+    state.trackSelectAnchor = index;
+  } else {
+    next.add(track.id);
+    state.trackSelectAnchor = index;
+  }
+  const changed = next.size !== previous.size
+    || [...next].some((id) => !previous.has(id));
+  state.selectedTrackIds = next;
+  return changed;
+}
+
+// 轨道选区变化后统一刷新：轨道头高亮 + 时间线行高亮，并让片段/歌词让位
+function applyTrackSelectionChange() {
+  clearSelection();
+  clearLyricSelection();
+  renderInspector();
+  renderTrackHeaders();
+  timeline.requestDraw("wave");
+}
+
+async function deleteSelectedTracks() {
+  const tracks = selectedTrackList();
+  if (!tracks.length) {
+    setStatus("先选中轨道", "warn");
+    return;
+  }
+  const clipCount = tracks.reduce((sum, track) => sum + track.clips.length, 0);
+  const message = tracks.length === 1
+    ? `删除轨道「${tracks[0].name}」${clipCount ? `及其中 ${clipCount} 个片段` : ""}？`
+    : `删除选中的 ${tracks.length} 条轨道${clipCount ? `及其中 ${clipCount} 个片段` : ""}？`;
+  const ok = await askConfirm("删除轨道", message, { confirmText: "删除", danger: true });
+  if (!ok) return;
+  try {
+    for (const track of tracks) {
+      await api.deleteTrack(track.id);
+    }
+    state.selectedTrackIds = new Set();
+    state.trackSelectAnchor = null;
+    clearSelection();
+    clearLyricSelection();
+    await refreshAfterEdit();
+    setStatus(`已删除 ${tracks.length} 条轨道`, "ok");
+  } catch (error) {
+    setStatus(`删除轨道失败：${error.message}`, "error");
+  }
+}
+
+// Delete 键路由：优先删片段/歌词，没有内容选择时删轨道
+function deleteWithShortcut(forceTracks = false) {
+  if (forceTracks && hasTrackSelection()) {
+    deleteSelectedTracks();
+    return;
+  }
+  if (state.selectedIds.size || state.selectedLyrics.size) {
+    deleteAllSelected();
+    return;
+  }
+  if (hasTrackSelection()) {
+    deleteSelectedTracks();
+    return;
+  }
+  deleteAllSelected();
+}
+
 function selectClip(clipId, additive = false) {
   if (!clipId) {
     clearSelection();
     return;
   }
+  clearTrackSelection();
   if (additive) {
     if (state.selectedIds.has(clipId)) {
       state.selectedIds.delete(clipId);
@@ -465,7 +523,10 @@ function selectClip(clipId, additive = false) {
 
 function selectAllClips() {
   const ids = [];
-  state.tracks.forEach((track) => track.clips.forEach((clip) => ids.push(clip.id)));
+  state.tracks.forEach((track) => {
+    if (isTrackHidden(track)) return;
+    track.clips.forEach((clip) => ids.push(clip.id));
+  });
   setSelection(ids, ids[0] || null);
   renderInspector();
   draw();
@@ -474,7 +535,10 @@ function selectAllClips() {
 // 统一全选：音频片段与歌词块一起进入同一套选择状态
 function selectAllItems() {
   const ids = [];
-  state.tracks.forEach((track) => track.clips.forEach((clip) => ids.push(clip.id)));
+  state.tracks.forEach((track) => {
+    if (isTrackHidden(track)) return;
+    track.clips.forEach((clip) => ids.push(clip.id));
+  });
   setSelection(ids, ids[0] || null);
 
   const lyricKeys = [];
@@ -503,6 +567,7 @@ function selectAllItems() {
 function selectedClips() {
   const clips = [];
   state.tracks.forEach((track) => {
+    if (isTrackHidden(track)) return;
     track.clips.forEach((clip) => {
       if (state.selectedIds.has(clip.id)) clips.push(clip);
     });
@@ -525,7 +590,9 @@ function showContextMenu(x, y, items) {
   menu.innerHTML = items.map((item, index) => (
     item.separator
       ? '<div class="sep"></div>'
-      : `<button data-index="${index}" class="${item.danger ? "danger" : ""}">${escapeHtml(item.label)}</button>`
+      : `<button data-index="${index}" class="${item.danger ? "danger" : ""}">${
+        item.dot ? `<span class="ctx-dot" style="background:${item.dot}"></span>` : ""
+      }${escapeHtml(item.label)}</button>`
   )).join("");
   menu.classList.remove("hidden");
   const rect = menu.getBoundingClientRect();
@@ -555,8 +622,8 @@ async function switchProject(projectId) {
     player.stop();
     state.playhead = 0;
     clearSelection();
-    await api.activateProject(projectId);
-    await syncProject();
+    const data = await projectContext.activate(projectId);
+    if (!data) return;
     setStatus("已切换项目");
   } catch (error) {
     setStatus(`切换项目失败：${error.message}`, "error");
@@ -575,8 +642,8 @@ async function newProject() {
     player.stop();
     state.playhead = 0;
     clearSelection();
-    await api.createProject(input.trim() || "新项目");
-    await syncProject();
+    const data = await projectContext.create(input.trim() || "新项目");
+    if (!data) return;
     setStatus("已新建项目");
   } catch (error) {
     setStatus(`新建项目失败：${error.message}`, "error");
@@ -612,8 +679,8 @@ async function deleteCurrentProject() {
     player.stop();
     state.playhead = 0;
     clearSelection();
-    await api.deleteProject(state.activeProjectId);
-    await syncProject();
+    const data = await projectContext.delete(state.activeProjectId);
+    if (!data) return;
     setStatus("项目已删除");
   } catch (error) {
     setStatus(`删除项目失败：${error.message}`, "error");
@@ -730,15 +797,8 @@ function addAssetToCurrentTrack(assetId) {
   addClip(assetId, track.id, state.playhead);
 }
 
-async function waitForTask(taskId, onUpdate = null, interval = 700) {
-  for (;;) {
-    const task = await api.getTask(taskId);
-    if (onUpdate) onUpdate(task);
-    if (task.status === "done") return task.result;
-    if (task.status === "error") throw new Error(task.message || "任务失败");
-    if (task.status === "cancelled") throw new Error(task.message || "任务已取消");
-    await new Promise((resolve) => setTimeout(resolve, interval));
-  }
+function waitForTask(taskId, onUpdate = null, interval = 700) {
+  return taskRunner.wait(taskId, onUpdate, interval);
 }
 
 function setStatus(message, kind = "") {
@@ -751,129 +811,6 @@ function setStatus(message, kind = "") {
 function pointOf(event) {
   const rect = canvas.getBoundingClientRect();
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
-}
-
-function snapStep() {
-  const steps = [0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1, 2, 5];
-  return steps.find((step) => step * state.pxPerSec >= 7) || 5;
-}
-
-function snapTime(value, free = false) {
-  // 按住 Shift：临时关闭所有吸附与步进，完全自由拖动
-  if (free) {
-    return Math.max(0, Math.round(value * 1000) / 1000);
-  }
-  let result = value;
-  if (state.snapGrid) {
-    const beat = 60 / (state.bpm || 120);
-    const beatsPerBar = parseInt(String(state.timeSig || "4/4"), 10) || 4;
-    const grid = beat * state.pxPerSec >= 18 ? beat : beat * beatsPerBar;
-    result = Math.round(value / grid) * grid;
-  } else {
-    const step = snapStep();
-    result = Math.round(value / step) * step;
-  }
-  if (Math.abs((value - state.playhead) * state.pxPerSec) < 6) {
-    result = state.playhead;
-  }
-  return Math.max(0, Math.round(result * 1000) / 1000);
-}
-
-function updateViewDuration() {
-  state.viewDuration = Math.max(30, projectEnd() + 5);
-}
-
-// ---------------------------------------------------------------------------
-// 时间定位（小节 / 拍、秒、采样点）
-// ---------------------------------------------------------------------------
-
-function sampleRate() {
-  return Number(state.project && state.project.sample_rate) || 48000;
-}
-
-function beatsPerBar() {
-  return Math.max(1, parseInt(String(state.timeSig || "4/4"), 10) || 4);
-}
-
-function secondsPerBeat() {
-  const bpm = Math.max(20, Math.min(300, Number(state.bpm) || 120));
-  return 60 / bpm;
-}
-
-// 把一个时间点换算成小节、拍、采样点
-function positionParts(seconds) {
-  const safe = Math.max(0, Number(seconds) || 0);
-  const perBar = beatsPerBar();
-  const totalBeats = safe / secondsPerBeat();
-  const barIndex = Math.floor(totalBeats / perBar);
-  const beat = totalBeats - barIndex * perBar;
-  return {
-    bar: barIndex + 1,
-    beat: beat + 1,
-    beatFraction: beat,
-    samples: Math.round(safe * sampleRate()),
-    seconds: safe,
-  };
-}
-
-// 小节显示：17.3 表示第 17 小节第 3 拍，拍可带小数
-function formatBars(seconds, digits = 2) {
-  const parts = positionParts(seconds);
-  let beatText = parts.beat.toFixed(digits).replace(/0+$/, "").replace(/\.$/, "");
-  if (!beatText) beatText = "1";
-  return `${parts.bar}.${beatText}`;
-}
-
-function parseBars(text) {
-  const cleaned = String(text || "")
-    .trim()
-    .replace(/[，,]/g, " ")
-    .replace(/[．。]/g, ".")
-    .replace(/\s+/g, " ");
-  if (!cleaned) return null;
-  let bar;
-  let beat = 1;
-  let match = cleaned.match(/^(\d+)\s+(\d+(?:\.\d+)?)$/);
-  if (match) {
-    bar = Number(match[1]);
-    beat = Number(match[2]);
-  } else {
-    match = cleaned.match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?$/);
-    if (!match) return null;
-    bar = Number(match[1]);
-    if (match[3] !== undefined) {
-      // bar.beat.sixteenth
-      beat = Number(match[2]) + (Math.max(0, Number(match[3]) - 1)) / 4;
-    } else if (match[2] !== undefined) {
-      beat = Number(match[2]);
-    }
-  }
-  if (!Number.isFinite(bar) || bar < 1) return null;
-  if (!Number.isFinite(beat) || beat < 1) return null;
-  return ((bar - 1) * beatsPerBar() + (beat - 1)) * secondsPerBeat();
-}
-
-function parseSeconds(text) {
-  const cleaned = String(text || "").trim();
-  const match = cleaned.match(/^(\d+):(\d+(?:\.\d+)?)$/);
-  if (match) return Number(match[1]) * 60 + Number(match[2]);
-  const value = Number(cleaned);
-  return Number.isFinite(value) && value >= 0 ? value : null;
-}
-
-function parseGoto(unit, text) {
-  if (unit === "samples") {
-    const value = Number(String(text || "").replace(/[,，\s]/g, ""));
-    return Number.isFinite(value) && value >= 0 ? value / sampleRate() : null;
-  }
-  if (unit === "seconds") return parseSeconds(text);
-  return parseBars(text);
-}
-
-function formatGotoValue(unit, seconds) {
-  if (unit === "samples") return String(positionParts(seconds).samples);
-  if (unit === "seconds") return formatTimecode(seconds);
-  return formatBars(seconds, 3);
 }
 
 function updateGotoPreview() {
@@ -947,38 +884,12 @@ function updateTimecode() {
   }
   el.dataset.unit = state.rulerUnit;
   el.title = `当前位置 ${formatBars(current, 2)} · ${formatTimecode(current)} · ${parts.samples} 采样\n总长 ${formatBars(end, 2)} · ${formatTimecode(end)}\n单击每一段直接输入；点空白处打开定位（Ctrl+G）`;
+  updateLocatorReadout();
   updateLyricsPreview();
 }
 
 function applyTimecodeSegment(key, num) {
-  const parts = positionParts(state.playhead);
-  const perBar = beatsPerBar();
-  const spb = secondsPerBeat();
-  let time = state.playhead;
-  if (key === "samples") {
-    time = Math.max(0, Math.round(num)) / sampleRate();
-  } else if (key === "bar") {
-    const bar = Math.max(1, Math.floor(num));
-    time = ((bar - 1) * perBar + parts.beatFraction) * spb;
-  } else if (key === "beat") {
-    const beat = Math.max(1, Math.min(perBar, num));
-    const fraction = parts.beatFraction - Math.floor(parts.beatFraction);
-    time = ((parts.bar - 1) * perBar + (beat - 1) + fraction) * spb;
-  } else if (key === "sixteenth") {
-    const n = Math.max(0, Math.min(3, Math.floor(num)));
-    const base = Math.floor(parts.beatFraction);
-    time = ((parts.bar - 1) * perBar + base + n / 4) * spb;
-  } else {
-    const totalMs = Math.round(Math.max(0, state.playhead) * 1000);
-    let minutes = Math.floor(totalMs / 60000);
-    let seconds = Math.floor((totalMs % 60000) / 1000);
-    let millis = totalMs % 1000;
-    if (key === "min") minutes = Math.max(0, Math.floor(num));
-    else if (key === "sec") seconds = Math.max(0, Math.min(59, Math.floor(num)));
-    else millis = Math.max(0, Math.min(999, Math.floor(num)));
-    time = minutes * 60 + seconds + millis / 1000;
-  }
-  seek(time);
+  seek(replacePositionSegment(state.playhead, key, num));
 }
 
 function startTimecodeEdit(seg) {
@@ -1012,13 +923,13 @@ function draw() {
 // ---------------------------------------------------------------------------
 
 async function syncProject(options = {}) {
-  const data = await api.getProject();
-  applyProject(data, options);
+  return projectContext.sync(options);
 }
 
 function applyProject(data, options = {}) {
   const firstLoad = !state.project;
   const previousProjectId = state.project ? state.project.id : null;
+  const prevTrackIds = new Set((state.tracks || []).map((track) => track.id));
   const scrollLeft = scrollEl.scrollLeft;
   const zoom = state.pxPerSec;
   const origin = state.viewOrigin;
@@ -1028,19 +939,47 @@ function applyProject(data, options = {}) {
   // 后端下发的音频参数（EQ 频段、包络与增益范围）优先于本地默认值
   applyAudioSpec(data.spec);
   state.activeProjectId = data.active_project_id || data.project.id;
+  setApiProjectId(state.activeProjectId);
+  // 总电平按项目分别记忆；切换项目时同步到播放引擎
+  state.masterVolume = loadMasterVolume(state.activeProjectId);
+  player.setMasterVolume(state.masterVolume);
+  // 循环区间也按项目分别记忆
+  loadLoopRange(state.activeProjectId);
   state.assets = data.assets;
   state.assetMap = new Map(data.assets.map((asset) => [asset.id, asset]));
   state.markers = data.markers || [];
   state.tracks = data.tracks;
+  const projectSwitched = previousProjectId !== null && previousProjectId !== state.project.id;
+  if (firstLoad || projectSwitched) {
+    loadCollapsedTracks(state.project.id);
+  } else {
+    pruneCollapsedTracks();
+    // 新出现的子轨（分离 / 拆分刚生成的）自动展开对应主轨，避免结果被折叠藏住
+    let changed = false;
+    data.tracks.forEach((track) => {
+      if (track.parent_id && !prevTrackIds.has(track.id) && state.collapsedTracks.has(track.parent_id)) {
+        state.collapsedTracks.delete(track.parent_id);
+        changed = true;
+      }
+    });
+    if (changed) persistCollapsedTracks();
+  }
   state.lyrics = normalizeLyrics(data.lyrics);
-  if (previousProjectId !== null && previousProjectId !== state.project.id) {
+  if (projectSwitched) {
     clearLyricSelection();
     state.activeLyricLane = 0;
+    state.selectedTrackIds = new Set();
+    state.trackSelectAnchor = null;
     // 切换项目时清掉上一个工程的素材搜索和折叠状态
+    if (state.collapsedAssets instanceof Set) state.collapsedAssets.clear();
+    else state.collapsedAssets = new Set();
     state.assetFilter = "";
-    state.collapsedAssets.clear();
     const searchInput = $("assetSearch");
     if (searchInput) searchInput.value = "";
+    // 新项目使用新素材，释放旧项目已解码的 AudioBuffer，避免内存持续增长
+    player.clearBuffers();
+    rackSession.reset();
+    effectRack.length = 0;
   }
   if (state.selectedAssetId && !state.assetMap.has(state.selectedAssetId)) {
     state.selectedAssetId = null;
@@ -1076,6 +1015,13 @@ function applyProject(data, options = {}) {
   if (state.activeTrackIndex >= state.tracks.length) {
     state.activeTrackIndex = 0;
   }
+  // 轨道被删除/重建后，选区里的旧 id 要及时丢掉
+  if (state.selectedTrackIds instanceof Set && state.selectedTrackIds.size) {
+    const liveIds = new Set(state.tracks.map((track) => track.id));
+    const survivors = new Set([...state.selectedTrackIds].filter((id) => liveIds.has(id)));
+    if (survivors.size !== state.selectedTrackIds.size) state.selectedTrackIds = survivors;
+    if (!survivors.size) state.trackSelectAnchor = null;
+  }
 
   updateViewDuration();
   const projectSelect = $("projectSelect");
@@ -1108,241 +1054,101 @@ function applyProject(data, options = {}) {
 // 侧栏渲染
 // ---------------------------------------------------------------------------
 
-function buildRemixIndex() {
-  const groups = new Map();
-  const hidden = new Set();
-  state.tracks.forEach((track) => {
-    track.clips.forEach((clip) => {
-      const remix = clip.remix;
-      if (!remix) return;
-      const parent = remix.source_asset_id && state.assetMap.has(remix.source_asset_id)
-        ? remix.source_asset_id
-        : clip.asset_id;
-      hidden.add(remix.mix_asset_id);
-      remix.stems.forEach((stem) => hidden.add(stem.asset_id));
-      if (!groups.has(parent)) groups.set(parent, []);
-      groups.get(parent).push({ remix, clip });
-    });
-  });
-  return { groups, hidden };
-}
-
-const STEM_DOT_COLORS = {
-  vocals: "#22d3ee",
-  lead: "#f472b6",
-  backing: "#fbbf24",
-  drums: "#60a5fa",
-  bass: "#a78bfa",
-  other: "#fbbf24",
-  guitar: "#34d399",
-  piano: "#fb7185",
-  instrumental: "#8b98a5",
-};
-
-function assetExtLabel(name) {
-  return (String(name || "").match(/\.([a-z0-9]{2,4})$/i) || [null, "AUD"])[1].toUpperCase();
-}
-
-function highlightMatch(text, keyword) {
-  const source = String(text || "");
-  if (!keyword) return escapeHtml(source);
-  const index = source.toLowerCase().indexOf(keyword);
-  if (index < 0) return escapeHtml(source);
-  return `${escapeHtml(source.slice(0, index))}<mark>${escapeHtml(source.slice(index, index + keyword.length))}</mark>${escapeHtml(source.slice(index + keyword.length))}`;
-}
-
-function renderAssetEmpty(list, keyword) {
-  if (!state.assets.length) {
-    list.innerHTML = `
-      <div class="asset-empty">
-        <i class="ui-icon icon-waves"></i>
-        <p>还没有素材</p>
-        <span>点击「上传」或把音频拖进窗口</span>
-      </div>`;
-    return;
-  }
-  list.innerHTML = `
-    <div class="asset-empty">
-      <i class="ui-icon icon-search"></i>
-      <p>没有匹配的素材</p>
-      <span>${keyword ? "换个关键词，或清除当前搜索" : "素材列表为空"}</span>
-      ${keyword ? '<button type="button" data-clear-search>清除搜索</button>' : ""}
-    </div>`;
-}
-
 function renderAssets() {
-  const list = $("assetList");
-  if (!list) return;
-  const keyword = state.assetFilter.trim().toLowerCase();
-  const summaryEl = $("assetSummary");
-  const countEl = $("assetCount");
-  const clearButton = $("btnAssetSearchClear");
-  if (clearButton) clearButton.classList.toggle("hidden", !keyword);
-
-  if (!state.assets.length) {
-    if (summaryEl) summaryEl.textContent = "全部素材";
-    if (countEl) countEl.textContent = "0 个";
-    renderAssetEmpty(list, keyword);
-    return;
-  }
-
-  const { groups, hidden } = buildRemixIndex();
-  const visibleAssets = state.assets.filter(
-    (asset) => !hidden.has(asset.id) || groups.has(asset.id),
-  );
-  const assets = visibleAssets.filter((asset) => {
-    if (!keyword) return true;
-    if (asset.name.toLowerCase().includes(keyword)) return true;
-    return (groups.get(asset.id) || []).some(({ remix }) => (
-      remix.stems.some((stem) => (stem.label || stem.name).toLowerCase().includes(keyword))
-    ));
+  renderAssetPanel({
+    state,
+    list: $("assetList"),
+    summaryEl: $("assetSummary"),
+    countEl: $("assetCount"),
+    clearButton: $("btnAssetSearchClear"),
+    escapeHtml,
+    formatDuration,
   });
+}
 
-  if (summaryEl) summaryEl.textContent = keyword ? "搜索结果" : "全部素材";
-  if (countEl) {
-    countEl.textContent = keyword
-      ? `${assets.length} / ${visibleAssets.length}`
-      : `${assets.length} 个`;
-  }
-  if (!assets.length) {
-    renderAssetEmpty(list, keyword);
-    return;
-  }
+// ---------------------------------------------------------------------------
+// 轨道层级：主轨 / 子轨与折叠
+// ---------------------------------------------------------------------------
 
-  const html = assets.map((asset) => {
-    const ext = assetExtLabel(asset.name);
-    const extClass = `ext-${ext.toLowerCase()}`;
-    const meta = `${(asset.sample_rate / 1000).toFixed(1)} kHz · ${asset.channels === 2 ? "立体声" : "单声道"}`;
-    const selected = state.selectedAssetId === asset.id ? " selected" : "";
-    const nameHtml = highlightMatch(asset.name, keyword);
-    const group = groups.get(asset.id);
+function trackById(trackId) {
+  return trackModel.trackById(state.tracks, trackId);
+}
 
-    if (!group) {
-      return `
-        <div class="asset-item${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)} · 双击插入，或拖到轨道">
-          <span class="asset-ext ${extClass}">${escapeHtml(ext)}</span>
-          <div class="asset-main">
-            <div class="asset-name-row">
-              <span class="asset-name">${nameHtml}</span>
-            </div>
-            <div class="asset-meta">${meta}</div>
-          </div>
-          <div class="asset-tail">
-            <span class="asset-dur">${formatDuration(asset.duration)}</span>
-            <div class="asset-actions">
-              <button class="asset-act" data-insert="${asset.id}" title="插入到当前轨道"><i class="ui-icon icon-track-add"></i></button>
-              <button class="asset-act danger" data-delete="${asset.id}" title="删除素材"><i class="ui-icon icon-trash"></i></button>
-            </div>
-          </div>
-        </div>
-      `;
+function trackParentId(track) {
+  return trackModel.trackParentId(state.tracks, track);
+}
+
+function trackChildren(parentId) {
+  return trackModel.trackChildren(state.tracks, parentId);
+}
+
+function subtreeTrackIds(rootId) {
+  return trackModel.subtreeTrackIds(state.tracks, rootId);
+}
+
+function trackDescendantCount(trackId) {
+  return trackModel.trackDescendantCount(state.tracks, trackId);
+}
+
+function isTrackHidden(track) {
+  return trackModel.isTrackHidden(state.tracks, state.collapsedTracks, track);
+}
+
+function loadCollapsedTracks(projectId) {
+  state.collapsedTracks = trackModel.loadCollapsedTrackIds(projectId, state.tracks);
+}
+
+function pruneCollapsedTracks() {
+  state.collapsedTracks = trackModel.pruneCollapsedTrackIds(
+    state.tracks,
+    state.collapsedTracks,
+  );
+}
+
+function persistCollapsedTracks() {
+  if (!state.project) return;
+  trackModel.persistCollapsedTrackIds(state.project.id, state.collapsedTracks);
+}
+
+function toggleTrackCollapsed(trackId) {
+  const result = trackModel.toggleTrackCollapse(
+    state.tracks,
+    state.collapsedTracks,
+    trackId,
+  );
+  if (!result) return;
+  state.collapsedTracks = result.collapsedTracks;
+  persistCollapsedTracks();
+
+  if (result.collapsed) {
+    // 折叠后：落在隐藏子轨上的选中片段与激活轨道收回到主轨
+    state.selectedIds = new Set(
+      [...state.selectedIds].filter((clipId) => {
+        const clipTrack = findTrackOfClip(clipId);
+        return !clipTrack || !result.hiddenTrackIds.has(clipTrack.id);
+      }),
+    );
+    if (state.selection && !findClip(state.selection)) {
+      state.selection = state.selectedIds.size ? [...state.selectedIds][0] : null;
     }
-
-    const remix = group[0].remix;
-    const expanded = keyword ? true : !state.collapsedAssets.has(asset.id);
-    const stems = expanded ? `
-      <div class="asset-stems">
-        ${remix.stems.map((stem) => {
-          const label = stem.label || stem.name;
-          const stemSelected = state.selectedAssetId === stem.asset_id ? " selected" : "";
-          const matched = keyword && String(label).toLowerCase().includes(keyword) ? " matched" : "";
-          const color = STEM_DOT_COLORS[stem.stem] || "var(--muted-2)";
-          return `
-            <div class="asset-stem${stemSelected}${matched}" draggable="true" data-id="${stem.asset_id}" title="${escapeHtml(stem.name)} · 双击插入，或拖到轨道">
-              <span class="stem-dot" style="--stem-color:${color}"></span>
-              <span class="stem-name">${highlightMatch(label, keyword)}</span>
-              <span class="stem-gain">${Math.round((remix.gains[stem.stem] ?? 1) * 100)}%</span>
-            </div>
-          `;
-        }).join("")}
-      </div>
-    ` : "";
-    return `
-      <div class="asset-group-block">
-        <div class="asset-item grouped${selected}" draggable="true" data-id="${asset.id}" title="${escapeHtml(asset.name)} · ${formatDuration(asset.duration)} · 双击插入，或拖到轨道">
-          <span class="asset-ext ${extClass}">${escapeHtml(ext)}</span>
-          <div class="asset-main">
-            <div class="asset-name-row">
-              <span class="asset-name">${nameHtml}</span>
-              <span class="asset-tag">再平衡</span>
-            </div>
-            <div class="asset-meta">${meta} · ${remix.stems.length} 个分轨</div>
-          </div>
-          <div class="asset-tail">
-            <span class="asset-dur">${formatDuration(asset.duration)}</span>
-            <button class="asset-expand${expanded ? " open" : ""}" data-expand="${asset.id}" title="${expanded ? "收起分轨" : "展开分轨"}">${expanded ? "▾" : "▸"}</button>
-          </div>
-        </div>
-        ${stems}
-      </div>
-    `;
-  }).join("");
-
-  const scrollTop = list.scrollTop;
-  list.innerHTML = html;
-  list.scrollTop = scrollTop;
+    const active = state.tracks[state.activeTrackIndex];
+    if (active && result.hiddenTrackIds.has(active.id)) {
+      state.activeTrackIndex = state.tracks.indexOf(result.track);
+    }
+    renderInspector();
+  }
+  renderTrackHeaders();
+  timeline.layout();
+  draw();
+  setStatus(
+    result.collapsed
+      ? `已折叠「${result.track.name}」的 ${result.descendantCount} 条子轨`
+      : `已展开「${result.track.name}」的子轨`,
+  );
 }
 
 function renderTrackHeaders() {
   const wrap = $("trackHeaders");
-  const soloMode = state.tracks.some((track) => track.solo);
-  const trackIds = new Set(state.tracks.map((track) => track.id));
-  const lanes = (state.lyrics && Array.isArray(state.lyrics.lanes)) ? state.lyrics.lanes : [];
-  const displayLanes = lanes.length ? lanes : [newLyricLane("歌词", "original")];
-  const laneCount = displayLanes.length;
-
-  // 歌词轨和音频轨共用一套轨道头样式、编号与操作
-  const lyricRows = displayLanes.map((lane, laneIndex) => {
-    const active = laneIndex === state.activeLyricLane;
-    const color = LYRIC_TRACK_COLORS[lane.kind] || LYRIC_TRACK_COLORS.custom;
-    const kindLabel = LYRIC_LANE_KIND_NAMES[lane.kind] || "歌词";
-    return `
-    <div class="track-header lyric-track ${active ? "active" : ""}"
-         data-lyric-lane="${laneIndex}"
-         style="--track-color: ${color}">
-      <div class="th-head">
-        <span class="th-index">${String(laneIndex + 1).padStart(2, "0")}</span>
-        <span class="th-name" title="单击重命名">${escapeHtml(lane.name || "歌词")}</span>
-        <button class="th-eq" data-lyric-head-act="open" title="编辑歌词">词</button>
-      </div>
-      <div class="th-controls">
-        <button class="th-btn" data-lyric-head-act="up" title="上移歌词轨" ${laneIndex === 0 ? "disabled" : ""}>↑</button>
-        <button class="th-btn" data-lyric-head-act="down" title="下移歌词轨" ${laneIndex === laneCount - 1 ? "disabled" : ""}>↓</button>
-        <span class="th-kind">${escapeHtml(kindLabel)}</span>
-      </div>
-      <div class="th-meta">${(lane.lines || []).length} 句 · 歌词轨（不发声）</div>
-    </div>
-    `;
-  }).join("");
-
-  const rows = state.tracks.map((track, index) => {
-    const isChild = Boolean(track.parent_id && trackIds.has(track.parent_id));
-    const classes = [
-      "track-header",
-      isChild ? "child" : "",
-      index === state.activeTrackIndex ? "active" : "",
-      track.muted ? "muted" : "",
-      track.solo ? "soloed" : "",
-      soloMode && !track.solo ? "inactive" : "",
-    ].filter(Boolean).join(" ");
-    return `
-    <div class="${classes}" data-track="${track.id}" style="--track-color: ${TRACK_COLORS[index % TRACK_COLORS.length]}">
-      <div class="th-head">
-        <span class="th-index">${isChild ? "↳" : String(laneCount + index + 1).padStart(2, "0")}</span>
-        <span class="th-name" title="单击重命名">${escapeHtml(track.name)}</span>
-        <button class="th-eq" data-act="eq" title="轨道均衡">e</button>
-      </div>
-      <div class="th-controls">
-        <button class="th-btn ${track.muted ? "on" : ""}" data-act="mute" title="${track.muted ? "取消静音" : "静音"}">M</button>
-        <button class="th-btn ${track.solo ? "on" : ""}" data-act="solo" title="${track.solo ? "取消独奏" : "独奏"}">S</button>
-        <input class="th-vol" type="range" min="0" max="${AUDIO_SPEC.track_volume_range[1]}" step="0.01" value="${track.volume}" data-act="volume" title="音量">
-        <span class="th-vol-val" title="单击输入音量（0-${Math.round(AUDIO_SPEC.track_volume_range[1] * 100)}%）"><span class="vol-num">${Math.round((track.volume ?? 1) * 100)}</span><span class="vol-pct">%</span></span>
-      </div>
-      <div class="th-meta">${track.clips.length} 个片段</div>
-    </div>
-    `;
-  }).join("");
-
   // 轨道头必须写进持久的内层容器：纵向滚动是靠给 #trackHeadersInner 做 translateY 同步的，
   // 如果每次重建都把它一起替换掉，滚动后轨道名就会和波形错位、也再拖不动。
   let inner = $("trackHeadersInner");
@@ -1352,15 +1158,14 @@ function renderTrackHeaders() {
     inner.id = "trackHeadersInner";
     wrap.replaceChildren(inner);
   }
-  inner.innerHTML = `
-    <div class="headers-spacer"></div>
-    ${lyricRows}
-    ${rows}
-  `;
+  inner.innerHTML = renderTrackHeadersContent({
+    state,
+    escapeHtml,
+    lyricKindNames: LYRIC_LANE_KIND_NAMES,
+  });
   timeline.syncHeaders();
   updateLyricsPreview();
 }
-
 function isVocalStemClip(clip) {
   if (!clip) return false;
   const asset = state.assetMap.get(clip.asset_id);
@@ -1369,40 +1174,49 @@ function isVocalStemClip(clip) {
   return text.includes("人声") || text.includes("vocal");
 }
 
-function vocalSplitControlsHtml() {
-  const running = vocalSplitTask
-    && ["queued", "running", "cancelling"].includes(vocalSplitTask.status);
+// 人声二级拆分可选的模型（UVR 提供的 Karaoke / RoFormer）
+function vocalSplitModels() {
   const uvrStatus = enginesStatus && enginesStatus.uvr;
-  const models = (uvrStatus && uvrStatus.vocal_split_models) || [
+  return (uvrStatus && uvrStatus.vocal_split_models) || [
     { id: "UVR_MDXNET_KARA_2.onnx", label: "MDX Karaoke 2 · 快（CPU）", cached: true },
     { id: "mel_band_roformer_karaoke_gabox.ckpt", label: "Gabox Roformer · 质量最好", cached: false },
     { id: "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt", label: "Viperx Roformer · 质量高", cached: false },
   ];
+}
+
+function vocalSplitControlsHtml() {
+  const running = vocalSplitTask
+    && ["queued", "running", "cancelling"].includes(vocalSplitTask.status);
+  const models = downloadedSeparationModels(vocalSplitModels());
   if (!models.some((model) => model.id === vocalSplitModelId)) {
-    vocalSplitModelId = models.length ? models[0].id : "";
+    vocalSplitModelId = (models[0] && models[0].id) || "";
   }
   const options = models.map((model) => `
     <option value="${escapeHtml(model.id)}" ${model.id === vocalSplitModelId ? "selected" : ""}>
-      ${escapeHtml(model.label)}${model.cached ? " · 已下载" : " · 首次下载"}
+      ${escapeHtml(model.label)}${model.reused_from ? " · 本机复用" : " · 已下载"}
     </option>
   `).join("");
   const selectedModel = models.find((model) => model.id === vocalSplitModelId) || models[0];
   const modelHint = (selectedModel && selectedModel.desc)
-    || "选好模型后，把「人声」拆成「主唱 / 和声」两个推子；未下载的模型首次会自动下载。";
+    || "把「人声」拆成「主唱 / 和声」两个推子。";
   const progress = Math.round(((vocalSplitTask && vocalSplitTask.progress) || 0) * 100);
   const stateText = vocalSplitTask ? (vocalSplitTask.message || "处理中…") : "";
   return `
     <div class="vocal-split-box">
       <div class="vocal-split-row">
-        <select id="vocalSplitModel" ${running ? "disabled" : ""}>${options}</select>
+        ${models.length
+          ? `<select id="vocalSplitModel" ${running ? "disabled" : ""}>${options}</select>`
+          : '<span class="remix-hint">暂无已下载的人声拆分模型</span>'}
         ${running
           ? '<button class="mini" id="btnCancelVocalSplit">取消</button>'
-          : '<button class="mini" id="btnSplitVocals">拆分人声</button>'}
+          : `<button class="mini" id="btnSplitVocals" ${models.length ? "" : "disabled"}>拆分人声</button>`}
       </div>
       ${running ? `
         <div class="progress-bar"><div class="progress-fill" style="width:${progress}%"></div></div>
         <div class="vocal-split-state">${escapeHtml(stateText)}</div>
-      ` : `<div class="remix-hint" id="vocalSplitHint">${escapeHtml(modelHint)}</div>`}
+      ` : models.length
+        ? `<div class="remix-hint" id="vocalSplitHint">${escapeHtml(modelHint)}</div>`
+        : '<div class="remix-hint"><a href="/tools" target="_blank" rel="noopener">去工具与模型页下载模型</a></div>'}
     </div>
   `;
 }
@@ -1792,24 +1606,13 @@ const FX_UNITS = {
   makeup: "×", ratio: ":1", frequency: "Hz", i: "LUFS", framelen: "ms",
   delay: "ms", intensity: "%", mix: "%",
 };
-const RACK_AUTO_DELAY = 650;
-
-let rackClipId = null;
-let rackAutoTimer = null;
-let rackAutoState = "idle";   // idle | pending | rendering | done | error
-let rackAppliedSig = "[]";
-let rackElapsed = 0;
-let rackError = "";
+const rackSession = new RackSession({
+  apply: (clipId, steps, revision, sessionId) => (
+    api.applyRack(clipId, steps, revision, sessionId)
+  ),
+});
 let rackPickerOpen = false;
 let rackDragId = null;
-
-function rackSignature(steps) {
-  return JSON.stringify((steps || []).map((step) => ({
-    o: step.operation,
-    p: step.params,
-    b: Boolean(step.bypass),
-  })));
-}
 
 function rackSteps() {
   return effectRack.map((step) => ({
@@ -1836,13 +1639,11 @@ function ensureRack() {
 // 机架跟着片段走：切片段就换一套，参数存在 clips.rack 里，刷新页面也在
 function bindRack(clip) {
   if (!clip) {
-    rackClipId = null;
+    rackSession.reset();
     effectRack.length = 0;
-    rackAppliedSig = "[]";
     return;
   }
-  if (rackClipId === clip.id) return;
-  rackClipId = clip.id;
+  if (rackSession.clipId === clip.id) return;
   effectRack.length = 0;
   for (const step of clip.rack || []) {
     const operation = operations.find((item) => item.id === step.operation);
@@ -1854,18 +1655,17 @@ function bindRack(clip) {
       bypass: Boolean(step.bypass),
     });
   }
-  rackAppliedSig = rackSignature(rackSteps());
-  rackAutoState = effectRack.length ? "done" : "idle";
-  rackElapsed = 0;
-  rackError = "";
+  rackSession.bind(clip.id, rackSignature(rackSteps()), effectRack.length > 0);
 }
 
 function rackStatusText() {
-  if (rackAutoState === "rendering") return "渲染中…";
-  if (rackAutoState === "pending") return "待应用…";
-  if (rackAutoState === "error") return `渲染失败：${rackError}`;
+  if (rackSession.state === "rendering") return "渲染中…";
+  if (rackSession.state === "pending") return "待应用…";
+  if (rackSession.state === "error") return `渲染失败：${rackSession.error}`;
   if (!effectRack.length) return "空机架 · 点右上角 ＋ 加效果";
-  if (rackAutoState === "done" && rackElapsed > 0) return `已自动应用 · ${rackElapsed.toFixed(1)}s`;
+  if (rackSession.state === "done" && rackSession.elapsed > 0) {
+    return `已自动应用 · ${rackSession.elapsed.toFixed(1)}s`;
+  }
   return "已自动应用";
 }
 
@@ -1873,51 +1673,47 @@ function updateRackStatus() {
   const status = $("rackStatus");
   if (!status) return;
   status.textContent = rackStatusText();
-  status.dataset.state = rackAutoState;
+  status.dataset.state = rackSession.state;
 }
 
 function markRackDirty() {
-  rackAutoState = "pending";
+  if (!rackSession.clipId) return;
+  // RackSession snapshots both the clip and the effect chain before debouncing.
+  rackSession.schedule(rackSession.clipId, rackSteps(), runRackApply);
   updateRackStatus();
-  clearTimeout(rackAutoTimer);
-  // 把片段和参数当场快照下来：防抖期间用户可能切到别的片段，
-  // 那时不能拿新片段的机架去渲染旧片段。
-  const clipId = rackClipId;
-  const steps = rackSteps();
-  rackAutoTimer = setTimeout(() => runRackApply(clipId, steps), RACK_AUTO_DELAY);
 }
 
-async function runRackApply(clipId = rackClipId, steps = rackSteps()) {
+async function runRackApply(clipId = rackSession.clipId, steps = rackSteps()) {
   const clip = findClip(clipId);
   if (!clip) return;
-  const sameClip = rackClipId === clipId;
-  if (rackSignature(steps) === rackAppliedSig && sameClip) {
-    rackAutoState = "done";
-    updateRackStatus();
+  const pending = rackSession.run(clipId, steps);
+  if (rackSession.clipId === clipId) updateRackStatus();
+  const outcome = await pending;
+  if (outcome.status === "ignored") return;
+  if (outcome.status === "unchanged") {
+    if (outcome.sameClip) updateRackStatus();
     return;
   }
-  if (sameClip) {
-    rackAutoState = "rendering";
-    updateRackStatus();
-  }
-  try {
-    const result = await api.applyRack(clip.id, steps);
-    applyRackResult(result);
-    if (sameClip) {
-      rackAppliedSig = rackSignature(result.clip.rack || []);
-      rackElapsed = Number(result.elapsed) || 0;
-      rackError = "";
-      rackAutoState = "done";
-      if (!steps.length) setStatus("已回退到原声", "ok");
+  if (outcome.status === "stale") {
+    if (outcome.sameClip) {
+      setStatus("机架已有更新的设置，已忽略过期渲染", "warn");
+      updateRackStatus();
     }
-  } catch (error) {
-    if (sameClip) {
-      rackAutoState = "error";
-      rackError = error.message;
-    }
-    setStatus(`效果渲染失败：${error.message}`, "error");
+    return;
   }
-  if (sameClip) {
+  if (outcome.status === "error") {
+    if (outcome.sameClip) updateRackStatus();
+    setStatus(`效果渲染失败：${outcome.error.message}`, "error");
+    return;
+  }
+  applyRackResult(outcome.result);
+  // 播放中应用效果：必须用新素材从当前位置重新起播，
+  // 否则旧声音会一直播到下次手动操作，听起来像"效果没生效"。
+  if (player.playing) {
+    await resumePlayback(state.playhead);
+  }
+  if (outcome.sameClip) {
+    if (!steps.length) setStatus("已回退到原声", "ok");
     updateRackStatus();
     const revert = $("btnRackRevert");
     if (revert) {
@@ -2059,7 +1855,7 @@ function renderProcessor() {
   const box = $("processor");
   const clip = findClip(state.selection);
   if (!clip) {
-    rackClipId = null;
+    rackSession.detach();
     box.innerHTML = '<div class="rack-blank standalone">在时间线上选中一个片段，这里会出现它的效果链。</div>';
     return;
   }
@@ -2082,7 +1878,7 @@ function renderProcessor() {
       <div class="rack-top">
         <div class="rack-top-text">
           <div class="rack-clip" title="${escapeHtml(clip.name)}">${escapeHtml(clip.name)}</div>
-          <div class="rack-status" id="rackStatus" data-state="${rackAutoState}">${escapeHtml(rackStatusText())}</div>
+          <div class="rack-status" id="rackStatus" data-state="${rackSession.state}">${escapeHtml(rackStatusText())}</div>
         </div>
         <div class="rack-top-actions">
           <button class="rack-icon" id="btnRackFav" title="把这条链存为预设">☆</button>
@@ -2273,7 +2069,7 @@ function renderProcessor() {
 
 function syncRackStatusTone() {
   const status = $("rackStatus");
-  if (status) status.dataset.state = rackAutoState;
+  if (status) status.dataset.state = rackSession.state;
 }
 
 // 多选时把当前链一次性套到所有选中的片段（显式批量，不走防抖）
@@ -2333,14 +2129,20 @@ function pollUtilityTask(taskId, label, onDone) {
 }
 
 async function runAiDenoise(clipId) {
+  const projectId = state.activeProjectId;
   setStatus("正在启动 AI 降噪…");
   try {
     const { task_id: taskId } = await api.aiDenoise(clipId);
     await pollUtilityTask(taskId, "AI 降噪", async () => {
+      if (state.activeProjectId !== projectId || !findClip(clipId)) {
+        setStatus("项目已切换，降噪结果已保存到原项目", "warn");
+        return;
+      }
       selectClip(clipId);
       await refreshAfterEdit();
       renderProcessor();
       renderInspector();
+      refreshAiPanel();
     });
   } catch (error) {
     setStatus(`AI 降噪失败：${error.message}`, "error");
@@ -2356,40 +2158,20 @@ function startMastering(clipId) {
 }
 
 async function runMusicAnalysis(clipId) {
+  const projectId = state.activeProjectId;
   setStatus("正在启动音乐分析…");
   try {
     const { task_id: taskId } = await api.analyzeMusic(clipId);
     await pollUtilityTask(taskId, "音乐分析", (result) => {
+      if (state.activeProjectId !== projectId || !findClip(clipId)) {
+        setStatus("项目已切换，分析结果未显示", "warn");
+        return;
+      }
       musicAnalysis = { clipId, data: result };
       renderAnalyzer();
     });
   } catch (error) {
     setStatus(`音乐分析失败：${error.message}`, "error");
-  }
-}
-
-async function transcribeSelectedLyrics() {
-  const clip = findClip(state.selection);
-  if (!clip) {
-    setStatus("先选中一个音频片段，再识别歌词", "warn");
-    return;
-  }
-  setStatus("正在启动歌词识别…");
-  try {
-    const { task_id: taskId } = await api.transcribeClip(clip.id, { model: "small" });
-    await pollUtilityTask(taskId, "歌词识别", async (result) => {
-      const lines = (result && result.lines) || [];
-      if (!lines.length) return;
-      const lane = activeLyricLane();
-      lane.lines = (lane.lines || []).concat(lines);
-      lane.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
-      renderLyricsLines();
-      draw();
-      await persistLyrics(true);
-      setStatus(`已写入 ${lines.length} 句歌词`, "ok");
-    });
-  } catch (error) {
-    setStatus(`歌词识别失败：${error.message}`, "error");
   }
 }
 
@@ -2697,7 +2479,7 @@ function showSpectralPanel(selection) {
   );
   const rect = canvas.getBoundingClientRect();
   const left = rect.left + timeline.timeToX(clip.start + selection.start);
-  const top = rect.top + RULER_H + timeline.lyricsHeight() + Math.max(0, trackIndex) * TRACK_H;
+  const top = rect.top + timeline.trackTopY(Math.max(0, trackIndex));
   panel.style.left = `${clamp(left, rect.left + 8, window.innerWidth - 300)}px`;
   panel.style.top = `${Math.max(48, top - 34)}px`;
   $("spectralInfo").textContent = (
@@ -2706,6 +2488,40 @@ function showSpectralPanel(selection) {
   );
   panel.classList.remove("hidden");
 }
+
+// 频谱修复面板也可以整体拖动，避免挡住选区
+(function initSpectralPanelDrag() {
+  const panel = $("spectralPanel");
+  if (!panel) return;
+  let dragState = null;
+  panel.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    if (event.target.closest("button, select, label")) return;
+    event.preventDefault();
+    const rect = panel.getBoundingClientRect();
+    dragState = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
+    panel.setPointerCapture(event.pointerId);
+    panel.classList.add("dragging");
+  });
+  panel.addEventListener("pointermove", (event) => {
+    if (!dragState) return;
+    const rect = panel.getBoundingClientRect();
+    panel.style.left = `${clamp(event.clientX - dragState.dx, 4, window.innerWidth - rect.width - 4)}px`;
+    panel.style.top = `${clamp(event.clientY - dragState.dy, 4, window.innerHeight - rect.height - 4)}px`;
+  });
+  const endDrag = (event) => {
+    if (!dragState) return;
+    dragState = null;
+    panel.classList.remove("dragging");
+    try {
+      panel.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+  };
+  panel.addEventListener("pointerup", endDrag);
+  panel.addEventListener("pointercancel", endDrag);
+})();
 
 async function applySpectralRepair() {
   const selection = state.spectralSelection;
@@ -2802,66 +2618,74 @@ async function ensureEngines(force = false) {
   return enginesPromise;
 }
 
-// 官方目录有上百个模型；打开分离面板时按需合并，避免每次检测环境都拉全量列表。
-function ensureFullCatalog(engineId) {
+// 官方目录有上百个模型；AI 首页也需要完整目录才能准确显示本机模型统计。
+// 后端目录结果已持久化缓存（stale-while-revalidate），这里只做一次性合并；
+// 手动“刷新目录”走 force 强制重读。
+function ensureFullCatalog(engineId, force = false) {
   if (engineId === "demucs") return;
   const entry = fullCatalogState[engineId];
-  if (!entry || entry.loaded || entry.loading) return;
+  if (!entry || entry.loading) return;
+  if (!force && (entry.loaded || entry.error)) return;
   if (!enginesStatus || !enginesStatus[engineId] || !enginesStatus[engineId].available) return;
   entry.loading = true;
-  api.getModelCatalog(engineId)
+  entry.error = "";
+  api.getModelCatalog(engineId, force)
     .then((data) => {
       const engine = enginesStatus && enginesStatus[engineId];
       if (!engine) return;
-      const current = engine.models || [];
-      const keyOf = (item) => String((item && item.id) || "")
-        .toLowerCase()
-        .replace(/\.(pth|ckpt|onnx|safetensors|bin)$/i, "");
-      const seen = new Set();
-      const merged = [];
-      // 内置推荐模型排在最前，官方目录里的其余模型追加在后面。
-      current.forEach((item) => {
-        if (!item || !item.id) return;
-        const key = keyOf(item);
-        if (seen.has(key)) return;
-        seen.add(key);
-        merged.push(item);
-      });
-      (data.models || []).forEach((item) => {
-        if (!item.id || item.supported === false) return;
-        const key = keyOf(item);
-        if (seen.has(key)) {
-          // 同一个模型的两种写法（内置 UVR-DeNoise-Lite / 官方 UVR-DeNoise-Lite.pth）：
-          // 只留内置那条，把官方目录的大小和缓存状态补过来
-          const hit = merged.find((entry) => keyOf(entry) === key);
-          if (hit) {
-            if (!hit.size) hit.size = Number(item.size || 0);
-            if (item.cached) hit.cached = true;
-          }
-          return;
-        }
-        seen.add(key);
-        merged.push({
-          id: item.id,
-          label: item.label || item.id,
-          desc: item.desc || "",
-          group: item.group || "更多模型",
-          cached: Boolean(item.cached),
-          reused_from: "",
-          stems: Array.isArray(item.stems) ? item.stems.length : 0,
-          size: Number(item.size || 0),
-        });
-      });
-      engine.models = merged;
+      mergeCatalogIntoEngine(engine, data);
       entry.loaded = true;
-      if (normalizeEngine(separationOptions.engine) === engineId) {
-        renderSeparatePanel();
-      }
     })
-    .catch(() => {})
+    .catch((error) => {
+      entry.error = error.message || "模型目录加载失败";
+    })
     .finally(() => {
       entry.loading = false;
+      if ($("separator").classList.contains("hidden")) return;
+      // 目录合并完刷新当前分类，首页和各处理页共用这份本机缓存状态。
+      if (!aiCategory) {
+        renderSeparatePanel();
+      } else if (isSeparationCategory(aiCategory)) {
+        if (normalizeEngine(separationOptions.engine) === engineId) renderSeparatePanel();
+      } else if (aiCategory === "vocals" || aiCategory === "denoise" || aiCategory === "dereverb") {
+        renderSeparatePanel();
+      }
     });
+}
+
+function reloadFullCatalog(engineId) {
+  const entry = fullCatalogState[engineId];
+  if (entry) {
+    entry.loaded = false;
+    entry.loading = false;
+  }
+  ensureFullCatalog(engineId, true);
+}
+
+// 分离面板模型列表的本地筛选：按名称 / 文件名 / 分类过滤，分类标题跟着显示匹配数
+function filterSepModels(keyword) {
+  const root = $("separator");
+  if (!root) return;
+  const needle = String(keyword || "").trim().toLowerCase();
+  let total = 0;
+  root.querySelectorAll(".sep-model-group").forEach((groupEl) => {
+    let visible = 0;
+    groupEl.querySelectorAll(".model-card").forEach((card) => {
+      const hit = !needle || (card.dataset.search || "").includes(needle);
+      card.classList.toggle("hidden", !hit);
+      if (hit) visible += 1;
+    });
+    groupEl.classList.toggle("hidden", visible === 0);
+    const title = groupEl.querySelector(".sep-model-group-title");
+    if (title) {
+      if (!title.dataset.base) title.dataset.base = title.textContent;
+      const base = title.dataset.base.replace(/\s*·\s*\d+$/, "");
+      title.textContent = needle ? `${base} · ${visible}` : title.dataset.base;
+    }
+    total += visible;
+  });
+  const empty = $("sepModelEmpty");
+  if (empty) empty.classList.toggle("hidden", !(needle && total === 0));
 }
 
 function updateEngineList() {
@@ -2941,8 +2765,8 @@ function updateEngineList() {
     stateEl.classList.toggle("ok", Boolean(pymss.available));
     stateEl.textContent = pymss.available ? (pymss.cuda ? "GPU 就绪" : "就绪") : "可选";
     pymssItem.querySelector(".engine-desc").textContent = pymss.available
-      ? `326 模型${pymss.version ? ` · ${pymss.version}` : ""}${pymss.cuda ? " · GPU" : " · CPU"}`
-      : (pymss.error || "326 个模型 · SOTA 合集");
+      ? `官方模型目录${pymss.version ? ` · ${pymss.version}` : ""}${pymss.cuda ? " · GPU" : " · CPU"}`
+      : (pymss.error || "官方模型目录 · SOTA 合集");
   }
 }
 
@@ -2986,75 +2810,15 @@ function updateTaskUI() {
   if (button) {
     const engineId = normalizeEngine(separationOptions.engine);
     const ready = enginesStatus && enginesStatus[engineId] && enginesStatus[engineId].available;
+    // AI 处理分类里的降噪 / 去混响沿用同一个任务按钮，文案跟着分类走
+    const idleLabel = aiCategory && !isSeparationCategory(aiCategory)
+      ? "开始处理"
+      : "分离并创建子轨";
     button.disabled = running || !ready || !separationOptions.model;
     button.textContent = running
-      ? (downloading ? `下载模型 ${progress}%…` : "分离中…")
-      : "开始分离";
+      ? (downloading ? `下载模型 ${progress}%…` : `${idleLabel === "开始处理" ? "处理" : "分离"}中…`)
+      : idleLabel;
   }
-}
-
-function separationModelTitle(model) {
-  const label = String((model && model.label) || (model && model.id) || "");
-  const head = label.split("·")[0].trim();
-  return head || label;
-}
-
-function separationModelSpec(model) {
-  const label = String((model && model.label) || "");
-  return label
-    .split("·")
-    .slice(1)
-    .map((part) => part.trim())
-    .filter(Boolean)
-    .join(" · ");
-}
-
-function separationModelGroups(engineId, models) {
-  if (engineId === "demucs") {
-    const buckets = [
-      ["推荐", models.filter((model) => model.id === "htdemucs" || model.id === "htdemucs_ft")],
-      ["多轨", models.filter((model) => model.id === "htdemucs_6s")],
-      ["更多模型", models.filter((model) => !["htdemucs", "htdemucs_ft", "htdemucs_6s"].includes(model.id))],
-    ];
-    return buckets
-      .filter(([, items]) => items.length)
-      .map(([title, items]) => ({ title, models: items }));
-  }
-  const preferred = [
-    "人声 / 伴奏",
-    "高精度 RoFormer",
-    "四轨 / 多轨",
-    "多轨 / 分乐器",
-    "修复 / 降噪",
-    "降噪 / 去混响",
-    "卡拉 OK / 主唱和声",
-    "卡拉 OK",
-    "人群 / 特殊",
-    "更多模型",
-  ];
-  const groups = new Map();
-  models.forEach((model) => {
-    const title = model.group || "人声 / 伴奏";
-    if (!groups.has(title)) groups.set(title, []);
-    groups.get(title).push(model);
-  });
-  return Array.from(groups.entries())
-    .sort(([a], [b]) => {
-      const indexA = preferred.includes(a) ? preferred.indexOf(a) : 99;
-      const indexB = preferred.includes(b) ? preferred.indexOf(b) : 99;
-      return indexA - indexB;
-    })
-    .map(([title, items]) => ({ title, models: items }));
-}
-
-function separationClipChoices() {
-  const items = [];
-  state.tracks.forEach((track) => {
-    track.clips.forEach((clip) => {
-      items.push({ clip, track });
-    });
-  });
-  return items;
 }
 
 function separationClipOptionHtml(clip, track) {
@@ -3073,23 +2837,1036 @@ function separationClipOptionHtml(clip, track) {
     </button>`;
 }
 
-function renderSeparateEmpty(box) {
-  const choices = separationClipChoices();
-  box.innerHTML = `
-    <div class="sep-empty">
-      <div class="sep-empty-mark"><i class="ui-icon icon-waves"></i></div>
-      <div class="sep-empty-title">先选择要分离的片段</div>
-      <p class="sep-empty-desc">分离作用于片段的原始素材。可以在时间线里点选，也可以从下面直接选一个。</p>
-      ${choices.length
-        ? `<div class="sep-clip-list">${choices.map(({ clip, track }) => separationClipOptionHtml(clip, track)).join("")}</div>`
-        : '<div class="empty">时间线里还没有音频，先从素材库拖一段进来。</div>'}
+// ---------------------------------------------------------------------------
+// AI 处理 · 分类面板
+// 分类首页 -> 每个分类的专用界面（选引擎 / 方式 / 模型）。
+// 处理列表只显示已下载模型；没有可用模型时，给出明确的模型管理入口。
+// ---------------------------------------------------------------------------
+
+const AI_CATEGORIES = [
+  {
+    id: "separate",
+    title: "人声 / 伴奏分离",
+    desc: "把歌曲分成独立的人声与伴奏轨道",
+    hint: "固定分轨输出 · 自动创建子轨",
+  },
+  {
+    id: "vocals",
+    title: "人声拆分",
+    desc: "主唱 / 和声 / 伴唱",
+    hint: "把已唱的人声再拆成两条推子",
+  },
+  {
+    id: "instrumental",
+    title: "伴奏拆分",
+    desc: "继续拆分鼓、贝斯、吉他等伴奏乐器",
+    hint: "多轨 / 分乐器模型",
+  },
+  {
+    id: "denoise",
+    title: "AI 降噪",
+    desc: "环境噪声、底噪、电流声",
+    hint: "DeepFilterNet 或降噪模型",
+  },
+  {
+    id: "dereverb",
+    title: "去混响",
+    desc: "空间残响、房间反射",
+    hint: "UVR / PyMSS 去混响模型",
+  },
+  {
+    id: "master",
+    title: "母带",
+    desc: "参考母带匹配 / 响度对齐",
+    hint: "Matchering 参考母带",
+  },
+  {
+    id: "lyrics",
+    title: "歌词识别",
+    desc: "人声转文字并自动对齐时间轴",
+    hint: "faster-whisper 本地识别",
+  },
+];
+
+// null 表示停留在分类首页
+let aiCategory = null;
+const aiCategoryState = {
+  vocals: { model: "", engine: "", engineChosen: false },
+  denoise: { engine: "", engineChosen: false },
+  dereverb: { engine: "", engineChosen: false },
+};
+let aiMasterMode = "reference";
+let aiLoudnessTarget = -14;
+
+function aiCategoryInfo(id) {
+  return AI_CATEGORIES.find((item) => item.id === id) || AI_CATEGORIES[0];
+}
+
+function isSeparationCategory(id) {
+  return id === "separate" || id === "instrumental";
+}
+
+// 引擎是否就绪 + 用 GPU 还是 CPU
+function aiEngineState(id) {
+  if (!enginesStatus) return { available: false, text: "检测中", gpu: false };
+  if (id === "deepfilter") {
+    const status = enginesStatus.denoise || {};
+    return {
+      available: Boolean(status.available),
+      text: status.available ? "就绪" : "未安装",
+      gpu: false,
+      error: status.error || "",
+    };
+  }
+  if (id === "matchering") {
+    const status = enginesStatus.mastering || {};
+    return {
+      available: Boolean(status.available),
+      text: status.available ? "就绪" : "未安装",
+      gpu: false,
+      error: status.error || "",
+    };
+  }
+  const status = enginesStatus[id] || {};
+  const gpu = id === "uvr" ? Boolean(status.cuda || status.onnx_cuda) : Boolean(status.cuda);
+  return {
+    available: Boolean(status.available),
+    text: status.available ? (gpu ? "GPU" : "CPU") : "不可用",
+    gpu,
+    error: status.error || "",
+  };
+}
+
+function aiEngineLabel(id) {
+  if (id === "deepfilter") return "DeepFilterNet";
+  if (id === "matchering") return "Matchering";
+  if (id === "uvr") return "UVR / MDX";
+  if (id === "pymss") return "PyMSS";
+  return "Demucs";
+}
+
+function aiModelCatalogSummary(id) {
+  const engine = enginesStatus && enginesStatus[id];
+  if (!engine) return "模型状态未知";
+  const models = (engine.models || []).filter((model) => model && model.id && model.supported !== false);
+  const cached = downloadedSeparationModels(models).length;
+  const catalog = fullCatalogState[id];
+  if (id === "demucs" || (catalog && catalog.loaded)) {
+    return `${cached} / ${models.length} 个已下载`;
+  }
+  if (catalog && catalog.loading) return "正在统计本机模型…";
+  if (catalog && catalog.error) return `目录读取失败 · ${cached} 个已知模型`;
+  return `${cached} 个已知模型已下载`;
+}
+
+// 模型归到哪个分类：分组 + 模型名一起判断（去混响 / 降噪 / 人声拆分 / 分离）
+function aiModelMatches(category, model) {
+  return modelCategory(model) === category;
+}
+
+// 分类下可用的模型（已下载的排前面）
+function aiCategoryModels(category, engineId) {
+  const out = [];
+  const modelGroup = isSeparationCategory(category) ? "separate" : category;
+  const engines = engineId
+    ? [engineId]
+    : modelGroup === "separate" ? ["demucs", "uvr", "pymss"] : ["uvr", "pymss"];
+  engines.forEach((id) => {
+    const engine = enginesStatus && enginesStatus[id];
+    if (!engine || !engine.available) return;
+    (engine.models || []).forEach((model) => {
+      if (!model || !model.id || model.supported === false) return;
+      const classification = modelCategory(model);
+      if (
+        !aiModelMatches(modelGroup, model)
+        && !(isSeparationCategory(category) && classification === "other")
+      ) return;
+      if (out.some((item) => item.id === model.id && item.engine === id)) return;
+      out.push({ ...model, engine: id });
+    });
+  });
+  const filtered = isSeparationCategory(category)
+    ? modelsForSeparationCategory(out, category)
+    : out;
+  filtered.sort((a, b) => Number(Boolean(b.cached || b.reused_from))
+    - Number(Boolean(a.cached || a.reused_from)));
+  return filtered;
+}
+
+function aiCatalogPending(engineIds) {
+  return engineIds.some((id) => {
+    if (!enginesStatus || !enginesStatus[id] || !enginesStatus[id].available || id === "demucs") return false;
+    const entry = fullCatalogState[id];
+    return Boolean(entry && !entry.loaded && !entry.error);
+  });
+}
+
+function aiCatalogFailed(engineIds) {
+  return engineIds.some((id) => Boolean(fullCatalogState[id] && fullCatalogState[id].error));
+}
+
+function aiCategoryStatus(categoryId) {
+  if (!enginesStatus) return { text: "正在检测…", ok: false };
+  if (isSeparationCategory(categoryId)) {
+    if (aiCatalogPending(["uvr", "pymss"])) return { text: "正在统计本机模型", ok: true };
+    const models = aiCategoryModels(categoryId);
+    const ready = new Set(models
+      .filter((model) => enginesStatus[model.engine] && enginesStatus[model.engine].available)
+      .map((model) => model.engine));
+    const cached = downloadedSeparationModels(models).length;
+    if (aiCatalogFailed(["uvr", "pymss"])) {
+      return { text: cached ? `${cached} 个已知模型 · 目录读取失败` : "模型目录读取失败", ok: cached > 0 };
+    }
+    if (!ready.size) {
+      return { text: models.length ? "需要安装引擎" : "暂无兼容模型", ok: false };
+    }
+    return cached
+      ? { text: `${ready.size} 个引擎 · ${cached} 个已下载模型`, ok: true }
+      : { text: "暂无已下载模型", ok: false };
+  }
+  if (categoryId === "vocals") {
+    const ready = ["uvr", "pymss"].filter((id) => enginesStatus[id] && enginesStatus[id].available);
+    if (!ready.length) return { text: "需要安装 UVR 或 PyMSS", ok: false };
+    if (aiCatalogPending(["uvr", "pymss"])) return { text: "正在统计本机模型", ok: true };
+    const models = vocalModelsFromEngines(enginesStatus, vocalSplitModels());
+    const cached = downloadedSeparationModels(models).length;
+    if (aiCatalogFailed(["uvr", "pymss"])) {
+      return { text: cached ? `${cached} 个已知模型 · 目录读取失败` : "模型目录读取失败", ok: cached > 0 };
+    }
+    return cached
+      ? { text: `已下载 ${cached} 个模型`, ok: true }
+      : { text: "暂无已下载模型", ok: false };
+  }
+  if (categoryId === "denoise") {
+    if (aiCatalogPending(["uvr", "pymss"])) {
+      return { text: aiEngineState("deepfilter").available ? "DeepFilterNet 就绪 · 正在统计模型" : "正在统计本机模型", ok: true };
+    }
+    const cached = downloadedSeparationModels(aiCategoryModels("denoise")).length;
+    if (aiCatalogFailed(["uvr", "pymss"]) && !aiEngineState("deepfilter").available) {
+      return { text: cached ? `${cached} 个已知模型 · 目录读取失败` : "模型目录读取失败", ok: cached > 0 };
+    }
+    if (aiEngineState("deepfilter").available) {
+      return { text: `DeepFilterNet 就绪 · ${cached} 个模型已下载`, ok: true };
+    }
+    return cached
+      ? { text: `已下载 ${cached} 个降噪模型`, ok: true }
+      : { text: "暂无已下载模型", ok: false };
+  }
+  if (categoryId === "dereverb") {
+    if (aiCatalogPending(["uvr", "pymss"])) return { text: "正在统计本机模型", ok: true };
+    const cached = downloadedSeparationModels(aiCategoryModels("dereverb")).length;
+    if (aiCatalogFailed(["uvr", "pymss"])) {
+      return { text: cached ? `${cached} 个已知模型 · 目录读取失败` : "模型目录读取失败", ok: cached > 0 };
+    }
+    return cached
+      ? { text: `已下载 ${cached} 个去混响模型`, ok: true }
+      : { text: "暂无已下载模型", ok: false };
+  }
+  if (categoryId === "master") {
+    return aiEngineState("matchering").available
+      ? { text: "Matchering 就绪", ok: true }
+      : { text: "需要安装母带工具", ok: false };
+  }
+  if (categoryId === "lyrics") {
+    const status = (enginesStatus && enginesStatus.transcribe) || {};
+    return status.available
+      ? { text: "faster-whisper 就绪", ok: true }
+      : { text: "需要安装识别工具", ok: false };
+  }
+  return { text: "", ok: false };
+}
+
+function aiBackHtml(title) {
+  return `
+    <div class="ai-back">
+      <button type="button" class="mini" data-ai-back>← 分类</button>
+      <span class="ai-back-title">${escapeHtml(title)}</span>
+      <a class="sep-link" href="/tools" target="_blank" rel="noopener">工具与模型</a>
     </div>`;
+}
+
+function bindAiBack(box) {
+  const back = box.querySelector("[data-ai-back]");
+  if (back) {
+    back.addEventListener("click", () => {
+      aiCategory = null;
+      renderSeparatePanel();
+    });
+  }
+}
+
+// 任务进展时刷新 AI 处理界面（停在分类首页时不打扰）
+function refreshAiPanel() {
+  const box = $("separator");
+  if (!box || box.classList.contains("hidden") || !aiCategory) return;
+  renderSeparatePanel();
+}
+
+// 当前处理对象（片段）的上下文条
+function aiClipContextHtml(clip) {
+  const asset = state.assetMap.get(clip.asset_id);
+  const track = findTrackOfClip(clip.id);
+  const trackIndex = track ? state.tracks.indexOf(track) : 0;
+  const color = TRACK_COLORS[((trackIndex % TRACK_COLORS.length) + TRACK_COLORS.length) % TRACK_COLORS.length];
+  const length = Math.max(0, (clip.src_out || 0) - (clip.src_in || 0));
+  return `
+    <div class="sep-context">
+      <span class="sep-context-dot" style="--track-color:${color}"></span>
+      <span class="sep-context-main">
+        <span class="sep-context-name">${escapeHtml(clip.name || (asset && asset.name) || "未命名片段")}</span>
+        <span class="sep-context-meta">${escapeHtml(track ? track.name : "未知轨道")} · ${formatDuration(length)} · 原始素材不会被覆盖</span>
+      </span>
+      <button type="button" id="btnAiChangeClip" class="mini">更换</button>
+    </div>
+    ${separationShowPicker
+      ? `<div class="sep-clip-list sep-clip-list-inline">
+          ${separationClipChoices(state.tracks).map(({ clip: item, track: itemTrack }) => separationClipOptionHtml(item, itemTrack)).join("")}
+        </div>`
+      : ""}`;
+}
+
+function bindAiClipContext(box) {
+  const change = $("btnAiChangeClip");
+  if (change) {
+    change.addEventListener("click", () => {
+      separationShowPicker = !separationShowPicker;
+      renderSeparatePanel();
+    });
+  }
   box.querySelectorAll("[data-sep-clip]").forEach((element) => {
     element.addEventListener("click", () => {
       selectClip(element.dataset.sepClip);
       separationShowPicker = false;
       renderInspector();
       draw();
+      renderSeparatePanel();
+    });
+  });
+}
+
+// 引擎选择卡（带就绪状态）
+function aiEngineCard(id, active) {
+  const status = aiEngineState(id);
+  const baseDesc = {
+    deepfilter: "内置 AI 降噪 · 无需模型",
+    matchering: "参考音频母带匹配",
+    uvr: "MDX · RoFormer · 模型最全",
+    pymss: "PyMSS 官方模型目录 · SOTA 合集",
+    demucs: "四轨 · 鼓/贝斯/人声/其他",
+  }[id] || "";
+  const desc = ["uvr", "pymss", "demucs"].includes(id)
+    ? `${baseDesc} · ${aiModelCatalogSummary(id)}`
+    : baseDesc;
+  return `
+    <button type="button" class="sep-engine ${active ? "active" : ""} ${status.available ? "" : "is-off"}"
+      data-ai-engine="${id}" title="${escapeHtml(status.available ? desc : (status.error || desc))}">
+      <span class="sep-engine-top">
+        <span class="sep-engine-name">${escapeHtml(aiEngineLabel(id))}</span>
+        <span class="sep-pill ${status.available ? "ok" : "off"}">${escapeHtml(status.text)}</span>
+      </span>
+      <span class="sep-engine-desc">${escapeHtml(desc)}</span>
+    </button>`;
+}
+
+// 模型行：只显示已下载 / 未下载；未下载给跳转工具页的下载入口
+function aiModelRowHtml(model, selected, running) {
+  const cached = Boolean(model.cached || model.reused_from);
+  const spec = separationModelSpec(model) || model.id;
+  const size = model.size ? formatBytes(model.size) : "";
+  return `
+    <div class="ai-model-row ${selected ? "active" : ""} ${cached ? "is-cached" : ""}">
+      <button type="button" class="ai-model-pick" data-ai-model="${escapeHtml(model.id)}"
+        data-ai-model-engine="${escapeHtml(model.engine)}" ${running ? "disabled" : ""}
+        title="${escapeHtml(model.desc || model.label || model.id)}">
+        <span class="ai-model-main">
+          <span class="ai-model-name">${escapeHtml(separationModelTitle(model))}</span>
+          <span class="ai-model-meta">${escapeHtml([aiEngineLabel(model.engine), spec, size].filter(Boolean).join(" · "))}</span>
+        </span>
+        <span class="model-badge ok">${model.reused_from ? "本机复用" : "已下载"}</span>
+      </button>
+    </div>`;
+}
+
+// 分类首页
+function renderAiHome(box) {
+  if (enginesStatus) {
+    ensureFullCatalog("uvr");
+    ensureFullCatalog("pymss");
+  }
+  const cards = AI_CATEGORIES.map((category) => {
+    const status = aiCategoryStatus(category.id);
+    return `
+      <button type="button" class="ai-cat" data-ai-cat="${category.id}">
+        <span class="ai-cat-top">
+          <span class="ai-cat-title">${escapeHtml(category.title)}</span>
+          <span class="sep-pill ${status.ok ? "ok" : "off"}">${escapeHtml(status.text)}</span>
+        </span>
+        <span class="ai-cat-desc">${escapeHtml(category.desc)}</span>
+        <span class="ai-cat-hint">${escapeHtml(category.hint)}</span>
+      </button>`;
+  }).join("");
+  const clip = findClip(state.selection);
+  box.innerHTML = `
+    <div class="ai-home">
+      <div class="ai-home-head">
+        <div class="ai-home-title">AI 处理</div>
+        <p class="ai-home-desc">先选处理类型，再选择已下载模型；需要更多模型时可前往工具页下载。</p>
+      </div>
+      <div class="ai-cat-grid">${cards}</div>
+      <div class="ai-home-foot">${clip
+        ? `当前片段：<b>${escapeHtml(clip.name || "未命名片段")}</b>，进入分类后可直接开始。`
+        : "先在时间线上选中一个音频片段，处理只读取原始素材并生成新文件。"}</div>
+    </div>`;
+  box.querySelectorAll("[data-ai-cat]").forEach((element) => {
+    element.addEventListener("click", () => {
+      aiCategory = element.dataset.aiCat;
+      renderSeparatePanel();
+      if (!enginesStatus) {
+        ensureEngines()
+          .then(() => {
+            updateEngineList();
+            if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
+          })
+          .catch(() => {});
+      }
+    });
+  });
+  if (!enginesStatus) {
+    ensureEngines()
+      .then(() => {
+        updateEngineList();
+        if (!$("separator").classList.contains("hidden") && !aiCategory) renderSeparatePanel();
+      })
+      .catch(() => {});
+  }
+}
+
+// 分类子界面调度
+function renderAiTool(box, categoryId) {
+  const category = aiCategoryInfo(categoryId);
+  const clip = findClip(state.selection);
+  if (!enginesStatus) {
+    box.innerHTML = `${aiBackHtml(category.title)}
+      <div class="sep-loading"><span class="sep-spinner"></span>正在检测处理引擎…</div>`;
+    bindAiBack(box);
+    ensureEngines()
+      .then(() => {
+        updateEngineList();
+        if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
+      })
+      .catch((error) => {
+        box.innerHTML = `${aiBackHtml(category.title)}
+          <div class="empty">检测失败：${escapeHtml(error.message)}</div>`;
+        bindAiBack(box);
+      });
+    return;
+  }
+  if (!clip) {
+    renderSeparateEmpty(box, categoryId);
+    return;
+  }
+  if (categoryId === "master") renderAiMaster(box, clip, category);
+  else if (categoryId === "vocals") renderAiVocals(box, clip, category);
+  else if (categoryId === "lyrics") renderAiLyrics(box, clip, category);
+  else renderAiModelTool(box, clip, category);
+}
+
+// 歌词识别（faster-whisper）：选中片段 → 逐句转写到当前歌词轨
+const lyricsToolState = {
+  model: "small",
+  language: "auto",
+  running: false,
+  lastCount: 0,
+  lastClipId: "",
+};
+
+function renderAiLyrics(box, clip, category) {
+  const status = (enginesStatus && enginesStatus.transcribe) || {};
+  const available = Boolean(status.available);
+  const running = lyricsToolState.running;
+  const lane = activeLyricLane();
+  const models = [
+    ["base", "base · 最快"],
+    ["small", "small · 均衡"],
+    ["medium", "medium · 更准"],
+    ["large-v3", "large-v3 · 最准"],
+  ];
+  const languages = [
+    ["auto", "自动检测"],
+    ["zh", "中文"],
+    ["en", "English"],
+    ["ja", "日本語"],
+  ];
+  box.innerHTML = `
+    ${aiBackHtml(category.title)}
+    ${aiClipContextHtml(clip)}
+    <div class="sep-section">
+      <div class="sep-section-head"><span>处理引擎</span></div>
+      <div class="sep-engine-grid">
+        <div class="sep-engine ${available ? "active" : "is-off"}" title="${escapeHtml(status.error || "本地 faster-whisper 识别，不上传音频")}">
+          <span class="sep-engine-top">
+            <span class="sep-engine-name">faster-whisper</span>
+            <span class="sep-pill ${available ? "ok" : "off"}">${available ? "就绪" : "未安装"}</span>
+          </span>
+          <span class="sep-engine-desc">OpenAI Whisper · CTranslate2 本地推理</span>
+        </div>
+      </div>
+    </div>
+    <div class="sep-section sep-section-compact">
+      <div class="sep-inline">
+        <span class="sep-inline-label">模型</span>
+        <select id="aiLyricsModel" class="tempo-sig" ${running ? "disabled" : ""} title="模型越大越准，首次使用会在本地下载">
+          ${models.map(([id, label]) => `<option value="${id}" ${lyricsToolState.model === id ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+        <span class="sep-inline-label">语言</span>
+        <select id="aiLyricsLanguage" class="tempo-sig" ${running ? "disabled" : ""}>
+          ${languages.map(([id, label]) => `<option value="${id}" ${lyricsToolState.language === id ? "selected" : ""}>${label}</option>`).join("")}
+        </select>
+      </div>
+      <div class="ai-note">识别选中片段的人声，按句写出时间码并追加到当前歌词轨「${escapeHtml(lane.name || "歌词")}」；完成后可以回时间线拖动歌词块微调。</div>
+      ${lyricsToolState.lastCount && lyricsToolState.lastClipId === clip.id
+        ? `<div class="ai-note ok">上次识别：已写入 ${lyricsToolState.lastCount} 句歌词。</div>`
+        : ""}
+    </div>
+    <div class="sep-actions">
+      <button id="btnAiLyricsRun" class="primary sep-run" ${available && !running ? "" : "disabled"}>
+        ${running ? "识别中…" : available ? "开始识别歌词" : "faster-whisper 未安装"}
+      </button>
+      ${running ? '<span class="ai-note">后台识别中，可以继续编辑其他片段。</span>' : ""}
+      ${available ? "" : '<a class="sep-link" href="/tools" target="_blank" rel="noopener">去工具页安装</a>'}
+    </div>
+    ${available ? "" : `<div class="sep-engine-error">${escapeHtml(status.error || "faster-whisper 未就绪：先在工具页下载安装歌词识别工具")}</div>`}
+  `;
+  bindAiBack(box);
+  bindAiClipContext(box);
+  const modelSelect = $("aiLyricsModel");
+  if (modelSelect) {
+    modelSelect.addEventListener("change", () => {
+      lyricsToolState.model = modelSelect.value;
+    });
+  }
+  const langSelect = $("aiLyricsLanguage");
+  if (langSelect) {
+    langSelect.addEventListener("change", () => {
+      lyricsToolState.language = langSelect.value;
+    });
+  }
+  const runButton = $("btnAiLyricsRun");
+  if (runButton) runButton.addEventListener("click", () => runAiLyricsTranscription(clip.id));
+}
+
+async function runAiLyricsTranscription(clipId) {
+  if (lyricsToolState.running) return;
+  const clip = findClip(clipId);
+  if (!clip) {
+    setStatus("先选中一个音频片段，再识别歌词", "warn");
+    return;
+  }
+  const projectId = state.activeProjectId;
+  lyricsToolState.running = true;
+  refreshAiPanel();
+  setStatus("正在启动歌词识别…");
+  try {
+    const { task_id: taskId } = await api.transcribeClip(clipId, {
+      model: lyricsToolState.model || "small",
+      language: lyricsToolState.language === "auto" ? "" : lyricsToolState.language,
+    });
+    await pollUtilityTask(taskId, "歌词识别", async (result) => {
+      if (state.activeProjectId !== projectId || !findClip(clipId)) {
+        setStatus("项目已切换，歌词识别结果未写入", "warn");
+        return;
+      }
+      const lines = (result && result.lines) || [];
+      lyricsToolState.lastClipId = clipId;
+      lyricsToolState.lastCount = lines.length;
+      if (!lines.length) {
+        setStatus("歌词识别完成，但没有识别到人声歌词", "warn");
+        return;
+      }
+      const lane = activeLyricLane();
+      lane.lines = (lane.lines || []).concat(lines);
+      lane.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
+      if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+      draw();
+      await persistLyrics(true);
+      setStatus(`已写入 ${lines.length} 句歌词到「${lane.name || "歌词"}」`, "ok");
+    });
+  } catch (error) {
+    setStatus(`歌词识别失败：${error.message}`, "error");
+  } finally {
+    lyricsToolState.running = false;
+    refreshAiPanel();
+  }
+}
+
+// 引擎 + 处理方式 + 模型（降噪 / 去混响）
+function renderAiModelTool(box, clip, category) {
+  if (!aiCategoryState[category.id]) aiCategoryState[category.id] = { engine: "", engineChosen: false };
+  const local = aiCategoryState[category.id];
+  const isDenoise = category.id === "denoise";
+  const engineOptions = isDenoise ? ["deepfilter", "uvr", "pymss"] : ["uvr", "pymss"];
+  const cachedModelsFor = (id) => id === "deepfilter"
+    ? []
+    : downloadedSeparationModels(aiCategoryModels(category.id, id));
+  const savedEngineAvailable = engineOptions.includes(local.engine);
+  const savedEngineHasModels = savedEngineAvailable && cachedModelsFor(local.engine).length > 0;
+  const engineId = savedEngineAvailable && (local.engineChosen || savedEngineHasModels)
+    ? local.engine
+    : isDenoise && aiEngineState("deepfilter").available
+      ? "deepfilter"
+      : engineOptions.find((id) => aiEngineState(id).available && cachedModelsFor(id).length > 0)
+        || engineOptions.find((id) => aiEngineState(id).available)
+        || engineOptions[0];
+  local.engine = engineId;
+  const running = Boolean(separationTask
+    && ["queued", "running", "cancelling"].includes(separationTask.status));
+  const engineStatus = aiEngineState(engineId);
+  const mode = separationOptions.mode === "tracks" ? "tracks" : "remix";
+
+  // DeepFilterNet 走内置工具，不挑模型
+  if (engineId === "deepfilter") {
+    box.innerHTML = `
+      ${aiBackHtml(category.title)}
+      ${aiClipContextHtml(clip)}
+      <div class="sep-section">
+        <div class="sep-section-head"><span>处理引擎</span></div>
+        <div class="sep-engine-grid">
+          ${engineOptions.map((id) => aiEngineCard(id, id === engineId)).join("")}
+        </div>
+      </div>
+      <div class="sep-section sep-section-compact">
+        <div class="ai-note">DeepFilterNet 是内置神经网络降噪，处理整段片段，不需要选模型。</div>
+      </div>
+      <div class="sep-actions">
+        <button id="btnAiDeepfilter" class="primary sep-run" ${engineStatus.available ? "" : "disabled"}>
+          ${engineStatus.available ? "开始降噪" : "DeepFilterNet 未安装"}
+        </button>
+        <a class="sep-link" href="/tools" target="_blank" rel="noopener">下载 / 安装工具</a>
+      </div>
+      <p class="sep-footnote">结果会替换片段的原始声音，原素材保留，可随时回退。</p>`;
+    bindAiBack(box);
+    bindAiClipContext(box);
+    box.querySelectorAll("[data-ai-engine]").forEach((element) => {
+      element.addEventListener("click", () => {
+        local.engine = element.dataset.aiEngine;
+        local.engineChosen = true;
+        renderSeparatePanel();
+      });
+    });
+    const runButton = $("btnAiDeepfilter");
+    if (runButton) runButton.addEventListener("click", () => runAiDenoise(clip.id));
+    return;
+  }
+
+  ensureFullCatalog(engineId);
+  const allModels = aiCategoryModels(category.id, engineId);
+  const models = downloadedSeparationModels(allModels);
+  const selectedId = models.some((model) => model.id === local.model)
+    ? local.model
+    : (models[0] && models[0].id) || "";
+  local.model = selectedId;
+  const modelInfo = models.find((model) => model.id === selectedId) || null;
+  const modelCached = Boolean(modelInfo && (modelInfo.cached || modelInfo.reused_from));
+  const canRun = engineStatus.available && modelCached && !running;
+  const engineCuda = engineId === "uvr"
+    ? Boolean((enginesStatus.uvr || {}).cuda || (enginesStatus.uvr || {}).onnx_cuda)
+    : Boolean((enginesStatus.pymss || {}).cuda);
+  const device = engineCuda && separationOptions.device !== "cpu" ? "cuda" : "cpu";
+
+  // 让任务栏 / 轮询使用与当前界面一致的引擎与模型
+  separationOptions.engine = normalizeEngine(engineId);
+  if (modelInfo) {
+    separationOptions.modelByEngine[engineId] = modelInfo.id;
+    separationOptions.model = modelInfo.id;
+  }
+
+  box.innerHTML = `
+    ${aiBackHtml(category.title)}
+    ${aiClipContextHtml(clip)}
+
+    <div class="sep-section sep-section-compact">
+      <div class="sep-inline">
+        <span class="sep-inline-label">运算设备</span>
+        <div class="seg seg-sm">
+          <button type="button" class="seg-btn ${device === "cuda" ? "active" : ""}" data-ai-device="cuda" ${!engineCuda || running ? "disabled" : ""}>GPU</button>
+          <button type="button" class="seg-btn ${device === "cpu" ? "active" : ""}" data-ai-device="cpu" ${running ? "disabled" : ""}>CPU</button>
+        </div>
+        <span class="sep-inline-note">${engineCuda ? "CUDA 可用" : "未检测到 GPU 加速"}</span>
+      </div>
+    </div>
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>处理引擎</span></div>
+      <div class="sep-engine-grid">
+        ${engineOptions.map((id) => aiEngineCard(id, id === engineId)).join("")}
+      </div>
+    </div>
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>处理方式</span></div>
+      <div class="sep-mode-grid">
+        <button type="button" class="sep-mode ${mode === "remix" ? "active" : ""}" data-ai-mode="remix" ${running ? "disabled" : ""}>
+          <span class="sep-mode-title">原地再平衡</span>
+          <span class="sep-mode-desc">保持单片段，处理结果直接换到片段上</span>
+        </button>
+        <button type="button" class="sep-mode ${mode === "tracks" ? "active" : ""}" data-ai-mode="tracks" ${running ? "disabled" : ""}>
+          <span class="sep-mode-title">输出到新轨道</span>
+          <span class="sep-mode-desc">生成独立轨道，原片段保持不动</span>
+        </button>
+      </div>
+    </div>
+
+    <div class="sep-section">
+      <div class="sep-section-head">
+        <span>模型</span>
+        <a class="sep-link" href="/tools?manage=1" target="_blank" rel="noopener">下载 / 管理模型</a>
+      </div>
+      <div class="ai-model-list">
+        ${models.length
+          ? models.map((model) => aiModelRowHtml(model, model.id === selectedId, running)).join("")
+          : `<div class="empty">${fullCatalogState[engineId] && fullCatalogState[engineId].loading
+            ? "正在读取模型目录并统计本机模型…"
+            : "这个分类暂无已下载模型，请到工具与模型页下载后再回来处理。"}</div>`}
+      </div>
+      ${!models.length && !(fullCatalogState[engineId] && fullCatalogState[engineId].loading)
+        ? '<div class="sep-actions"><a class="primary sep-run" href="/tools" target="_blank" rel="noopener">去下载模型</a></div>'
+        : ""}
+    </div>
+
+    ${engineStatus.available ? "" : `<div class="sep-engine-error">${escapeHtml(engineStatus.error || "当前引擎未就绪，先到工具页安装")}</div>`}
+
+    <div class="sep-task ${separationTask ? "" : "hidden"}" id="taskBox">
+      <div class="sep-task-head">
+        <span id="taskStatus" class="sep-task-state">等待中</span>
+        <span id="taskPct" class="sep-task-pct">0%</span>
+      </div>
+      <div class="progress-bar"><div class="progress-fill" id="taskFill"></div></div>
+      <div class="task-message" id="taskMessage"></div>
+      <details class="sep-log">
+        <summary>运行日志</summary>
+        <pre class="command mini-command task-log" id="taskLog"></pre>
+      </details>
+    </div>
+
+    <div class="sep-actions">
+      <button id="btnSeparate" class="primary sep-run" ${canRun ? "" : "disabled"}>
+        ${running ? "处理中…" : modelInfo ? "开始处理" : "暂无已下载模型"}
+      </button>
+      ${running ? '<button id="btnCancelSeparate" class="danger-outline sep-cancel">取消任务</button>' : ""}
+    </div>
+    <p class="sep-footnote">${running
+      ? "任务在后台运行，可以继续编辑其他片段。"
+      : "只读取原始素材，结果生成新文件。"}</p>
+  `;
+
+  bindAiBack(box);
+  bindAiClipContext(box);
+  box.querySelectorAll("[data-ai-engine]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      local.engine = element.dataset.aiEngine;
+      local.engineChosen = true;
+      renderSeparatePanel();
+    });
+  });
+  box.querySelectorAll("[data-ai-mode]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      separationOptions.mode = element.dataset.aiMode === "tracks" ? "tracks" : "remix";
+      renderSeparatePanel();
+    });
+  });
+  box.querySelectorAll("[data-ai-model]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      local.model = element.dataset.aiModel;
+      renderSeparatePanel();
+    });
+  });
+  box.querySelectorAll("[data-ai-device]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      separationOptions.device = element.dataset.aiDevice === "cpu" ? "cpu" : "cuda";
+      renderSeparatePanel();
+    });
+  });
+  const runButton = $("btnSeparate");
+  if (runButton) {
+    runButton.addEventListener("click", () => {
+      if (!canRun) {
+        setStatus(
+          engineStatus.available
+            ? "模型还没下载，先到工具与模型页下载"
+            : "处理引擎未就绪，先到工具页安装",
+          "warn",
+        );
+        return;
+      }
+      startSeparation();
+    });
+  }
+  const cancelButton = $("btnCancelSeparate");
+  if (cancelButton) cancelButton.addEventListener("click", cancelSeparation);
+  if (separationTask) updateTaskUI();
+}
+
+// 人声拆分：主唱 / 和声
+function renderAiVocals(box, clip, category) {
+  if (!aiCategoryState.vocals) aiCategoryState.vocals = { model: "", engine: "", engineChosen: false };
+  const local = aiCategoryState.vocals;
+  // 主唱 / 和声 模型分布在 UVR 与 PyMSS 的「卡拉 OK / 主唱和声」目录里，按引擎分开选
+  const engineOptions = ["uvr", "pymss"].filter((id) => enginesStatus && enginesStatus[id]);
+  const downloadedVocalModels = downloadedSeparationModels(
+    vocalModelsFromEngines(enginesStatus, vocalSplitModels()),
+  );
+  const savedEngineAvailable = engineOptions.includes(local.engine);
+  const savedEngineHasModels = savedEngineAvailable
+    && downloadedVocalModels.some((model) => model.engine === local.engine);
+  const engineId = savedEngineAvailable && (local.engineChosen || savedEngineHasModels)
+    ? local.engine
+    : engineOptions.find((id) => aiEngineState(id).available
+      && downloadedVocalModels.some((model) => model.engine === id))
+      || engineOptions.find((id) => aiEngineState(id).available)
+      || engineOptions[0]
+      || "uvr";
+  local.engine = engineId;
+  ensureFullCatalog("uvr");
+  ensureFullCatalog("pymss");
+
+  const allModels = vocalModelsFromEngines(enginesStatus, vocalSplitModels())
+    .filter((model) => model.engine === engineId);
+  const models = downloadedSeparationModels(allModels);
+  if (!models.some((model) => model.id === local.model)) {
+    const first = models[0];
+    local.model = (first && first.id) || "";
+  }
+  const modelInfo = models.find((model) => model.id === local.model) || null;
+  const modelCached = Boolean(modelInfo);
+  const engineStatus = aiEngineState(engineId);
+  const running = Boolean(vocalSplitTask
+    && ["queued", "running", "cancelling"].includes(vocalSplitTask.status));
+  const progress = Math.round(((vocalSplitTask && vocalSplitTask.progress) || 0) * 100);
+  const remixStems = (clip.remix && Array.isArray(clip.remix.stems)) ? clip.remix.stems : [];
+  const hasSplit = remixStems.some((stem) => stem.stem === "lead" || stem.stem === "backing");
+  const canSplit = isVocalStemClip(clip)
+    || remixStems.some((stem) => stem.stem === "vocals" || /人声/.test(String(stem.label || "")));
+  const canRun = engineStatus.available && modelCached && canSplit && !running && !hasSplit;
+
+  box.innerHTML = `
+    ${aiBackHtml(category.title)}
+    ${aiClipContextHtml(clip)}
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>处理引擎</span></div>
+      <div class="sep-engine-grid">
+        ${engineOptions.map((id) => aiEngineCard(id, id === engineId)).join("")}
+      </div>
+    </div>
+
+    <div class="sep-section">
+      <div class="sep-section-head">
+        <span>模型</span>
+        <a class="sep-link" href="/tools?manage=1" target="_blank" rel="noopener">下载 / 管理模型</a>
+      </div>
+      <div class="ai-model-list">
+        ${models.length
+          ? models.map((model) => `
+          <div class="ai-model-row ${model.id === local.model ? "active" : ""} ${model.cached || model.reused_from ? "is-cached" : ""}">
+            <button type="button" class="ai-model-pick" data-ai-vocal-model="${escapeHtml(model.id)}" ${running ? "disabled" : ""}>
+              <span class="ai-model-main">
+                <span class="ai-model-name">${escapeHtml(separationModelTitle(model))}</span>
+                <span class="ai-model-meta">${escapeHtml(separationModelSpec(model) || model.group || "主唱 / 和声")}</span>
+              </span>
+              <span class="model-badge ok">${model.reused_from ? "本机复用" : "已下载"}</span>
+            </button>
+          </div>`).join("")
+          : `<div class="empty">${fullCatalogState[engineId] && fullCatalogState[engineId].loading
+            ? "正在读取模型目录并统计本机模型…"
+            : "暂无已下载的人声拆分模型，请到工具与模型页下载。"}</div>`}
+      </div>
+      ${!models.length && !(fullCatalogState[engineId] && fullCatalogState[engineId].loading)
+        ? '<div class="sep-actions"><a class="primary sep-run" href="/tools" target="_blank" rel="noopener">去下载模型</a></div>'
+        : ""}
+    </div>
+
+    ${hasSplit
+      ? '<div class="ai-note">这个片段已经是主唱 / 和声两条推子，去检查器里调节音量即可。</div>'
+      : (canSplit ? "" : '<div class="ai-note warn">这个片段不是人声轨：先用「分离」得到人声，再做人声拆分。</div>')}
+    ${engineStatus.available ? "" : `<div class="sep-engine-error">${escapeHtml(engineStatus.error || `${aiEngineLabel(engineId)} 未就绪，先到工具页安装`)}</div>`}
+
+    ${running ? `
+      <div class="sep-task">
+        <div class="sep-task-head">
+          <span class="sep-task-state">拆分中</span>
+          <span class="sep-task-pct">${progress}%</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" style="width:${progress}%"></div></div>
+        <div class="task-message">${escapeHtml((vocalSplitTask && vocalSplitTask.message) || "处理中…")}</div>
+      </div>` : ""}
+
+    <div class="sep-actions">
+      ${running
+        ? '<button id="btnAiVocalCancel" class="danger-outline sep-cancel">取消任务</button>'
+        : `<button id="btnAiVocalRun" class="primary sep-run" ${canRun ? "" : "disabled"}>拆分人声</button>`}
+    </div>
+    <p class="sep-footnote">拆分结果会并入这个片段的再平衡推子，变成「主唱 / 和声」两条。</p>
+  `;
+
+  bindAiBack(box);
+  bindAiClipContext(box);
+  box.querySelectorAll("[data-ai-engine]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      local.engine = element.dataset.aiEngine;
+      local.engineChosen = true;
+      renderSeparatePanel();
+    });
+  });
+  box.querySelectorAll("[data-ai-vocal-model]").forEach((element) => {
+    element.addEventListener("click", () => {
+      if (running) return;
+      local.model = element.dataset.aiVocalModel;
+      renderSeparatePanel();
+    });
+  });
+  const runButton = $("btnAiVocalRun");
+  if (runButton) {
+    runButton.addEventListener("click", () => {
+      if (!modelInfo) return;
+      vocalSplitModelId = modelInfo.id;
+      startVocalSplit(clip.id, modelInfo.id, engineId);
+      renderSeparatePanel();
+    });
+  }
+  const cancelButton = $("btnAiVocalCancel");
+  if (cancelButton) cancelButton.addEventListener("click", cancelVocalSplitTask);
+}
+
+// 母带：参考音频匹配 / 目标响度对齐
+function renderAiMaster(box, clip, category) {
+  const matchering = aiEngineState("matchering");
+  const mode = aiMasterMode === "loudness" ? "loudness" : "reference";
+  box.innerHTML = `
+    ${aiBackHtml(category.title)}
+    ${aiClipContextHtml(clip)}
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>处理引擎</span></div>
+      <div class="sep-engine-grid">
+        ${aiEngineCard("matchering", true)}
+      </div>
+    </div>
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>处理方式</span></div>
+      <div class="sep-mode-grid">
+        <button type="button" class="sep-mode ${mode === "reference" ? "active" : ""}" data-ai-master-mode="reference">
+          <span class="sep-mode-title">参考母带</span>
+          <span class="sep-mode-desc">选一首参考曲，对齐它的音色与动态</span>
+        </button>
+        <button type="button" class="sep-mode ${mode === "loudness" ? "active" : ""}" data-ai-master-mode="loudness">
+          <span class="sep-mode-title">响度对齐</span>
+          <span class="sep-mode-desc">只按目标 LUFS 调整整体电平</span>
+        </button>
+      </div>
+    </div>
+
+    ${mode === "reference" ? `
+      <div class="sep-section sep-section-compact">
+        <div class="ai-note">选择参考音频后，Matchering 会把当前片段匹配到参考曲的音色与响度。</div>
+        <div class="sep-actions">
+          <button id="btnAiMasterRef" class="primary sep-run" ${matchering.available ? "" : "disabled"}>
+            ${matchering.available ? "选择参考音频并开始" : "Matchering 未安装"}
+          </button>
+          <a class="sep-link" href="/tools" target="_blank" rel="noopener">下载 / 安装工具</a>
+        </div>
+      </div>` : `
+      <div class="sep-section sep-section-compact">
+        <div class="sep-inline">
+          <span class="sep-inline-label">目标响度</span>
+          <input id="aiMasterLufs" class="ai-number" type="number" min="-30" max="-5" step="0.5" value="${aiLoudnessTarget}">
+          <span class="sep-inline-note">LUFS（流媒体常用 -14 ~ -9）</span>
+        </div>
+        <div class="sep-actions">
+          <button id="btnAiLoudness" class="primary sep-run" ${matchering.available ? "" : "disabled"}>对齐响度</button>
+        </div>
+      </div>`}
+
+    ${matchering.available ? "" : `<div class="sep-engine-error">${escapeHtml(matchering.error || "Matchering 未就绪，先到工具页安装")}</div>`}
+  `;
+
+  bindAiBack(box);
+  bindAiClipContext(box);
+  box.querySelectorAll("[data-ai-master-mode]").forEach((element) => {
+    element.addEventListener("click", () => {
+      aiMasterMode = element.dataset.aiMasterMode;
+      renderSeparatePanel();
+    });
+  });
+  const refButton = $("btnAiMasterRef");
+  if (refButton) refButton.addEventListener("click", () => startMastering(clip.id));
+  const lufsInput = $("aiMasterLufs");
+  if (lufsInput) {
+    lufsInput.addEventListener("change", () => {
+      const value = Number(lufsInput.value);
+      if (!Number.isFinite(value)) return;
+      aiLoudnessTarget = clamp(value, -30, -5);
+      lufsInput.value = String(aiLoudnessTarget);
+    });
+  }
+  const loudnessButton = $("btnAiLoudness");
+  if (loudnessButton) {
+    loudnessButton.addEventListener("click", async () => {
+      const input = $("aiMasterLufs");
+      const target = Number(input ? input.value : aiLoudnessTarget);
+      if (!Number.isFinite(target) || target < -30 || target > -5) {
+        setStatus("目标响度需在 -30 到 -5 LUFS 之间", "warn");
+        return;
+      }
+      aiLoudnessTarget = target;
+      loudnessButton.disabled = true;
+      loudnessButton.textContent = "对齐中…";
+      try {
+        const result = await api.matchLoudness([clip.id], target);
+        await refreshAfterEdit();
+        const failed = result.failures.length;
+        setStatus(
+          failed
+            ? `响度对齐失败：${result.failures[0].error}`
+            : `已对齐到 ${target} LUFS`,
+          failed ? "error" : "ok",
+        );
+      } catch (error) {
+        setStatus(`响度对齐失败：${error.message}`, "error");
+      } finally {
+        if (!$("separator").classList.contains("hidden")) renderSeparatePanel();
+      }
+    });
+  }
+}
+
+function renderSeparateEmpty(box, categoryId = "separate") {
+  const category = aiCategoryInfo(categoryId);
+  const choices = separationClipChoices(state.tracks);
+  const withBack = true;
+  box.innerHTML = `
+    ${withBack ? aiBackHtml(category.title) : ""}
+    <div class="sep-empty">
+      <div class="sep-empty-mark"><i class="ui-icon icon-waves"></i></div>
+      <div class="sep-empty-title">先选择要处理的片段</div>
+      <p class="sep-empty-desc">${escapeHtml(category.title)}作用于片段的原始素材。可以在时间线里点选，也可以从下面直接选一个。</p>
+      ${choices.length
+        ? `<div class="sep-clip-list">${choices.map(({ clip, track }) => separationClipOptionHtml(clip, track)).join("")}</div>`
+        : '<div class="empty">时间线里还没有音频，先从素材库拖一段进来。</div>'}
+    </div>`;
+  bindAiBack(box);
+  box.querySelectorAll("[data-sep-clip]").forEach((element) => {
+    element.addEventListener("click", () => {
+      selectClip(element.dataset.sepClip);
+      separationShowPicker = false;
+      renderInspector();
+      draw();
+      renderSeparatePanel();
     });
   });
 }
@@ -3097,6 +3874,17 @@ function renderSeparateEmpty(box) {
 function renderSeparatePanel() {
   const box = $("separator");
   if (!box) return;
+  if (!aiCategory) {
+    renderAiHome(box);
+    return;
+  }
+  if (isSeparationCategory(aiCategory)) renderSeparationPanel(box);
+  else renderAiTool(box, aiCategory);
+}
+
+// 「分离」分类的专用界面（沿用原有分离流程）
+function renderSeparationPanel(box) {
+  const category = aiCategoryInfo(aiCategory || "separate");
   const clip = findClip(state.selection);
 
   // 上一个片段的分离结果不应继续挂在当前片段下面
@@ -3111,18 +3899,21 @@ function renderSeparatePanel() {
   }
 
   if (!clip) {
-    renderSeparateEmpty(box);
+    renderSeparateEmpty(box, aiCategory || "separate");
     return;
   }
   if (!enginesStatus) {
-    box.innerHTML = '<div class="sep-loading"><span class="sep-spinner"></span>正在检测分离引擎…</div>';
+    box.innerHTML = `${aiBackHtml(category.title)}
+      <div class="sep-loading"><span class="sep-spinner"></span>正在检测分离引擎…</div>`;
+    bindAiBack(box);
     ensureEngines()
       .then(() => {
         updateEngineList();
         renderSeparatePanel();
       })
       .catch((error) => {
-        box.innerHTML = `<div class="empty">检测失败：${escapeHtml(error.message)}</div>`;
+        box.innerHTML = `${aiBackHtml(category.title)}<div class="empty">检测失败：${escapeHtml(error.message)}</div>`;
+        bindAiBack(box);
       });
     return;
   }
@@ -3132,9 +3923,34 @@ function renderSeparatePanel() {
   const pymss = enginesStatus.pymss || {};
   const running = separationTask
     && ["queued", "running", "cancelling"].includes(separationTask.status);
-  const engineId = normalizeEngine(separationOptions.engine);
+  const engineIds = ["demucs", "uvr", "pymss"];
+  const compatibleEngineIds = engineIds.filter((id) => {
+    const availableEngine = enginesStatus[id];
+    return availableEngine
+      && modelsForSeparationCategory(availableEngine.models || [], aiCategory).length > 0;
+  });
+  const categoryEngineChosen = Boolean(separationOptions.categoryEngineChosen[aiCategory]);
+  let engineId = normalizeEngine(
+    separationOptions.categoryEngines[aiCategory] || separationOptions.engine,
+  );
+  const hasDownloadedCategoryModels = (id) => downloadedSeparationModels(
+    modelsForSeparationCategory(enginesStatus[id].models || [], aiCategory),
+  ).length > 0;
+  const downloadedEngineId = compatibleEngineIds.find(hasDownloadedCategoryModels);
+  if (
+    compatibleEngineIds.length
+    && (!compatibleEngineIds.includes(engineId)
+      || (!categoryEngineChosen && !hasDownloadedCategoryModels(engineId) && downloadedEngineId))
+  ) {
+    engineId = downloadedEngineId || compatibleEngineIds[0];
+  }
+  separationOptions.categoryEngines[aiCategory] = engineId;
+  separationOptions.engine = engineId;
   const engine = engineId === "uvr" ? uvr : engineId === "pymss" ? pymss : demucs;
-  const models = engine.models || [];
+  // 运行列表只暴露本机可用模型；未下载模型通过模型管理入口获取。
+  const compatibleModels = modelsForSeparationCategory(engine.models || [], aiCategory);
+  const models = downloadedSeparationModels(compatibleModels);
+  const catalogEntry = fullCatalogState[engineId];
   ensureFullCatalog(engineId);
 
   let modelId = separationOptions.modelByEngine[engineId];
@@ -3153,12 +3969,9 @@ function renderSeparatePanel() {
   const device = engineCuda && separationOptions.device !== "cpu" ? "cuda" : "cpu";
 
   const modelInfo = models.find((item) => item.id === modelId) || null;
-  const reusedFrom = (modelInfo && modelInfo.reused_from) || "";
-  const cacheHint = reusedFrom
-    ? `复用本地已有模型：${reusedFrom}`
-    : modelInfo && modelInfo.cached
-      ? "模型已缓存，不会重复下载。"
-      : "首次使用会下载模型，之后复用本地缓存。";
+  const cacheHint = modelInfo && modelInfo.reused_from
+    ? `复用本机已有模型：${modelInfo.reused_from}`
+    : "模型已下载，不会重复下载。";
   const extraHint = modelId === "htdemucs_ft"
     ? "进度条显示 4 个模型合并后的总进度。"
     : "";
@@ -3170,18 +3983,20 @@ function renderSeparatePanel() {
   const clipLength = Math.max(0, (clip.src_out || 0) - (clip.src_in || 0));
   const groups = separationModelGroups(engineId, models);
   const modelSpec = models.find((item) => item.id === modelId);
-  const stemCount = Number((modelSpec && modelSpec.stems) || 0)
-    || (engineId === "demucs" ? (modelId === "htdemucs_6s" ? 6 : 4) : 2);
+  const stemCount = modelSpec
+    ? separationOutputCount(modelSpec, engineId)
+    : 0;
 
   const engineCard = (id, info) => {
     const available = Boolean(info.available);
     const gpu = id === "uvr" ? Boolean(info.cuda || info.onnx_cuda) : Boolean(info.cuda);
     const stateText = !available ? "不可用" : gpu ? "GPU" : "CPU";
-    const desc = id === "uvr"
+    const baseDesc = id === "uvr"
       ? "MDX · RoFormer · 人声/伴奏"
       : id === "pymss"
-        ? "326 个模型 · SOTA 合集"
+        ? "PyMSS 官方模型目录 · SOTA 合集"
         : "四轨 · 鼓/贝斯/人声/其他";
+    const desc = `${baseDesc} · ${aiModelCatalogSummary(id)}`;
     const label = id === "uvr" ? "UVR / MDX" : id === "pymss" ? "PyMSS" : "Demucs";
     return `
       <button type="button" class="sep-engine ${engineId === id ? "active" : ""} ${available ? "" : "is-off"}"
@@ -3194,36 +4009,31 @@ function renderSeparatePanel() {
       </button>`;
   };
 
-  const modeCard = (mode, title, desc) => `
-    <button type="button" class="sep-mode ${separationOptions.mode === mode ? "active" : ""}"
-      data-mode="${mode}" ${running ? "disabled" : ""}>
-      <span class="sep-mode-title">${title}</span>
-      <span class="sep-mode-desc">${desc}</span>
-    </button>`;
-
-  const modelCard = (model) => {
+  const modelCard = (model, group) => {
     const active = model.id === modelId;
-    const badge = model.cached
-      ? `<span class="model-badge ${model.reused_from ? "reuse" : "ok"}">${model.reused_from ? "复用本地" : "已缓存"}</span>`
-      : '<span class="model-badge warn">首次下载</span>';
+    const badge = `<span class="model-badge ${model.reused_from ? "reuse" : "ok"}">${model.reused_from ? "本机复用" : "已下载"}</span>`;
+    const subgroup = group && group.subgroups ? group.subgroups.get(model) : "";
+    const metaText = separationModelSpec(model) || model.id;
     return `
       <button type="button" class="model-card ${active ? "active" : ""}" data-model="${escapeHtml(model.id)}"
+        data-search="${escapeHtml(`${model.id} ${model.label || ""} ${model.desc || ""} ${model.group || ""} ${separationModelSpec(model)}`.toLowerCase())}"
         ${running ? "disabled" : ""} title="${escapeHtml(model.desc || model.label || model.id)}">
         <span class="model-card-top">
           <span class="model-name">${escapeHtml(separationModelTitle(model))}</span>
           ${badge}
         </span>
-        <span class="model-meta">${escapeHtml(separationModelSpec(model) || model.id)}</span>
+        <span class="model-meta">${subgroup ? `<span class="model-cat-tag">${escapeHtml(subgroup)}</span>` : ""}${escapeHtml(metaText)}</span>
       </button>`;
   };
 
   const pickerHtml = separationShowPicker
     ? `<div class="sep-clip-list sep-clip-list-inline">
-        ${separationClipChoices().map(({ clip: item, track: itemTrack }) => separationClipOptionHtml(item, itemTrack)).join("")}
+        ${separationClipChoices(state.tracks).map(({ clip: item, track: itemTrack }) => separationClipOptionHtml(item, itemTrack)).join("")}
       </div>`
     : "";
 
   box.innerHTML = `
+    ${aiBackHtml(category.title)}
     <div class="sep-context">
       <span class="sep-context-dot" style="--track-color:${trackColor}"></span>
       <span class="sep-context-main">
@@ -3234,47 +4044,6 @@ function renderSeparatePanel() {
     </div>
     ${pickerHtml}
 
-    <div class="sep-section">
-      <div class="sep-section-head"><span>分离引擎</span></div>
-      <div class="sep-engine-grid">
-        ${engineCard("demucs", demucs)}
-        ${engineCard("uvr", uvr)}
-        ${engineCard("pymss", pymss)}
-      </div>
-    </div>
-
-    <div class="sep-section">
-      <div class="sep-section-head"><span>分离方式</span></div>
-      <div class="sep-mode-grid">
-        ${modeCard("remix", "原地再平衡", "保持单片段，分离后调各轨音量")}
-        ${modeCard("tracks", "分轨到轨道", "生成独立轨道，进入混音页调节")}
-      </div>
-    </div>
-
-    <div class="sep-section">
-      <div class="sep-section-head">
-        <span>模型</span>
-        <button type="button" id="btnScanModels" class="sep-link" ${running ? "disabled" : ""} title="重新扫描本机模型目录">重新扫描</button>
-        <a class="sep-link" href="/tools" target="_blank" rel="noopener" title="打开工具与模型下载页">下载模型</a>
-      </div>
-      <div class="sep-model-list">
-        ${groups.map((group) => `
-          <div class="sep-model-group">
-            <div class="sep-model-group-title">${group.title}</div>
-            ${group.models.map(modelCard).join("")}
-          </div>
-        `).join("") || '<div class="empty">没有可用模型</div>'}
-      </div>
-      <div class="sep-model-desc">
-        <p>${escapeHtml((modelInfo && modelInfo.desc) || "选择模型后这里会显示用途与速度说明。")}</p>
-        <p class="${modelInfo && (modelInfo.cached || modelInfo.reused_from) ? "is-ok" : "is-warn"}">${escapeHtml(cacheHint)}</p>
-        ${engineId === "pymss" && modelInfo && !modelInfo.cached && !modelInfo.reused_from && !running && engine.available
-          ? `<button type="button" class="sep-link sep-prefetch" id="btnPrefetchModel">先下载这个模型${modelInfo.size ? `（${formatBytes(modelInfo.size)}）` : ""}</button>`
-          : ""}
-        ${extraHint ? `<p>${escapeHtml(extraHint)}</p>` : ""}
-      </div>
-    </div>
-
     <div class="sep-section sep-section-compact">
       <div class="sep-inline">
         <span class="sep-inline-label">运算设备</span>
@@ -3284,11 +4053,50 @@ function renderSeparatePanel() {
         </div>
         <span class="sep-inline-note">${engineCuda ? "CUDA 可用" : "未检测到 GPU 加速"}</span>
       </div>
-      ${separationOptions.mode === "tracks" ? `
-        <label class="checkbox-row">
-          <input type="checkbox" id="sepPlace" ${separationOptions.place ? "checked" : ""} ${running ? "disabled" : ""}>
-          分离后自动放到空轨道
-        </label>` : ""}
+    </div>
+
+    <div class="sep-section">
+      <div class="sep-section-head"><span>分离引擎</span></div>
+      <div class="sep-engine-grid">
+        ${(compatibleEngineIds.length ? compatibleEngineIds : ["demucs", "uvr", "pymss"])
+          .map((id) => engineCard(id, id === "uvr" ? uvr : id === "pymss" ? pymss : demucs))
+          .join("")}
+      </div>
+    </div>
+
+    <div class="sep-section">
+      <div class="sep-section-head">
+        <span>已下载模型</span>
+        <button type="button" id="btnRefreshCatalog" class="sep-link" ${engineId === "demucs" ? "disabled" : ""} title="强制刷新官方模型目录（重新读取模型列表）">刷新目录</button>
+        <button type="button" id="btnScanModels" class="sep-link" ${running ? "disabled" : ""} title="重新扫描本机模型目录">重新扫描</button>
+        <a class="sep-link" href="/tools?manage=1" target="_blank" rel="noopener" title="管理模型搜索目录：启用/停用、添加目录">管理目录</a>
+        <a class="sep-link" href="/tools" target="_blank" rel="noopener" title="打开工具与模型下载页">下载模型</a>
+      </div>
+      <div class="sep-model-search-row">
+        <input id="sepModelSearch" class="sep-model-search" type="search" autocomplete="off"
+          placeholder="搜索 ${models.length} 个已下载模型：名称 / 文件名 / 分类"
+          value="${escapeHtml(separationModelSearch)}">
+        <span class="sep-model-loading ${catalogEntry && catalogEntry.loading ? "" : "hidden"}" id="sepModelLoading">加载完整目录…</span>
+        ${catalogEntry && catalogEntry.error
+          ? `<span class="sep-model-load-error" title="${escapeHtml(catalogEntry.error)}">目录加载失败</span>`
+          : ""}
+      </div>
+      <div class="sep-model-list">
+        ${groups.map((group) => `
+          <div class="sep-model-group">
+            <div class="sep-model-group-title${group.downloaded ? " is-downloaded" : ""}">${escapeHtml(group.title)} · ${group.models.length}</div>
+            ${group.models.map((model) => modelCard(model, group)).join("")}
+          </div>
+        `).join("") || `<div class="empty">${catalogEntry && catalogEntry.loading
+          ? "正在读取完整模型目录并统计已下载模型…"
+          : `当前引擎没有已下载的${escapeHtml(category.title)}模型。`}</div>`}
+      </div>
+      <div class="sep-model-empty hidden" id="sepModelEmpty">没有匹配的模型（清空搜索可看全部）</div>
+      <div class="sep-model-desc">
+        <p>${escapeHtml((modelInfo && modelInfo.desc) || "选择模型后这里会显示用途与速度说明。")}</p>
+        <p class="${modelInfo ? "is-ok" : "is-warn"}">${escapeHtml(modelInfo ? cacheHint : "尚无已下载模型")}</p>
+        ${extraHint ? `<p>${escapeHtml(extraHint)}</p>` : ""}
+      </div>
     </div>
 
     ${engine.available ? "" : `<div class="sep-engine-error">${escapeHtml(engine.error || "当前引擎未就绪")}</div>`}
@@ -3307,12 +4115,18 @@ function renderSeparatePanel() {
     </div>
 
     <div class="sep-actions">
-      <button id="btnSeparate" class="primary sep-run" ${!engine.available || running || !modelId ? "disabled" : ""}>${running ? "分离中…" : "开始分离"}</button>
+      ${modelId
+        ? `<button id="btnSeparate" class="primary sep-run" ${!engine.available || running ? "disabled" : ""}>${running ? "分离中…" : "分离并创建子轨"}</button>`
+        : `<a class="primary sep-run" href="/tools" target="_blank" rel="noopener">去下载模型</a>`}
       ${running ? '<button id="btnCancelSeparate" class="danger-outline sep-cancel">取消任务</button>' : ""}
     </div>
     <p class="sep-footnote">${running
-      ? "任务在后台运行，可以继续编辑其他片段。"
-      : `将输出 ${stemCount} 条分轨；分离只读取原始素材，结果生成新文件。`}</p>
+      ? "任务在后台运行并创建子轨，可以继续编辑其他片段。"
+      : category.id === "separate"
+        ? "将输出人声与伴奏两条子轨，并放到所选片段所在主轨下；原始素材不会被覆盖。"
+          : modelId
+            ? `将输出 ${stemCount} 条乐器 / 声部分轨，并创建到所选主轨下的子轨。`
+            : "选择多轨 / 分乐器模型后，结果会自动放到所选主轨下的新建子轨。"}</p>
   `;
 
   const changeClip = $("btnSepChangeClip");
@@ -3328,20 +4142,18 @@ function renderSeparatePanel() {
       separationShowPicker = false;
       renderInspector();
       draw();
+      renderSeparatePanel();
     });
   });
   box.querySelectorAll("[data-engine]").forEach((element) => {
     element.addEventListener("click", () => {
       if (running) return;
-      separationOptions.engine = normalizeEngine(element.dataset.engine);
+      const next = normalizeEngine(element.dataset.engine);
+      if (next !== engineId) separationModelSearch = "";
+      separationOptions.categoryEngines[aiCategory] = next;
+      separationOptions.categoryEngineChosen[aiCategory] = true;
+      separationOptions.engine = next;
       separationModelScroll = 0;
-      renderSeparatePanel();
-    });
-  });
-  box.querySelectorAll("[data-mode]").forEach((element) => {
-    element.addEventListener("click", () => {
-      if (running) return;
-      separationOptions.mode = element.dataset.mode === "tracks" ? "tracks" : "remix";
       renderSeparatePanel();
     });
   });
@@ -3369,6 +4181,23 @@ function renderSeparatePanel() {
     });
   }
 
+  const sepSearchInput = $("sepModelSearch");
+  if (sepSearchInput) {
+    sepSearchInput.addEventListener("input", () => {
+      separationModelSearch = sepSearchInput.value;
+      filterSepModels(separationModelSearch);
+    });
+  }
+  const refreshCatalogButton = $("btnRefreshCatalog");
+  if (refreshCatalogButton) {
+    refreshCatalogButton.addEventListener("click", () => {
+      if (engineId === "demucs") return;
+      refreshCatalogButton.disabled = true;
+      refreshCatalogButton.textContent = "刷新中…";
+      reloadFullCatalog(engineId);
+    });
+  }
+
   const scanModelsButton = $("btnScanModels");
   if (scanModelsButton) {
     scanModelsButton.addEventListener("click", async () => {
@@ -3392,38 +4221,16 @@ function renderSeparatePanel() {
       }
     });
   }
-  const placeBox = $("sepPlace");
-  if (placeBox) {
-    placeBox.addEventListener("change", (event) => {
-      separationOptions.place = event.target.checked;
-    });
-  }
-  const prefetch = $("btnPrefetchModel");
-  if (prefetch) {
-    prefetch.addEventListener("click", async () => {
-      prefetch.disabled = true;
-      prefetch.textContent = "下载中…";
-      await downloadSepModel(engineId, modelId);
-    });
-  }
   const button = $("btnSeparate");
   if (button) button.addEventListener("click", startSeparation);
   const cancelButton = $("btnCancelSeparate");
   if (cancelButton) cancelButton.addEventListener("click", cancelSeparation);
+  bindAiBack(box);
 
+  if (separationModelSearch.trim()) filterSepModels(separationModelSearch);
   updateTaskUI();
 }
 
-function pymssNeedsDownload(engineId, modelId) {
-  if (engineId !== "pymss" || !modelId) return false;
-  const engine = enginesStatus && enginesStatus[engineId];
-  if (!engine) return false;
-  const info = (engine.models || []).find((item) => item.id === modelId);
-  // 找不到条目时不额外下载：后端分离任务里也会先下载，不会跳过
-  return Boolean(info && !info.cached && !info.reused_from);
-}
-
-// 把模型下载单独跑一遍，进度显示在分离任务栏里；成功才放行开始分离
 async function downloadSepModel(engineId, modelId) {
   setStatus(`模型「${modelId}」尚未下载，正在下载…`);
   try {
@@ -3471,6 +4278,9 @@ async function downloadSepModel(engineId, modelId) {
 async function startSeparation() {
   const clip = findClip(state.selection);
   if (!clip) return;
+  const sourceSeparation = isSeparationCategory(aiCategory);
+  const idleButtonLabel = sourceSeparation ? "分离并创建子轨" : "开始处理";
+  const runningButtonLabel = sourceSeparation ? "分离中…" : "处理中…";
   const engineId = normalizeEngine(separationOptions.engine);
   const engine = enginesStatus ? enginesStatus[engineId] : null;
   if (!engine || !engine.available) {
@@ -3485,7 +4295,7 @@ async function startSeparation() {
 
   const button = $("btnSeparate");
   // PyMSS 缺模型时先显式下载（带进度），下完再分离，不让 infer 在后台偷偷下
-  if (pymssNeedsDownload(engineId, separationOptions.model)) {
+  if (pymssNeedsDownload(engineId, separationOptions.model, enginesStatus)) {
     if (button) {
       button.disabled = true;
       button.textContent = "下载模型中…";
@@ -3494,7 +4304,7 @@ async function startSeparation() {
     if (!ready) {
       if (button) {
         button.disabled = false;
-        button.textContent = "开始分离";
+        button.textContent = idleButtonLabel;
       }
       return;
     }
@@ -3502,18 +4312,20 @@ async function startSeparation() {
 
   if (button) {
     button.disabled = true;
-    button.textContent = "分离中…";
+    button.textContent = runningButtonLabel;
   }
   const engineLabel = engineId === "uvr" ? "UVR" : engineId === "pymss" ? "PyMSS" : "Demucs";
-  setStatus(`正在启动 ${engineLabel} 分离任务…`);
+  setStatus(sourceSeparation
+    ? `正在启动 ${engineLabel} 分离并创建子轨…`
+    : `正在启动 ${engineLabel} AI 处理任务…`);
 
   try {
     const result = await api.separate(clip.id, {
       engine: engineId,
       model: separationOptions.model,
       device: separationOptions.device,
-      place: separationOptions.place,
-      mode: separationOptions.mode,
+      place: sourceSeparation ? true : separationOptions.place,
+      mode: sourceSeparation ? "tracks" : separationOptions.mode,
     });
     separationTaskClipId = clip.id;
     separationShowPicker = false;
@@ -3531,7 +4343,7 @@ async function startSeparation() {
     setStatus(`启动失败：${error.message}`, "error");
     if (button) {
       button.disabled = false;
-      button.textContent = "开始分离";
+      button.textContent = idleButtonLabel;
     }
   }
 }
@@ -3569,32 +4381,43 @@ function pollSeparation() {
           })
           .catch(() => {});
         renderSeparatePanel();
+        // 降噪 / 去混响的分类界面上不强制跳到检查器，留在原界面看结果
+        const fromSeparation = !aiCategory || isSeparationCategory(aiCategory);
+        const taskLabel = aiCategory === "denoise"
+          ? "降噪"
+          : aiCategory === "dereverb"
+            ? "去混响"
+            : "分离";
         if (mode === "remix") {
-          const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
-          if (inspectTab) inspectTab.click();
+          if (fromSeparation) {
+            const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
+            if (inspectTab) inspectTab.click();
+          }
           setStatus(
             cached
-              ? "已复用上次分离结果，没有重复处理"
-              : "分离完成：已生成原地再平衡片段，在检查器里调节各轨音量",
+              ? `已复用上次${taskLabel}结果，没有重复处理`
+              : (fromSeparation
+                ? "分离完成：已生成原地再平衡片段，在检查器里调节各轨音量"
+                : `${taskLabel}完成：结果已写回片段`),
             "ok",
           );
         } else {
           setStatus(
             cached
-              ? `已复用上次分离结果，放入 ${placed} 条轨道`
-              : `分离完成：新增 ${count} 条音轨${placed ? `，已放入 ${placed} 条轨道` : ""}`,
+              ? `已复用上次分离结果，放入 ${placed} 条子轨`
+              : `分离完成：新增 ${count} 条音轨${placed ? `，已放入 ${placed} 条子轨` : ""}`,
             "ok",
           );
         }
         return;
       }
       if (task.status === "cancelled") {
-        setStatus("分离任务已取消", "warn");
+        setStatus("处理任务已取消", "warn");
         renderSeparatePanel();
         return;
       }
       if (task.status === "error") {
-        setStatus(`分离失败：${task.message}`, "error");
+        setStatus(`处理失败：${task.message}`, "error");
         renderSeparatePanel();
         return;
       }
@@ -3608,10 +4431,10 @@ function pollSeparation() {
 }
 
 // 人声二级拆分：主唱 / 和声，结果直接并入原再平衡推子
-async function startVocalSplit(clipId, model) {
+async function startVocalSplit(clipId, model, engine = "uvr") {
   try {
     setStatus("正在启动人声拆分…");
-    const result = await api.splitVocals(clipId, model);
+    const result = await api.splitVocals(clipId, model, engine);
     vocalSplitTask = {
       id: result.task_id,
       status: "queued",
@@ -3648,22 +4471,26 @@ function pollVocalSplit() {
         const inspectTab = document.querySelector('.tab[data-tab="inspect"]');
         if (inspectTab) inspectTab.click();
         setStatus("主唱 / 和声拆分完成，现在可以在再平衡里分别调节", "ok");
+        refreshAiPanel();
         return;
       }
       if (task.status === "cancelled") {
         vocalSplitTask = null;
         setStatus("人声拆分已取消", "warn");
         renderInspector();
+        refreshAiPanel();
         return;
       }
       if (task.status === "error") {
         vocalSplitTask = null;
         setStatus(`人声拆分失败：${task.message}`, "error");
         renderInspector();
+        refreshAiPanel();
         return;
       }
       setStatus(`人声拆分：${task.message || "处理中…"}`);
       renderInspector();
+      refreshAiPanel();
       vocalSplitTimer = setTimeout(tick, 900);
     } catch (error) {
       setStatus(`人声拆分状态获取失败：${error.message}`, "error");
@@ -3677,203 +4504,32 @@ function pollVocalSplit() {
 // 混音 / 再平衡
 // ---------------------------------------------------------------------------
 
-function updateHeaderVolume(track) {
-  const header = document.querySelector(`.track-header[data-track="${track.id}"]`);
-  if (!header) return;
-  const slider = header.querySelector('input[data-act="volume"]');
-  if (slider) slider.value = track.volume;
-  const label = header.querySelector(".th-vol-val");
-  setVolumeText(label, Math.round((track.volume ?? 1) * 100));
-}
-
-function updateHeaderState(track) {
-  const header = document.querySelector(`.track-header[data-track="${track.id}"]`);
-  if (!header) return;
-  const mute = header.querySelector('button[data-act="mute"]');
-  const solo = header.querySelector('button[data-act="solo"]');
-  if (mute) mute.classList.toggle("on", track.muted);
-  if (solo) solo.classList.toggle("on", track.solo);
-}
+const mixerController = createMixerController({
+  state,
+  api,
+  player,
+  setStatus,
+  setVolumeText,
+  startInlineNumber,
+  renderTrackHeaders,
+  draw,
+  escapeHtml,
+});
 
 function updateMixerFader(track) {
-  const strip = document.querySelector(`.mixer-strip[data-track="${track.id}"]`);
-  if (!strip) return;
-  const fader = strip.querySelector(".mixer-fader");
-  const value = strip.querySelector(".mixer-value");
-  if (fader) fader.value = Math.round(track.volume * 100);
-  setVolumeText(value, Math.round(track.volume * 100));
-}
-
-function updateMixerDimming() {
-  const anySolo = state.tracks.some((track) => track.solo);
-  document.querySelectorAll(".mixer-strip").forEach((strip) => {
-    const track = state.tracks.find((item) => item.id === strip.dataset.track);
-    if (!track) return;
-    strip.classList.toggle("muted", track.muted || (anySolo && !track.solo));
-    strip.classList.toggle("soloed", track.solo);
-    const mute = strip.querySelector('button[data-mix="mute"]');
-    const solo = strip.querySelector('button[data-mix="solo"]');
-    if (mute) mute.classList.toggle("on", track.muted);
-    if (solo) solo.classList.toggle("on", track.solo);
-  });
-}
-
-function startMixerMeters() {
-  if (mixerMeterTimer) return;
-  mixerMeterTimer = setInterval(() => {
-    if ($("mixer").classList.contains("hidden")) {
-      stopMixerMeters();
-      return;
-    }
-    const levels = player.getLevels();
-    document.querySelectorAll(".mixer-meter-fill").forEach((el) => {
-      const level = levels[el.dataset.meter] || 0;
-      el.style.width = `${Math.round(level * 100)}%`;
-    });
-  }, 80);
+  mixerController.updateFader(track);
 }
 
 function stopMixerMeters() {
-  if (mixerMeterTimer) {
-    clearInterval(mixerMeterTimer);
-    mixerMeterTimer = null;
-  }
-  document.querySelectorAll(".mixer-meter-fill").forEach((el) => {
-    el.style.width = "0%";
-  });
+  mixerController.stopMeters();
 }
 
 function renderMixer() {
-  const box = $("mixer");
-  const tracks = state.tracks.filter((track) => track.clips.length > 0);
-  if (!tracks.length) {
-    box.innerHTML = '<div class="empty">时间线上还没有音频。拖入素材或分离出音轨后，这里会出现每条轨道的音量推子。</div>';
-    stopMixerMeters();
-    return;
-  }
-
-  box.innerHTML = `
-    <div class="mixer-head-row">
-      <span class="mixer-title">轨道混音 · 再平衡</span>
-      <button id="btnResetMix" class="mini mixer-reset">重置全部</button>
-    </div>
-    ${tracks.map((track) => {
-      const index = state.tracks.indexOf(track);
-      const color = TRACK_COLORS[index % TRACK_COLORS.length];
-      const volume = Math.round((track.volume ?? 1) * 100);
-      return `
-        <div class="mixer-strip ${track.muted ? "muted" : ""} ${track.solo ? "soloed" : ""}" data-track="${track.id}">
-          <div class="mixer-top">
-            <span class="mixer-dot" style="background: ${color}"></span>
-            <span class="mixer-name" title="${escapeHtml(track.name)}">${escapeHtml(track.name)}</span>
-            <span class="mixer-count">${track.clips.length} 片段</span>
-            <button class="th-btn ${track.solo ? "on" : ""}" data-mix="solo" title="独奏">S</button>
-            <button class="th-btn ${track.muted ? "on" : ""}" data-mix="mute" title="静音">M</button>
-          </div>
-          <div class="mixer-slider-row">
-            <input class="mixer-fader" type="range" min="0" max="${Math.round(AUDIO_SPEC.track_volume_range[1] * 100)}" step="1" value="${volume}" data-mix="volume">
-            <span class="mixer-value"><span class="vol-num">${volume}</span><span class="vol-pct">%</span></span>
-          </div>
-          <div class="mixer-meter"><div class="mixer-meter-fill" data-meter="${track.id}"></div></div>
-        </div>
-      `;
-    }).join("")}
-  `;
-
-  box.querySelectorAll('input[data-mix="volume"]').forEach((input) => {
-    input.addEventListener("input", () => {
-      const strip = input.closest(".mixer-strip");
-      const track = state.tracks.find((item) => item.id === strip.dataset.track);
-      if (!track) return;
-      track.volume = Number(input.value) / 100;
-      const value = strip.querySelector(".mixer-value");
-      setVolumeText(value, input.value);
-      updateHeaderVolume(track);
-      player.applyMix(state);
-      clearTimeout(mixerSaveTimer);
-      mixerSaveTimer = setTimeout(async () => {
-        try {
-          await api.patchTrack(track.id, { volume: track.volume });
-        } catch (error) {
-          setStatus(`音量保存失败：${error.message}`, "error");
-        }
-      }, 180);
-    });
-  });
-
-  // 单击右侧百分比可直接输入精确音量
-  box.querySelectorAll(".mixer-value").forEach((element) => {
-    element.classList.add("editable");
-    element.addEventListener("click", () => {
-      const strip = element.closest(".mixer-strip");
-      const track = state.tracks.find((item) => item.id === strip.dataset.track);
-      if (!track) return;
-      const numEl = element.querySelector(".vol-num") || element;
-      startInlineNumber(numEl, String(Math.round((track.volume ?? 1) * 100)), async (num) => {
-        const maxPercent = Math.round(AUDIO_SPEC.track_volume_range[1] * 100);
-        const volume = clamp(num, 0, maxPercent) / 100;
-        track.volume = volume;
-        numEl.textContent = String(Math.round(volume * 100));
-        const fader = strip.querySelector(".mixer-fader");
-        if (fader) fader.value = Math.round(volume * 100);
-        updateHeaderVolume(track);
-        player.applyMix(state);
-        try {
-          await api.patchTrack(track.id, { volume });
-        } catch (error) {
-          setStatus(`音量保存失败：${error.message}`, "error");
-        }
-      });
-    });
-  });
-
-  box.querySelectorAll("button[data-mix]").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const strip = button.closest(".mixer-strip");
-      const track = state.tracks.find((item) => item.id === strip.dataset.track);
-      if (!track) return;
-      if (button.dataset.mix === "mute") track.muted = !track.muted;
-      else track.solo = !track.solo;
-      player.applyMix(state);
-      updateHeaderState(track);
-      updateMixerDimming();
-      renderTrackHeaders();
-      draw();
-      try {
-        await api.patchTrack(track.id, { muted: track.muted, solo: track.solo });
-      } catch (error) {
-        setStatus(`轨道更新失败：${error.message}`, "error");
-      }
-    });
-  });
-
-  const reset = $("btnResetMix");
-  if (reset) reset.addEventListener("click", resetMixer);
-
-  startMixerMeters();
+  mixerController.render();
 }
 
-async function resetMixer() {
-  const tracks = state.tracks.filter((track) => track.clips.length > 0);
-  if (!tracks.length) return;
-  tracks.forEach((track) => {
-    track.volume = 1;
-    track.muted = false;
-    track.solo = false;
-  });
-  player.applyMix(state);
-  renderTrackHeaders();
-  renderMixer();
-  setStatus("混音已重置为 100%");
-  try {
-    await Promise.all(tracks.map((track) => api.patchTrack(track.id, {
-      volume: 1,
-      muted: false,
-      solo: false,
-    })));
-  } catch (error) {
-    setStatus(`重置失败：${error.message}`, "error");
-  }
+function resetMixer() {
+  return mixerController.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -3934,6 +4590,25 @@ function startTick() {
     state.playhead = player.currentTime();
     const end = projectEnd();
 
+    // 循环播放：有循环区间时按区间循环，没有时按整个工程循环
+    const loopRange = currentLoopRange();
+    const loopEndLimit = loopRange
+      ? (end > 0 ? Math.min(loopRange.end, end) : loopRange.end)
+      : end;
+    if (state.loop && loopEndLimit > 0 && state.playhead >= loopEndLimit - 0.001) {
+      const restartAt = loopRange
+        ? Math.min(loopRange.start, Math.max(0, loopEndLimit - 0.05))
+        : 0;
+      state.playhead = restartAt;
+      player.play(restartAt, state)
+        .then((result) => {
+          reportSkippedPlaybackClips(result);
+          startTick();
+        })
+        .catch((error) => setStatus(`循环播放失败：${error.message}`, "error"));
+      return;
+    }
+
     if (state.playhead >= end - 0.001) {
       if (state.loop && end > 0) {
         state.playhead = 0;
@@ -3963,7 +4638,17 @@ function startTick() {
 }
 
 function autoScroll() {
-  // 统一交给 ensureTimeVisible：它使用视口坐标，避免与 scrollLeft 混用导致抖动/黑屏
+  const mode = state.followMode || "page";
+  if (mode === "off") return;
+  // 用户刚手动滚动/缩放/平移时，短暂暂停自动跟随，避免和手动操作抢视口
+  if (performance.now() < (state.followResumeAt || 0)) return;
+  if (mode === "continuous") {
+    // 连续跟随：播放头固定在视口正中，视口跟着走
+    const span = timeline.width / Math.max(1, state.pxPerSec);
+    timeline.setOrigin(state.playhead - span * 0.5);
+    return;
+  }
+  // 翻页跟随：播放头离开视口才翻到下一屏
   ensureTimeVisible(state.playhead);
 }
 
@@ -4020,6 +4705,271 @@ async function refreshAfterEdit(options = { preserveView: true }) {
   const position = pauseForChange();
   await syncProject(options);
   await resumePlayback(position);
+}
+
+// ---------------------------------------------------------------------------
+// 循环区间（头尾标记，对标 Cubase 的 Cycle 标记）
+// 在时间尺上拖动两端把手调整范围；开启循环后播放/导出都可以只针对这个区间。
+// ---------------------------------------------------------------------------
+
+// 左右定位器（Cubase Locator）：始终存在，没设置过时都在 00:00
+function currentLocators() {
+  return locatorTimesOf(state);
+}
+
+// 循环区间 = 左定位器到右定位器；两者重合（或间隔不足 0.05s）时视为没有区间
+function currentLoopRange() {
+  const { left, right } = currentLocators();
+  if (!(right - left >= 0.05)) return null;
+  return { start: left, end: right };
+}
+
+// 定位器读数：单位和分段方式与播放头时间码一致
+function locatorSegments(seconds) {
+  const value = Math.max(0, Number(seconds) || 0);
+  if (state.rulerUnit === "samples") {
+    return [{ key: "samples", value: String(Math.round(value * sampleRate())), label: "采样点" }];
+  }
+  if (state.rulerUnit === "seconds") {
+    const totalMs = Math.round(value * 1000);
+    return [
+      { key: "min", value: String(Math.floor(totalMs / 60000)).padStart(2, "0"), label: "分" },
+      { key: "sec", value: String(Math.floor((totalMs % 60000) / 1000)).padStart(2, "0"), label: "秒" },
+      { key: "ms", value: String(totalMs % 1000).padStart(3, "0"), label: "毫秒" },
+    ];
+  }
+  const parts = positionParts(value);
+  const beatIndex = Math.floor(parts.beatFraction);
+  return [
+    { key: "bar", value: String(parts.bar), label: "小节" },
+    { key: "beat", value: String(Math.min(beatsPerBar(), beatIndex + 1)), label: "拍" },
+    { key: "sixteenth", value: String(Math.round((parts.beatFraction - beatIndex) * 4) % 4), label: "十六分音符" },
+  ];
+}
+
+function renderLocatorSegments(element, side, seconds) {
+  if (!element || element.querySelector('.locator-seg[contenteditable="true"]')) return;
+  const segments = locatorSegments(seconds);
+  const sideLabel = side === "left" ? "左" : "右";
+  const separator = state.rulerUnit === "seconds" ? [":", "."] : [".", "."];
+  const html = segments.map((segment, index) => {
+    const sep = index ? `<span class="locator-sep">${separator[index - 1]}</span>` : "";
+    return `${sep}<span class="locator-seg locator-${segment.key}" data-locator-seg="${segment.key}" role="button" tabindex="0" aria-label="编辑${sideLabel}定位器${segment.label}" title="${segment.label}">${escapeHtml(segment.value)}</span>`;
+  }).join("");
+  const suffix = state.rulerUnit === "samples" ? '<span class="locator-sep">smp</span>' : "";
+  const content = html + suffix;
+  if (element.innerHTML !== content) element.innerHTML = content;
+  element.dataset.unit = state.rulerUnit;
+  element.dataset.value = String(seconds);
+}
+
+function updateLocatorReadout() {
+  const box = $("locatorReadout");
+  if (!box) return;
+  const { left, right } = currentLocators();
+  const leftEl = $("locatorLTime");
+  const rightEl = $("locatorRTime");
+  renderLocatorSegments(leftEl, "left", left);
+  renderLocatorSegments(rightEl, "right", right);
+  if (leftEl) leftEl.title = `点击编辑左定位器（${RULER_UNIT_LABELS[state.rulerUnit]}）`;
+  if (rightEl) rightEl.title = `点击编辑右定位器（${RULER_UNIT_LABELS[state.rulerUnit]}）`;
+  box.classList.toggle("has-range", Boolean(currentLoopRange()));
+  const leftBtn = $("locatorL");
+  const rightBtn = $("locatorR");
+  if (leftBtn) leftBtn.title = `左定位器 L = ${formatTimecode(left)} · 点击把播放头跳到这里`;
+  if (rightBtn) rightBtn.title = `右定位器 R = ${formatTimecode(right)} · 点击把播放头跳到这里`;
+}
+
+function commitLocatorValue(side, value) {
+  const locators = currentLocators();
+  let adjustedOther = false;
+  if (side === "left") {
+    state.loopStart = value;
+    state.loopEnd = Math.max(value, locators.right);
+    adjustedOther = value > locators.right;
+  } else {
+    state.loopEnd = value;
+    state.loopStart = Math.min(value, locators.left);
+    adjustedOther = value < locators.left;
+  }
+  saveLoopRange();
+  draw();
+  const label = side === "left" ? "左" : "右";
+  setStatus(
+    adjustedOther
+      ? `已更新${label}定位器，并同步调整另一端以保持顺序`
+      : `已更新${label}定位器`,
+    "ok",
+  );
+}
+
+function startLocatorEdit(side, segment) {
+  const key = segment?.dataset.locatorSeg;
+  if (!key) return;
+  const initial = segment.textContent.trim();
+  startInlineRename(segment, initial, (raw) => {
+    const value = Number(String(raw).replace(/[^\d.-]/g, ""));
+    if (!Number.isFinite(value)) {
+      setStatus("定位器格式无法识别，请按当前时间轴单位输入", "warn");
+      updateLocatorReadout();
+      return;
+    }
+    commitLocatorValue(side, replacePositionSegment(currentLocators()[side], key, value));
+  });
+}
+
+function bindLocatorEditor(side) {
+  const element = $(side === "left" ? "locatorLTime" : "locatorRTime");
+  if (!element) return;
+  element.addEventListener("click", (event) => {
+    const segment = event.target.closest(".locator-seg");
+    if (!segment || !element.contains(segment)) return;
+    event.stopPropagation();
+    startLocatorEdit(side, segment);
+  });
+  element.addEventListener("keydown", (event) => {
+    const segment = event.target.closest(".locator-seg");
+    if (!segment || !element.contains(segment) || segment.isContentEditable) return;
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.stopPropagation();
+    event.preventDefault();
+    startLocatorEdit(side, segment);
+  });
+}
+
+function loopRangeStorageKey(projectId) {
+  return `musicx.loopRange.${projectId ?? "default"}`;
+}
+
+function loadLoopRange(projectId) {
+  // 没存过时两个定位器都叠在 00:00（和 Cubase 初始状态一致）
+  state.loopStart = 0;
+  state.loopEnd = 0;
+  try {
+    const raw = JSON.parse(localStorage.getItem(loopRangeStorageKey(projectId)) || "null");
+    if (Array.isArray(raw) && raw.length === 2) {
+      const start = Number(raw[0]);
+      const end = Number(raw[1]);
+      if (Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end >= start) {
+        state.loopStart = start;
+        state.loopEnd = end;
+      }
+    }
+  } catch (error) {
+    // 隐私模式下忽略读取失败
+  }
+  updateLoopRangeUi();
+}
+
+function saveLoopRange() {
+  const locators = currentLocators();
+  try {
+    if (locators.left > 0 || locators.right > 0) {
+      localStorage.setItem(
+        loopRangeStorageKey(state.activeProjectId),
+        JSON.stringify([locators.left, locators.right]),
+      );
+    } else {
+      localStorage.removeItem(loopRangeStorageKey(state.activeProjectId));
+    }
+  } catch (error) {
+    // 忽略存储失败
+  }
+  updateLoopRangeUi();
+}
+
+function updateLoopRangeUi() {
+  const button = $("btnLoop");
+  if (button) {
+    const range = currentLoopRange();
+    button.classList.toggle("active", Boolean(state.loop));
+    button.title = range
+      ? `循环播放（L）· 区间 ${formatDuration(range.start)} – ${formatDuration(range.end)}`
+      : "循环播放（L）";
+  }
+  updateLocatorReadout();
+}
+
+function setLoopRange(start, end, message = "") {
+  const a = clamp(Number(start) || 0, 0, Number.MAX_SAFE_INTEGER);
+  const b = clamp(Number(end) || 0, 0, Number.MAX_SAFE_INTEGER);
+  if (!(b - a >= 0.05)) {
+    setStatus("循环区间太短：两个标记至少间隔 0.05 秒", "warn");
+    return false;
+  }
+  state.loopStart = Math.min(a, b);
+  state.loopEnd = Math.max(a, b);
+  saveLoopRange();
+  draw();
+  if (message) setStatus(message);
+  return true;
+}
+
+function clearLoopRange() {
+  state.loopStart = 0;
+  state.loopEnd = 0;
+  saveLoopRange();
+  draw();
+  setStatus("已清除循环区间：左右定位器回到 00:00");
+}
+
+// ---------------------------------------------------------------------------
+// 监听（试听）工具：对标 Cubase 的 Play 工具
+// 没在播放时：按住鼠标从左键落点开始试听，松开即停并回到原来的播放头位置。
+// 正在播放时：单击直接跳到落点继续播放（和定位一致）。
+// ---------------------------------------------------------------------------
+
+function auditionStart(time) {
+  const origin = state.playhead;
+  const token = ++auditionSeq;
+  const wasPlaying = player.playing;
+  const at = clamp(time, 0, Math.max(projectEnd(), state.viewDuration, 0));
+  auditionDrag = { origin, viewOrigin: state.viewOrigin, token, transient: !wasPlaying };
+  if (wasPlaying) {
+    seek(at);
+    return;
+  }
+  state.playhead = at;
+  updateTimecode();
+  draw();
+  setStatus("试听中：松开鼠标停止");
+  player.play(state.playhead, state, { lead: 0.012, fast: true }).then((result) => {
+    // 松开后才完成加载/已被新的操作接管：什么都不做，由结束逻辑负责收尾
+    if (!auditionDrag || auditionDrag.token !== token) return;
+    if (!player.playing) return;
+    reportSkippedPlaybackClips(result);
+    updatePlayButton();
+    startTick();
+  }).catch((error) => {
+    if (!auditionDrag || auditionDrag.token !== token) return;
+    auditionDrag = null;
+    player.stop();
+    state.playhead = origin;
+    updatePlayButton();
+    updateTimecode();
+    draw();
+    setStatus(`试听失败：${error.message}`, "error");
+  });
+}
+
+function auditionEnd(event) {
+  if (!auditionDrag) return;
+  const current = auditionDrag;
+  auditionDrag = null;
+  try {
+    canvas.releasePointerCapture(event.pointerId);
+  } catch (error) {
+    // 指针可能已经释放
+  }
+  if (!current.transient) return; // 原本就在播放：保持继续播放
+  auditionSeq += 1;
+  player.stop();
+  state.playhead = current.origin;
+  timeline.setOrigin(current.viewOrigin);
+  updatePlayButton();
+  updateTimecode();
+  draw();
+  setStatus("试听结束");
 }
 
 // ---------------------------------------------------------------------------
@@ -4557,6 +5507,20 @@ function openExportDialog() {
   $("exportLyricsFile").checked = false;
   $("exportLyricsFormat").value = state.lyrics.export_format || "lrc";
   $("exportResult").innerHTML = "";
+  // 循环区间导出选项：和 Cubase 的左右定位点一致，始终显示，没有区间时置灰
+  const loopRange = currentLoopRange();
+  const rangeRow = $("exportRangeRow");
+  const rangeCheck = $("exportLoopRange");
+  if (rangeRow) rangeRow.style.display = "";
+  if (rangeCheck) {
+    rangeCheck.disabled = !loopRange;
+    rangeCheck.checked = Boolean(loopRange);
+  }
+  if ($("exportLoopRangeText")) {
+    $("exportLoopRangeText").textContent = loopRange
+      ? `${formatDuration(loopRange.start)} – ${formatDuration(loopRange.end)}`
+      : "未设置，在时间尺上右键设置左右标记";
+  }
   updateExportForm();
   $("exportDialog").classList.remove("hidden");
 }
@@ -4600,7 +5564,10 @@ function updateExportForm() {
   const rateText = $("exportSampleRate").selectedOptions[0]
     ? $("exportSampleRate").selectedOptions[0].textContent
     : "";
-  $("exportSummary").textContent = `时长 ${formatDuration(projectEnd())} · ${spec.label} · ${rateText} · ${$("exportChannels").value === "1" ? "单声道" : "立体声"}`;
+  const loopRange = currentLoopRange();
+  const useRange = Boolean(loopRange && $("exportLoopRange") && $("exportLoopRange").checked);
+  const totalDuration = useRange ? loopRange.end - loopRange.start : projectEnd();
+  $("exportSummary").textContent = `时长 ${formatDuration(totalDuration)}${useRange ? "（循环区间）" : ""} · ${spec.label} · ${rateText} · ${$("exportChannels").value === "1" ? "单声道" : "立体声"}`;
 }
 
 async function exportProject() {
@@ -4614,11 +5581,17 @@ async function exportProject() {
     channels: Number($("exportChannels").value),
     bit_depth: Number($("exportBitDepth").value),
     bitrate: Number($("exportBitrate").value),
+    master_volume: state.masterVolume ?? 1,
     filename: $("exportFilename").value.trim(),
     embed_lyrics: $("exportEmbedLyrics").checked,
     export_lyrics: $("exportLyricsFile").checked,
     lyrics_format: $("exportLyricsFormat").value,
   };
+  const loopRange = currentLoopRange();
+  if (loopRange && $("exportLoopRange") && $("exportLoopRange").checked) {
+    options.range_start = loopRange.start;
+    options.range_end = loopRange.end;
+  }
   const button = $("btnExportStart");
   const resultBox = $("exportResult");
   button.disabled = true;
@@ -4745,7 +5718,7 @@ function svgCursor(svg, x, y, fallback = "default") {
   return `url("data:image/svg+xml,${encodeURIComponent(svg)}") ${x} ${y}, ${fallback}`;
 }
 
-const CURSOR_HAND_ACTIVE = 'url("/static/assets/cursors/Drag.svg") 4 4, grabbing';
+const CURSOR_HAND_ACTIVE = 'url("/static/assets/cursors/DragActive.svg") 15 14, grabbing';
 const CURSOR_TIME = 'url("/static/assets/cursors/Scroll.svg") 8 8, ew-resize';
 const CURSOR_SELECT = 'url("/static/assets/cursors/Select.svg") 14 14, default';
 const CURSOR_COPY = 'url("/static/assets/cursors/SelectCopy.svg") 14 14, copy';
@@ -4754,7 +5727,8 @@ const TOOL_CURSORS = {
   // 选择工具使用我们自己的箭头光标
   select: CURSOR_SELECT,
   razor: 'url("/static/assets/cursors/Cutter.svg") 1 17, crosshair',
-  glue: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0e1113" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(-45 12 12)"><path d="M5.5 7a4 4 0 0 1 4-4h5a4 4 0 0 1 4 4v4.5a4 4 0 0 1-4 4H14v2.1h-4v-2.1H9.5a4 4 0 0 1-4-4z" fill="#ffffff"/><rect x="7.2" y="4.9" width="3" height="8" rx="1" fill="#0e1113" stroke="none"/><rect x="12" y="4.9" width="4.6" height="8" rx="1" fill="#0e1113" stroke="none"/><path d="M10.5 16.1h3" stroke-width="1.1"/><path d="M10.5 17h3" stroke-width="1.1"/><path d="M10 17.6h4L12 20z" fill="#ffffff" stroke="#0e1113" stroke-width="1.3"/><circle cx="12" cy="21.8" r="1.2" fill="#ffffff" stroke="#0e1113" stroke-width="0.8"/></g></svg>`, 16, 16, "pointer"),
+  // 粘合：极简胶水瓶光标，热点对准瓶口
+  glue: 'url("/static/assets/cursors/GlueCursor.svg") 8 7, pointer',
   eraser: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0e1113" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(45 12 12)"><rect x="5.5" y="3.75" width="13" height="16.5" rx="3.2" fill="#ffffff"/><path d="M5.6 16.1h12.8"/></g></svg>`, 6, 16, "crosshair"),
   audition: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M1.5 6.5h3.5L11 2v16l-6-4.5H1.5z" fill="#ffffff" stroke="#0e1113" stroke-width="1" stroke-linejoin="round"/><path d="M13.4 6.3a5.2 5.2 0 010 7.4" stroke="#ffffff" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M15.7 3.9a8.6 8.6 0 010 12.2" stroke="#ffffff" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>`, 3, 10, "pointer"),
   zoom: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="#e6edf3" stroke-width="1.8"/><path d="M13 13l5 5" stroke="#e6edf3" stroke-width="2"/><path d="M6 8.5h5M8.5 6v5" stroke="#22d3ee" stroke-width="1.6"/></svg>`, 8, 8, "zoom-in"),
@@ -4777,6 +5751,127 @@ function setTool(tool) {
   setStatus(`${names[tool] || ""}工具`);
 }
 
+// ---------------------------------------------------------------------------
+// 右键拖动选工具（Cubase 式）：按住右键移动超过阈值就弹出环形工具选择，
+// 松手应用到对应工具；右键不移动则继续走原来的右键菜单。
+// ---------------------------------------------------------------------------
+const TOOL_RADIAL_ORDER = ["select", "razor", "glue", "eraser", "audition", "zoom"];
+const TOOL_RADIAL_META = {
+  select: { name: "选择", icon: "icon-select" },
+  razor: { name: "剃刀", icon: "icon-cutter" },
+  glue: { name: "粘合", icon: "icon-glue" },
+  eraser: { name: "橡皮擦", icon: "icon-eraser" },
+  audition: { name: "监听", icon: "icon-speaker" },
+  zoom: { name: "缩放", icon: "icon-zoom-tool" },
+};
+const TOOL_RADIAL_RADIUS = 66;
+const TOOL_RADIAL_DEADZONE = 8;
+let toolRadialDrag = null;
+let suppressContextMenu = false;
+
+function ensureToolRadial() {
+  let el = $("toolRadial");
+  if (el) return el;
+  el = document.createElement("div");
+  el.id = "toolRadial";
+  el.className = "tool-radial hidden";
+  el.innerHTML = TOOL_RADIAL_ORDER.map((tool, index) => {
+    const meta = TOOL_RADIAL_META[tool];
+    return `<div class="tool-radial-item" data-index="${index}" data-tool="${tool}">
+      <i class="ui-icon ${meta.icon}"></i><span>${meta.name}</span>
+    </div>`;
+  }).join("");
+  document.body.appendChild(el);
+  return el;
+}
+
+function showToolRadial(clientX, clientY) {
+  const el = ensureToolRadial();
+  const margin = TOOL_RADIAL_RADIUS + 42;
+  const x = clamp(clientX, margin, Math.max(margin, window.innerWidth - margin));
+  const y = clamp(clientY, margin, Math.max(margin, window.innerHeight - margin));
+  el.style.left = `${Math.round(x)}px`;
+  el.style.top = `${Math.round(y)}px`;
+  el.dataset.originX = String(Math.round(x));
+  el.dataset.originY = String(Math.round(y));
+  el.classList.remove("hidden");
+  el.querySelectorAll(".tool-radial-item").forEach((item, index) => {
+    const angle = (index / TOOL_RADIAL_ORDER.length) * Math.PI * 2;
+    item.style.left = `${Math.round(Math.sin(angle) * TOOL_RADIAL_RADIUS)}px`;
+    item.style.top = `${Math.round(-Math.cos(angle) * TOOL_RADIAL_RADIUS)}px`;
+    item.classList.remove("active");
+  });
+}
+
+function hideToolRadial() {
+  const el = $("toolRadial");
+  if (el) el.classList.add("hidden");
+}
+
+function pickToolByOffset(dx, dy) {
+  const distance = Math.hypot(dx, dy);
+  if (distance < TOOL_RADIAL_DEADZONE) return null;
+  // 0 度在正上方，顺时针递增；每个工具占 60 度的扇区
+  const turn = Math.atan2(dx, -dy);
+  const step = (Math.PI * 2) / TOOL_RADIAL_ORDER.length;
+  const index = ((Math.round(turn / step) % TOOL_RADIAL_ORDER.length)
+    + TOOL_RADIAL_ORDER.length) % TOOL_RADIAL_ORDER.length;
+  return index;
+}
+
+function updateToolRadialActive(index) {
+  const el = $("toolRadial");
+  if (!el) return;
+  el.querySelectorAll(".tool-radial-item").forEach((item, itemIndex) => {
+    item.classList.toggle("active", itemIndex === index);
+  });
+}
+
+canvas.addEventListener("pointerdown", (event) => {
+  if (event.button !== 2) return;
+  toolRadialDrag = {
+    startX: event.clientX,
+    startY: event.clientY,
+    moved: false,
+    index: null,
+  };
+});
+
+window.addEventListener("pointermove", (event) => {
+  if (!toolRadialDrag) return;
+  const dx = event.clientX - toolRadialDrag.startX;
+  const dy = event.clientY - toolRadialDrag.startY;
+  if (!toolRadialDrag.moved) {
+    if (Math.hypot(dx, dy) < TOOL_RADIAL_DEADZONE) return;
+    toolRadialDrag.moved = true;
+    // 菜单有可能已经弹出来，拖动时先收起来
+    hideContextMenu();
+    showToolRadial(toolRadialDrag.startX, toolRadialDrag.startY);
+  }
+  toolRadialDrag.index = pickToolByOffset(dx, dy);
+  updateToolRadialActive(toolRadialDrag.index);
+});
+
+window.addEventListener("pointerup", (event) => {
+  if (event.button !== 2 || !toolRadialDrag) return;
+  const current = toolRadialDrag;
+  toolRadialDrag = null;
+  hideToolRadial();
+  if (!current.moved) return; // 没有移动：正常弹出右键菜单
+  // 右键菜单在本事件之后才触发，用一个短标记把它吞掉
+  suppressContextMenu = true;
+  window.setTimeout(() => { suppressContextMenu = false; }, 500);
+  if (current.index !== null) setTool(TOOL_RADIAL_ORDER[current.index]);
+});
+
+window.addEventListener("blur", () => {
+  toolRadialDrag = null;
+  hideToolRadial();
+  // 试听时窗口失焦收不到 pointerup，这里兜底停止并还原播放头
+  if (auditionDrag) auditionEnd({ pointerId: undefined });
+});
+
+
 // 纵向滚动时左侧轨道头跟随，保证歌词轨/音频轨始终对齐
 scrollEl.addEventListener("scroll", () => {
   const headers = $("trackHeaders");
@@ -4792,6 +5887,13 @@ scrollEl.addEventListener("scroll", () => {
 canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 0) return;
   const point = pointOf(event);
+  // 监听工具优先：任意位置（片段/空白/歌词区域）按住都能试听
+  if (state.tool === "audition") {
+    event.preventDefault();
+    canvas.setPointerCapture(event.pointerId);
+    auditionStart(timeline.xToTime(point.x));
+    return;
+  }
   const hit = timeline.hitTest(point.x, point.y);
 
   if (!hit) {
@@ -4800,6 +5902,7 @@ canvas.addEventListener("pointerdown", (event) => {
     if (!additive) {
       clearSelection();
       clearLyricSelection();
+      clearTrackSelection();
     }
     // 轨道下方空白区域也能拖出选框
     marqueeDrag = {
@@ -4810,6 +5913,15 @@ canvas.addEventListener("pointerdown", (event) => {
     state.marquee = { x0: point.x, y0: point.y, x1: point.x, y1: point.y };
     canvas.setPointerCapture(event.pointerId);
     draw();
+    return;
+  }
+
+  // 左右定位器：任何工具下都能拖（它们只存在于时间尺上，不与其他工具冲突）
+  if (hit.type === "loopHandle") {
+    loopDrag = { edge: hit.edge };
+    canvas.setPointerCapture(event.pointerId);
+    canvas.style.cursor = "ew-resize";
+    event.preventDefault();
     return;
   }
 
@@ -4903,6 +6015,7 @@ canvas.addEventListener("pointerdown", (event) => {
     if (!additive) {
       clearSelection();
       clearLyricSelection();
+      clearTrackSelection();
     }
     // 歌词轨空白处也走统一框选，可同时框住下方音频片段
     marqueeDrag = {
@@ -4931,11 +6044,6 @@ canvas.addEventListener("pointerdown", (event) => {
     if (hit.type === "clip") eraseClip(hit.clip);
     return;
   }
-  if (state.tool === "audition") {
-    seek(hit.time);
-    if (!player.playing) togglePlay();
-    return;
-  }
   if (state.tool === "zoom") {
     setZoom(state.pxPerSec * (event.altKey ? 0.5 : 2), hit.time);
     return;
@@ -4948,7 +6056,7 @@ canvas.addEventListener("pointerdown", (event) => {
 
   if (hit.type === "ruler") {
     clearLyricSelection();
-    scrub = { wasPlaying: player.playing };
+    scrub = { wasPlaying: player.playing, lastY: event.clientY, zoomDy: 0 };
     if (player.playing) {
       player.stop();
       updatePlayButton();
@@ -4964,6 +6072,7 @@ canvas.addEventListener("pointerdown", (event) => {
     if (!additive) {
       clearSelection();
       clearLyricSelection();
+      clearTrackSelection();
     }
     state.activeTrackIndex = hit.trackIndex;
     marqueeDrag = {
@@ -4986,7 +6095,7 @@ canvas.addEventListener("pointerdown", (event) => {
     spectralDrag = {
       clip: hit.clip,
       trackIndex: hit.trackIndex,
-      top: RULER_H + timeline.lyricsHeight() + hit.trackIndex * TRACK_H + 8,
+      top: timeline.trackTopY(hit.trackIndex) + 8,
       height: TRACK_H - 16,
       startX: point.x,
       startY: point.y,
@@ -5094,6 +6203,27 @@ function updateDragEdgeScroll(point) {
 canvas.addEventListener("pointermove", (event) => {
   // 中键平移时不要重算光标，否则手形会被悬停逻辑改回箭头
   if (pan) return;
+  // 试听按住期间保持监听光标，松开后再恢复悬停逻辑
+  if (auditionDrag) return;
+  if (loopDrag) {
+    const point = pointOf(event);
+    const rawTime = clamp(
+      timeline.xToTime(point.x),
+      0,
+      Math.max(projectEnd(), state.viewDuration, 1),
+    );
+    const locators = currentLocators();
+    if (loopDrag.edge === "start") {
+      // 左定位器不超过右定位器（重合时循环区间为空，重新拖开即可）
+      state.loopStart = clamp(rawTime, 0, locators.right);
+    } else {
+      // 右定位器不越过左定位器（两枚叠在 00:00 时优先抓到右定位器）
+      state.loopEnd = clamp(rawTime, locators.left, Math.max(projectEnd(), state.viewDuration, rawTime, 1));
+    }
+    draw();
+    updateLocatorReadout();
+    return;
+  }
   if (scrub) {
     const point = pointOf(event);
     state.playhead = clamp(
@@ -5102,7 +6232,18 @@ canvas.addEventListener("pointermove", (event) => {
       Math.max(projectEnd(), state.viewDuration),
     );
     updateTimecode();
-    draw();
+    // 按住播放头上下拖 = 缩放（Cubase 技巧）：往下放大，往上缩小
+    const dy = event.clientY - scrub.lastY;
+    scrub.lastY = event.clientY;
+    scrub.zoomDy += dy;
+    if (Math.abs(scrub.zoomDy) > 4 && dy !== 0) {
+      // 上下拖动缩放：光标改成上下箭头给出反馈
+      canvas.style.cursor = "ns-resize";
+      setZoom(state.pxPerSec * Math.pow(1.009, dy), state.playhead);
+      setStatus(`缩放 ${(state.pxPerSec / 60).toFixed(1)}×（上下拖动可缩放，左右拖动定位）`);
+    } else {
+      draw();
+    }
     if (point.x > timeline.width - 24) {
       scrollEl.scrollLeft += 12;
     } else if (point.x < 24) {
@@ -5112,7 +6253,7 @@ canvas.addEventListener("pointermove", (event) => {
   }
   if (sampleDrag) {
     const point = pointOf(event);
-    const top = RULER_H + timeline.lyricsHeight() + sampleDrag.trackIndex * TRACK_H + 8;
+    const top = timeline.trackTopY(sampleDrag.trackIndex) + 8;
     const height = TRACK_H - 16;
     const value = clamp((top + height / 2 - point.y) / (height / 2 - 3), -1, 1);
     state.sampleOverrides.set(`${sampleDrag.asset.id}:${sampleDrag.index}`, value);
@@ -5281,6 +6422,7 @@ canvas.addEventListener("pointermove", (event) => {
     const point = pointOf(event);
     const hit = timeline.hitTest(point.x, point.y);
     let cursor = toolCursor();
+    if (hit && hit.type === "loopHandle") cursor = "ew-resize";
     if (state.tool === "select") {
       if (hit && hit.type === "ruler") cursor = CURSOR_TIME;
       if (hit && hit.type === "marker") cursor = "pointer";
@@ -5376,6 +6518,32 @@ canvas.addEventListener("pointermove", (event) => {
 async function finishDrag(event) {
   // 任何拖拽结束都要停掉贴边自动滚动
   activeDragEdge = { x: 0, y: 0 };
+  if (loopDrag) {
+    loopDrag = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    canvas.style.cursor = toolCursor();
+    const range = currentLoopRange();
+    const locators = currentLocators();
+    saveLoopRange();
+    draw();
+    if (range) {
+      setStatus(
+        `循环区间 ${formatDuration(range.start)} – ${formatDuration(range.end)}`
+        + (state.loop ? "（循环播放已开启）" : "（点循环按钮开启循环播放）"),
+      );
+    } else if (Math.abs(locators.right - locators.left) < 0.05) {
+      setStatus("左右定位器重合：没有循环区间，继续拖动右定位器即可拉开");
+    }
+    return;
+  }
+  if (auditionDrag) {
+    auditionEnd(event);
+    return;
+  }
   if (spectralDrag) {
     spectralDrag = null;
     try {
@@ -5664,6 +6832,8 @@ canvas.addEventListener("mousedown", (event) => {
 window.addEventListener("mousemove", (event) => {
   if (!pan) return;
   event.preventDefault();
+  // 手动平移期间暂停播放头跟随，松手后 2.5 秒再恢复
+  state.followResumeAt = performance.now() + 2500;
   scrollEl.scrollLeft = Math.max(0, pan.startLeft - (event.clientX - pan.startX));
   // 轨道铺满屏幕后，纵向也必须能跟着手走
   timeline.setScrollTop(pan.startTop - (event.clientY - pan.startY));
@@ -5686,11 +6856,26 @@ function wheelUnit(event) {
   return 1;
 }
 
+// 缩放：按 deltaY 的连续量计算倍率（鼠标一格约 1.2×，触控板捏合的小 delta 则是细步进）
+function zoomTimelineByWheel(event, x) {
+  const delta = clamp((Number(event.deltaY) || 0) * wheelUnit(event), -320, 320);
+  if (!delta) return;
+  const anchorX = x === undefined
+    ? (() => {
+      const playheadX = timeline.timeToX(state.playhead);
+      return playheadX >= 0 && playheadX <= timeline.width ? playheadX : timeline.width / 2;
+    })()
+    : x;
+  state.followResumeAt = performance.now() + 2500;
+  setZoom(state.pxPerSec * Math.pow(1.0019, -delta), timeline.xToTime(anchorX));
+}
+
 function applyWheel(event, x) {
   const unit = wheelUnit(event);
+  // 滚轮/缩放时暂时让出控制权，避免自动跟随立刻把视口拉回去
+  state.followResumeAt = performance.now() + 2500;
   if (event.ctrlKey || event.metaKey) {
-    const anchor = timeline.xToTime(x === undefined ? timeline.width / 2 : x);
-    setZoom(state.pxPerSec * (event.deltaY < 0 ? 1.35 : 0.74), anchor);
+    zoomTimelineByWheel(event, x);
     return;
   }
   const horizontal = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
@@ -5723,12 +6908,123 @@ if (trackHeadersEl) {
   }, { passive: false });
 }
 
+// 全界面捕获 Ctrl/⌘ + 滚轮（以及触控板捏合，浏览器同样以 ctrlKey wheel 送达）：
+// 页面本身不再被浏览器缩放，统一转换成时间线画布的缩放。
+// 指针在画布上时以指针下的时间为锚点；在侧栏/顶栏等画布外时锚定播放头（不可见则视口中心）。
+window.addEventListener("wheel", (event) => {
+  if (!(event.ctrlKey || event.metaKey)) return;
+  // 画布 / EQ 频段等更具体的控件已经处理过（并 preventDefault），不再重复缩放
+  if (event.defaultPrevented) return;
+  event.preventDefault();
+  const target = event.target;
+  if (target instanceof Element && target.closest(".modal, #trackEqDialog, #toolRadial, .context-menu, .eq-dialog")) {
+    return;
+  }
+  if (!timeline) return;
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  const inside = x >= 0 && x <= rect.width && y >= 0 && y <= rect.height;
+  const playheadX = timeline.timeToX(state.playhead);
+  const px = inside
+    ? x
+    : (playheadX >= 0 && playheadX <= timeline.width ? playheadX : timeline.width / 2);
+  zoomTimelineByWheel(event, px);
+}, { passive: false });
+
+// 键盘缩放同样留在画布内：Ctrl/⌘ + = / - / 0（不让浏览器缩放整页）
+function zoomTimelineAtPlayhead(factor) {
+  const playheadX = timeline.timeToX(state.playhead);
+  const inside = playheadX >= 0 && playheadX <= timeline.width;
+  const anchorTime = inside ? state.playhead : timeline.xToTime(timeline.width / 2);
+  state.followResumeAt = performance.now() + 2500;
+  setZoom(state.pxPerSec * factor, anchorTime);
+}
+
+window.addEventListener("keydown", (event) => {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+  const key = event.key;
+  const code = event.code;
+  if (key === "=" || key === "+" || code === "NumpadAdd") {
+    event.preventDefault();
+    zoomTimelineAtPlayhead(1.25);
+  } else if (key === "-" || key === "_" || code === "NumpadSubtract") {
+    event.preventDefault();
+    zoomTimelineAtPlayhead(0.8);
+  } else if (key === "0" || code === "Numpad0" || code === "Digit0") {
+    event.preventDefault();
+    state.followResumeAt = performance.now() + 2500;
+    fitView();
+  }
+}, { capture: true });
+
+// 轨道配色：改颜色后这条轨道上的片段跟着变色（Cubase 的轨道色逻辑）
+const TRACK_COLOR_NAMES = [
+  { name: "青色", color: "#22d3ee" },
+  { name: "蓝色", color: "#60a5fa" },
+  { name: "紫色", color: "#a78bfa" },
+  { name: "黄色", color: "#fbbf24" },
+  { name: "绿色", color: "#34d399" },
+  { name: "粉色", color: "#fb7185" },
+];
+
+function trackColorMenuItems(track) {
+  return [
+    ...TRACK_COLOR_NAMES.map((entry) => ({
+      label: entry.name,
+      dot: entry.color,
+      action: () => setTrackColor(track, entry.color),
+    })),
+    { separator: true },
+    { label: "恢复默认颜色", action: () => setTrackColor(track, "") },
+  ];
+}
+
+async function setTrackColor(track, color) {
+  track.color = color;
+  renderTrackHeaders();
+  draw();
+  // 混音面板上的色点用同一份轨道颜色，打开时顺手刷新
+  const mixerBox = $("mixer");
+  if (mixerBox && !mixerBox.classList.contains("hidden")) renderMixer();
+  try {
+    await api.patchTrack(track.id, { color });
+    setStatus(color ? "轨道颜色已更新" : "已恢复默认轨道颜色");
+  } catch (error) {
+    setStatus(`轨道颜色保存失败：${error.message}`, "error");
+  }
+}
+
 // 轨道管理菜单：时间线空白处与轨道头右键共用
 function trackContextItems(track, index) {
+  const descendantCount = trackDescendantCount(track.id);
+  const collapsedHere = state.collapsedTracks instanceof Set && state.collapsedTracks.has(track.id);
   return [
     { label: "重命名轨道…", action: () => renameTrack(track) },
+    { label: "轨道颜色", separator: true },
+    ...TRACK_COLOR_NAMES.map((entry) => ({
+      label: entry.name,
+      dot: entry.color,
+      action: () => setTrackColor(track, entry.color),
+    })),
+    { label: "恢复默认颜色", action: () => setTrackColor(track, "") },
+    { separator: true },
+    descendantCount
+      ? {
+          label: collapsedHere ? `展开 ${descendantCount} 条子轨` : `折叠 ${descendantCount} 条子轨`,
+          action: () => toggleTrackCollapsed(track.id),
+        }
+      : null,
+    descendantCount ? { separator: true } : null,
     { label: "复制轨道（含片段）", action: () => duplicateTrackById(track.id) },
     { label: "选中此轨所有片段", action: () => selectTrackClips(track.id) },
+    selectedTrackList().length > 1
+      ? {
+          label: `删除所选轨道（${selectedTrackList().length}）`,
+          danger: true,
+          action: deleteSelectedTracks,
+        }
+      : null,
     { label: `删除轨道「${track.name}」`, danger: true, action: () => removeTrackById(track.id) },
     { separator: true },
     { label: "轨道均衡…", action: () => openTrackEq(track.id) },
@@ -5749,6 +7045,11 @@ function trackContextItems(track, index) {
 
 canvas.addEventListener("contextmenu", (event) => {
   event.preventDefault();
+  // 刚用右键拖动选过工具，这次右键菜单直接吞掉
+  if (suppressContextMenu) {
+    suppressContextMenu = false;
+    return;
+  }
   const point = pointOf(event);
   const hit = timeline.hitTest(point.x, point.y);
   if (hit && hit.type === "marker") {
@@ -5759,8 +7060,33 @@ canvas.addEventListener("contextmenu", (event) => {
     ]);
     return;
   }
-  if (hit && hit.type === "ruler") {
-    showContextMenu(event.clientX, event.clientY, rulerUnitMenu());
+  if (hit && (hit.type === "ruler" || hit.type === "loopHandle")) {
+    const range = currentLoopRange();
+    const at = hit.time;
+    const loopItems = [
+      {
+        label: "将循环起点设在此处",
+        action: () => {
+          const end = range && range.end > at + 0.05 ? range.end : Math.min(
+            Math.max(at + 4, 0.05),
+            Math.max(projectEnd(), at + 4),
+          );
+          setLoopRange(at, end, `循环起点已设为 ${formatDuration(at)}`);
+        },
+      },
+      {
+        label: "将循环终点设在此处",
+        action: () => {
+          const start = range && range.start < at - 0.05 ? range.start : Math.max(0, at - 4);
+          setLoopRange(start, at, `循环终点已设为 ${formatDuration(at)}`);
+        },
+      },
+      ...(range
+        ? [{ label: "清除循环区间", danger: true, action: clearLoopRange }]
+        : []),
+      { separator: true },
+    ];
+    showContextMenu(event.clientX, event.clientY, [...loopItems, ...rulerUnitMenu()]);
     return;
   }
   if (hit && hit.type === "lyric") {
@@ -5904,13 +7230,6 @@ $("assetList").addEventListener("dragend", (event) => {
   draw();
 });
 
-$("assetList").addEventListener("dblclick", (event) => {
-  if (event.target.closest("button")) return;
-  const item = event.target.closest("[data-id]");
-  if (!item) return;
-  addAssetToCurrentTrack(item.dataset.id);
-});
-
 canvas.addEventListener("dragover", (event) => {
   event.preventDefault();
   event.dataTransfer.dropEffect = "copy";
@@ -6011,11 +7330,167 @@ function handleDroppedFiles(files) {
 
 $("btnUpload").addEventListener("click", () => $("fileInput").click());
 $("btnImport").addEventListener("click", () => $("fileInput").click());
-$("btnAssetUrl").addEventListener("click", async () => {
-  const url = await askText("从链接导入", "https://", { label: "音频链接" });
-  if (!url) return;
+// ---------------------------------------------------------------------------
+// 从链接导入（含 B 站视频与扫码登录）
+// ---------------------------------------------------------------------------
+
+let linkImportState = null;
+let biliQrTimer = null;
+let biliQrKey = "";
+
+const BILI_LINK_RE = /bilibili\.com|b23\.tv|bili2233\.cn|acg\.tv|\bBV[0-9A-Za-z]{10}\b|\bav\d+\b|\bep\d+\b|\bss\d+\b/i;
+const LINK_HINT_DEFAULT = "支持 B 站视频（BV / av / 番剧 / 分P / b23.tv 短链，整段分享文案也行）以及 yt-dlp 支持的其他链接；自动抽取音频。";
+
+function updateLinkHint() {
+  const value = $("linkInput").value;
+  const hint = $("linkHint");
+  if (!value.trim()) {
+    hint.textContent = LINK_HINT_DEFAULT;
+    hint.className = "link-hint";
+    return;
+  }
+  if (BILI_LINK_RE.test(value)) {
+    hint.textContent = "已识别为 B 站链接：自动抽取音频；受限 / 大会员内容需先扫码登录。";
+    hint.className = "link-hint is-bili";
+  } else {
+    hint.textContent = "将按音频链接下载（仅下载你有权使用的内容）。";
+    hint.className = "link-hint";
+  }
+}
+
+function paintLinkAuth(info) {
+  const text = $("linkAuthText");
+  const dot = $("linkAuthDot");
+  const loginBtn = $("btnBiliLogin");
+  const logoutBtn = $("btnBiliLogout");
+  if (!info) {
+    text.textContent = "B 站：登录状态未知";
+    dot.className = "link-auth-dot";
+    loginBtn.textContent = "扫码登录";
+    loginBtn.classList.remove("hidden");
+    logoutBtn.classList.add("hidden");
+    return;
+  }
+  if (info.logged_in) {
+    const name = info.uname || "已登录";
+    const vip = info.vip ? " · 大会员" : "";
+    const offline = info.verified === false ? "（离线）" : "";
+    text.textContent = `B 站：已登录 · ${name}${vip}${offline}`;
+    dot.className = "link-auth-dot ok";
+    loginBtn.classList.add("hidden");
+    logoutBtn.classList.remove("hidden");
+  } else if (info.expired) {
+    text.textContent = "B 站：登录已过期，请重新扫码";
+    dot.className = "link-auth-dot warn";
+    loginBtn.textContent = "重新登录";
+    loginBtn.classList.remove("hidden");
+    logoutBtn.classList.add("hidden");
+  } else {
+    text.textContent = "B 站：未登录";
+    dot.className = "link-auth-dot";
+    loginBtn.textContent = "扫码登录";
+    loginBtn.classList.remove("hidden");
+    logoutBtn.classList.add("hidden");
+  }
+}
+
+async function refreshLinkAuth() {
+  $("linkAuthText").textContent = "B 站：读取登录状态…";
+  $("linkAuthDot").className = "link-auth-dot";
+  $("btnBiliLogin").classList.add("hidden");
+  $("btnBiliLogout").classList.add("hidden");
   try {
-    const { task_id: taskId } = await api.importFromUrl(url.trim());
+    paintLinkAuth(await api.getBilibiliAuth());
+  } catch (error) {
+    paintLinkAuth(null);
+  }
+}
+
+function openLinkImportDialog() {
+  return new Promise((resolve) => {
+    linkImportState = { resolve };
+    $("linkInput").value = "";
+    updateLinkHint();
+    $("linkImportDialog").classList.remove("hidden");
+    refreshLinkAuth();
+    requestAnimationFrame(() => $("linkInput").focus());
+  });
+}
+
+function closeLinkImportDialog(value) {
+  if (!linkImportState) return;
+  const { resolve } = linkImportState;
+  linkImportState = null;
+  $("linkImportDialog").classList.add("hidden");
+  resolve(value);
+}
+
+function closeBiliQrDialog() {
+  clearInterval(biliQrTimer);
+  biliQrTimer = null;
+  biliQrKey = "";
+  $("biliLoginDialog").classList.add("hidden");
+}
+
+async function startBiliQr() {
+  clearInterval(biliQrTimer);
+  biliQrTimer = null;
+  biliQrKey = "";
+  $("biliQrBox").innerHTML = '<div class="bili-qr-placeholder">正在获取二维码…</div>';
+  $("biliQrStatus").textContent = "正在获取二维码…";
+  $("biliQrStatus").className = "bili-qr-status";
+  $("biliLoginDialog").classList.remove("hidden");
+  try {
+    const res = await api.getBilibiliQr();
+    if (!res.ok) {
+      $("biliQrBox").innerHTML = "";
+      $("biliQrStatus").textContent = res.error || "二维码获取失败";
+      $("biliQrStatus").className = "bili-qr-status error";
+      return;
+    }
+    biliQrKey = res.key;
+    $("biliQrBox").innerHTML = res.svg;
+    $("biliQrStatus").textContent = "请使用 B 站手机客户端扫码";
+  } catch (error) {
+    $("biliQrBox").innerHTML = "";
+    $("biliQrStatus").textContent = `二维码获取失败：${error.message}`;
+    $("biliQrStatus").className = "bili-qr-status error";
+    return;
+  }
+  biliQrTimer = setInterval(pollBiliQr, 2000);
+}
+
+async function pollBiliQr() {
+  const key = biliQrKey;
+  if (!key) return;
+  try {
+    const res = await api.pollBilibiliLogin(key);
+    if (key !== biliQrKey) return;
+    $("biliQrStatus").textContent = res.message || "等待中";
+    $("biliQrStatus").className = "bili-qr-status";
+    if (res.code === 0) {
+      clearInterval(biliQrTimer);
+      biliQrTimer = null;
+      biliQrKey = "";
+      $("biliQrStatus").textContent = res.uname ? `登录成功：${res.uname}` : "登录成功";
+      paintLinkAuth({ logged_in: true, uname: res.uname, vip: res.vip, verified: true });
+      refreshLinkAuth();
+      setTimeout(closeBiliQrDialog, 700);
+    } else if (res.code === 86038) {
+      clearInterval(biliQrTimer);
+      biliQrTimer = null;
+      $("biliQrStatus").textContent = "二维码已过期，请点「刷新二维码」";
+      $("biliQrStatus").className = "bili-qr-status error";
+    }
+  } catch (error) {
+    // 轮询瞬时失败不打断，下一轮再试
+  }
+}
+
+async function importFromLink(raw) {
+  try {
+    setStatus("正在解析链接…");
+    const { task_id: taskId } = await api.importFromUrl(raw);
     await pollUtilityTask(taskId, "链接导入", async (result) => {
       const asset = result && result.asset;
       if (asset) {
@@ -6027,6 +7502,63 @@ $("btnAssetUrl").addEventListener("click", async () => {
     });
   } catch (error) {
     setStatus(`链接导入失败：${error.message}`, "error");
+  }
+}
+
+$("btnAssetUrl").addEventListener("click", async () => {
+  const raw = await openLinkImportDialog();
+  if (!raw) return;
+  await importFromLink(raw);
+});
+
+$("linkInput").addEventListener("input", updateLinkHint);
+$("linkInput").addEventListener("keydown", (event) => {
+  event.stopPropagation();
+  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+    event.preventDefault();
+    $("btnLinkOk").click();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    closeLinkImportDialog(null);
+  }
+});
+$("btnLinkOk").addEventListener("click", () => {
+  const raw = $("linkInput").value.trim();
+  if (!raw) {
+    $("linkHint").textContent = "请先粘贴链接或 B 站分享文案";
+    $("linkHint").className = "link-hint error";
+    $("linkInput").focus();
+    return;
+  }
+  closeLinkImportDialog(raw);
+});
+$("btnLinkCancel").addEventListener("click", () => closeLinkImportDialog(null));
+$("btnLinkClose").addEventListener("click", () => closeLinkImportDialog(null));
+$("linkImportDialog").addEventListener("click", (event) => {
+  if (event.target.id === "linkImportDialog") closeLinkImportDialog(null);
+});
+$("btnBiliLogin").addEventListener("click", () => startBiliQr());
+$("btnBiliLogout").addEventListener("click", async () => {
+  try {
+    await api.logoutBilibili();
+    setStatus("已退出 B 站登录", "ok");
+    await refreshLinkAuth();
+  } catch (error) {
+    setStatus(`退出 B 站登录失败：${error.message}`, "error");
+  }
+});
+$("btnBiliQrRefresh").addEventListener("click", () => startBiliQr());
+$("btnBiliQrClose").addEventListener("click", closeBiliQrDialog);
+$("btnBiliLoginClose").addEventListener("click", closeBiliQrDialog);
+$("biliLoginDialog").addEventListener("click", (event) => {
+  if (event.target.id === "biliLoginDialog") closeBiliQrDialog();
+});
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (!$("biliLoginDialog").classList.contains("hidden")) {
+    closeBiliQrDialog();
+  } else if (linkImportState) {
+    closeLinkImportDialog(null);
   }
 });
 $("masterRefInput").addEventListener("change", async (event) => {
@@ -6044,6 +7576,7 @@ $("masterRefInput").addEventListener("change", async (event) => {
       await refreshAfterEdit();
       renderProcessor();
       renderInspector();
+      refreshAiPanel();
     });
   } catch (error) {
     setStatus(`参考母带失败：${error.message}`, "error");
@@ -6060,7 +7593,13 @@ document.querySelectorAll(".tool-btn").forEach((button) => {
 
 function setLibraryVisible(visible) {
   $("app").classList.toggle("hide-left", !visible);
-  $("btnToggleLibrary").classList.toggle("active", visible);
+  const toggle = $("btnToggleLibrary");
+  if (toggle) {
+    toggle.classList.toggle("active", visible);
+    toggle.title = visible ? "收起素材库" : "展开素材库";
+  }
+  const head = $("libraryPanelHead");
+  if (head) head.setAttribute("aria-expanded", visible ? "true" : "false");
   requestAnimationFrame(() => {
     timeline.layout();
     draw();
@@ -6071,7 +7610,74 @@ $("btnToggleLibrary").addEventListener("click", () => {
   setLibraryVisible($("app").classList.contains("hide-left"));
 });
 
-$("btnHideLibrary").addEventListener("click", () => setLibraryVisible(false));
+// 整条「素材库」标题都可以点：直接收起 / 展开，不用去瞄准一个小按钮
+const libraryPanelHead = $("libraryPanelHead");
+if (libraryPanelHead) {
+  const toggleFromHead = () => setLibraryVisible($("app").classList.contains("hide-left"));
+  libraryPanelHead.addEventListener("click", (event) => {
+    if (event.target.closest(".panel-head-actions")) return;
+    toggleFromHead();
+  });
+  libraryPanelHead.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" && event.key !== " ") return;
+    event.preventDefault();
+    toggleFromHead();
+  });
+}
+const libraryRail = $("libraryRail");
+if (libraryRail) {
+  libraryRail.addEventListener("click", () => setLibraryVisible(true));
+}
+
+// 右侧面板（检查器 / 混音等）折叠：和素材库一样收成一条竖边栏
+const RIGHT_PANEL_HIDDEN_KEY = "musicx.rightPanelHidden";
+
+function setInspectorVisible(visible) {
+  const appEl = $("app");
+  if (!appEl) return;
+  appEl.classList.toggle("hide-right", !visible);
+  const toggle = $("btnToggleInspector");
+  if (toggle) {
+    toggle.classList.toggle("active", visible);
+    toggle.title = visible ? "收起右侧面板" : "展开右侧面板";
+  }
+  try {
+    localStorage.setItem(RIGHT_PANEL_HIDDEN_KEY, visible ? "0" : "1");
+  } catch (error) {
+    // 隐私模式下忽略存储失败
+  }
+  if (!visible) {
+    stopMixerMeters();
+  } else {
+    const activeTab = document.querySelector(".panel-head.tabs .tab.active");
+    if (activeTab && activeTab.dataset.tab === "mixer") renderMixer();
+  }
+  requestAnimationFrame(() => {
+    timeline.resize();
+    timeline.layout();
+    draw();
+  });
+}
+
+(function initRightPanelCollapse() {
+  let hidden = false;
+  try {
+    hidden = localStorage.getItem(RIGHT_PANEL_HIDDEN_KEY) === "1";
+  } catch (error) {
+    hidden = false;
+  }
+  const toggle = $("btnToggleInspector");
+  if (toggle) {
+    toggle.addEventListener("click", () => {
+      setInspectorVisible($("app").classList.contains("hide-right"));
+    });
+  }
+  const rail = $("inspectorRail");
+  if (rail) rail.addEventListener("click", () => setInspectorVisible(true));
+  const collapse = $("btnInspectorCollapse");
+  if (collapse) collapse.addEventListener("click", () => setInspectorVisible(false));
+  setInspectorVisible(!hidden);
+})();
 
 // 素材面板宽度：默认展开，可拖动右边缘调整，可收起
 (function initSidebarResize() {
@@ -6267,7 +7873,6 @@ $("lyricsFileInput").addEventListener("change", async (event) => {
   await importLyricsFile(file, mode);
 });
 $("btnLyricsAdd").addEventListener("click", () => addLyricAt(state.playhead));
-$("btnLyricsTranscribe").addEventListener("click", transcribeSelectedLyrics);
 $("btnLyricsAddLane").addEventListener("click", () => addLyricLane());
 $("btnLyricsFillDurations").addEventListener("click", () => {
   const lane = activeLyricLane();
@@ -6309,11 +7914,11 @@ $("assetList").addEventListener("contextmenu", (event) => {
   if (!item) return;
   event.preventDefault();
   const assetId = item.dataset.id;
-  const isStem = item.classList.contains("asset-stem");
+  const remixLocked = item.dataset.remixLocked === "true";
   const entries = [
     { label: "添加到当前轨道", action: () => addAssetToCurrentTrack(assetId) },
   ];
-  if (!isStem) {
+  if (!remixLocked) {
     entries.push(
       { separator: true },
       { label: "删除素材", danger: true, action: () => deleteAsset(assetId) },
@@ -6333,11 +7938,19 @@ function clearAssetSearch() {
   $("assetList").scrollTop = 0;
 }
 
+$("assetList").addEventListener("dblclick", (event) => {
+  if (event.target.closest("button")) return;
+  const row = event.target.closest("[data-id]");
+  if (!row) return;
+  addAssetToCurrentTrack(row.dataset.id);
+});
+
 $("assetList").addEventListener("click", (event) => {
   const expand = event.target.closest("[data-expand]");
   if (expand) {
     event.stopPropagation();
     const assetId = expand.dataset.expand;
+    if (!(state.collapsedAssets instanceof Set)) state.collapsedAssets = new Set();
     if (state.collapsedAssets.has(assetId)) state.collapsedAssets.delete(assetId);
     else state.collapsedAssets.add(assetId);
     renderAssets();
@@ -6513,13 +8126,22 @@ async function setTrackParent(track, parentId) {
 }
 
 function indentTrack(track) {
-  const index = state.tracks.indexOf(track);
+  const visible = state.tracks.filter((item) => !isTrackHidden(item) || item.id === track.id);
+  const index = visible.indexOf(track);
   if (index <= 0) {
     setStatus("第一条轨道不能缩进为子轨", "warn");
     return;
   }
-  const parent = state.tracks[index - 1];
+  let parent = visible[index - 1];
+  // 上一条本身是子轨时，挂到它的主轨上，保持只有"主轨 → 子轨"两层
+  if (parent.parent_id) {
+    parent = trackById(parent.parent_id) || parent;
+  }
   if (parent.id === track.parent_id) return;
+  if (state.collapsedTracks instanceof Set && state.collapsedTracks.has(parent.id)) {
+    state.collapsedTracks.delete(parent.id);
+    persistCollapsedTracks();
+  }
   setTrackParent(track, parent.id);
 }
 
@@ -6621,11 +8243,19 @@ function lyricKey(lane, index) {
   return `${lane}:${index}`;
 }
 
+// 歌词显示时间 = 行时间 + 全局偏移 + 轨偏移（秒）；拖动/定位/输入都走这一套换算
+function lyricLineOffset(lane) {
+  return (
+    Number(state.lyrics.offset_ms || 0) + Number((lane && lane.offset_ms) || 0)
+  ) / 1000;
+}
+
 function lyricSelected(lane, index) {
   return state.selectedLyrics.has(lyricKey(lane, index));
 }
 
 function setLyricSelection(lane, index, additive = false) {
+  clearTrackSelection();
   const key = lyricKey(lane, index);
   if (additive) {
     if (state.selectedLyrics.has(key)) state.selectedLyrics.delete(key);
@@ -6663,9 +8293,11 @@ function lyricLinesInBox(box) {
 
 // 一个选框同时命中音频片段和歌词块
 function selectClipsAndLyricsInBox(box, additive = false) {
+  clearTrackSelection();
   const ids = [];
   state.tracks.forEach((track, index) => {
-    const trackTop = RULER_H + timeline.lyricsHeight() + index * TRACK_H + 8;
+    if (isTrackHidden(track)) return;
+    const trackTop = timeline.trackTopY(index) + 8;
     const trackBottom = trackTop + TRACK_H - 16;
     if (trackBottom < box.top || trackTop > box.bottom) return;
     track.clips.forEach((clip) => {
@@ -6730,6 +8362,20 @@ function refreshLyricSelection(items, primaryLine = null) {
   }
 }
 
+// 当前编辑的歌词轨：索引越界时自动收敛；一条轨都没有时补一条，避免调用处拿到 undefined
+function activeLyricLane() {
+  if (!state.lyrics || typeof state.lyrics !== "object") {
+    state.lyrics = normalizeLyrics(null);
+  }
+  if (!Array.isArray(state.lyrics.lanes) || !state.lyrics.lanes.length) {
+    state.lyrics.lanes = [newLyricLane()];
+  }
+  const lanes = state.lyrics.lanes;
+  const index = clamp(Number(state.activeLyricLane) || 0, 0, lanes.length - 1);
+  state.activeLyricLane = index;
+  return lanes[index];
+}
+
 function openLyricsDialog() {
   const lyrics = state.lyrics || {};
   $("lyricsTitle").value = lyrics.title || "";
@@ -6739,169 +8385,6 @@ function openLyricsDialog() {
   $("lyricsFormat").value = lyrics.export_format || "lrc";
   $("lyricsDialog").classList.remove("hidden");
   renderLyricsLines();
-}
-
-const LYRIC_LANE_KIND_NAMES = {
-  original: "原文",
-  translation: "翻译",
-  transliteration: "音译",
-  custom: "歌词",
-};
-
-function newLyricLane(name = "歌词", kind = "custom") {
-  return {
-    id: Math.random().toString(16).slice(2, 10),
-    name,
-    kind,
-    offset_ms: 0,
-    lines: [],
-  };
-}
-
-function normalizeLyricLine(line) {
-  const normalized = {
-    time: line.time === null || line.time === undefined ? null : Number(line.time),
-    text: String(line.text || ""),
-  };
-  const duration = Number(line.duration);
-  if (Number.isFinite(duration) && duration > 0) normalized.duration = duration;
-  const end = Number(line.end);
-  if (Number.isFinite(end) && end > 0) normalized.end = end;
-  return normalized;
-}
-
-function normalizeLyrics(raw) {
-  const lyrics = raw && typeof raw === "object" ? raw : {};
-  let lanes = Array.isArray(lyrics.lanes) ? lyrics.lanes : [];
-  lanes = lanes.map((lane, index) => {
-    const kind = ["original", "translation", "transliteration", "custom"].includes(lane.kind)
-      ? lane.kind
-      : "custom";
-    return {
-      id: String(lane.id || `lane${index}`),
-      name: String(lane.name || LYRIC_LANE_KIND_NAMES[kind] || `歌词轨 ${index + 1}`),
-      kind,
-      offset_ms: Number(lane.offset_ms) || 0,
-      lines: Array.isArray(lane.lines)
-        ? lane.lines.map(normalizeLyricLine)
-        : [],
-    };
-  });
-  if (!lanes.length && Array.isArray(lyrics.lines) && lyrics.lines.length) {
-    lanes = [{
-      id: "lane0",
-      name: "歌词",
-      kind: "original",
-      offset_ms: 0,
-      lines: lyrics.lines.map(normalizeLyricLine),
-    }];
-  }
-  if (!lanes.length) lanes = [newLyricLane("原文", "original")];
-  return {
-    title: lyrics.title || "",
-    artist: lyrics.artist || "",
-    album: lyrics.album || "",
-    offset_ms: Number(lyrics.offset_ms) || 0,
-    export_format: lyrics.export_format || "lrc",
-    lanes,
-    lines: lanes[0].lines,
-  };
-}
-
-function activeLyricLane() {
-  if (!state.lyrics || !Array.isArray(state.lyrics.lanes) || !state.lyrics.lanes.length) {
-    state.lyrics = normalizeLyrics(state.lyrics);
-  }
-  const lanes = state.lyrics.lanes;
-  state.activeLyricLane = clamp(Number(state.activeLyricLane) || 0, 0, lanes.length - 1);
-  return lanes[state.activeLyricLane];
-}
-
-function lyricLineOffset(lane) {
-  return (
-    Number(state.lyrics.offset_ms || 0) + Number((lane && lane.offset_ms) || 0)
-  ) / 1000;
-}
-
-// ---------------------------------------------------------------------------
-// 歌词时长：LRC 只给了开始时间，所以"实际有多长"必须单独算。
-// 优先级：手动量好的 duration → 格式自带的 end → 下一句的开始时间 → 兜底 4 秒。
-// 时间线画块、桌面歌词、SRT 导出、拖动右边缘全都走这一套，避免四处各算一遍。
-// ---------------------------------------------------------------------------
-
-const LYRIC_MIN_DURATION = 0.1;
-const LYRIC_FALLBACK_DURATION = 4;
-
-function lyricNextStart(lane, lines, index) {
-  for (let next = index + 1; next < lines.length; next += 1) {
-    const value = lines[next].time;
-    if (value !== null && value !== undefined && Number.isFinite(Number(value))) {
-      return Number(value);
-    }
-  }
-  return null;
-}
-
-/** 一句歌词的结束时间（原始时间轴，未加轨偏移）。 */
-function lyricLineEnd(lane, lines, index) {
-  const line = lines[index];
-  if (!line) return null;
-  const start = Number(line.time);
-  if (!Number.isFinite(start)) return null;
-  const duration = Number(line.duration);
-  if (Number.isFinite(duration) && duration > 0) return start + duration;
-  const end = Number(line.end);
-  if (Number.isFinite(end) && end > start) return end;
-  const next = lyricNextStart(lane, lines, index);
-  if (next !== null && next > start) return next;
-  return start + LYRIC_FALLBACK_DURATION;
-}
-
-/** 一句歌词的时长；返回的永远是正数，供输入框和拖拽使用。 */
-function lyricLineDuration(lane, lines, index) {
-  const line = lines[index];
-  if (!line) return LYRIC_FALLBACK_DURATION;
-  const start = Number(line.time);
-  const end = lyricLineEnd(lane, lines, index);
-  if (!Number.isFinite(start) || end === null) return LYRIC_FALLBACK_DURATION;
-  return Math.max(LYRIC_MIN_DURATION, end - start);
-}
-
-/** 显式写出结束时间，把"隐式的下一句"固化成可编辑的数值。 */
-function setLyricLineEnd(lane, lines, index, endValue) {
-  const line = lines[index];
-  if (!line) return;
-  const start = Number(line.time) || 0;
-  const end = Math.max(start + LYRIC_MIN_DURATION, Number(endValue) || 0);
-  line.duration = Math.round((end - start) * 1000) / 1000;
-  line.end = Math.round(end * 1000) / 1000;
-}
-
-function setLyricLineDuration(lane, lines, index, seconds) {
-  const line = lines[index];
-  if (!line) return;
-  const duration = Math.max(LYRIC_MIN_DURATION, Number(seconds) || 0);
-  line.duration = Math.round(duration * 1000) / 1000;
-  line.end = Math.round(((Number(line.time) || 0) + duration) * 1000) / 1000;
-}
-
-/** 把整条轨的时长按"到下一句为止"补齐，只补没写过的，不动手工量过的。 */
-function fillLyricDurations(lane, overwrite = false) {
-  if (!lane || !Array.isArray(lane.lines)) return 0;
-  const lines = lane.lines;
-  let filled = 0;
-  lines.forEach((line, index) => {
-    if (!overwrite && Number(line.duration) > 0) return;
-    if (!Number.isFinite(Number(line.time))) return;
-    setLyricLineDuration(lane, lines, index, lyricLineDuration(lane, lines, index));
-    filled += 1;
-  });
-  return filled;
-}
-
-function sortLaneLines(lane) {
-  if (!lane) return;
-  lane.lines.sort((a, b) => (a.time ?? 0) - (b.time ?? 0));
 }
 
 function renderLyricsLines() {
@@ -7481,6 +8964,7 @@ function setLyricsPreviewVisible(visible) {
     x: clamp(x, 8, Math.max(8, window.innerWidth - box.offsetWidth - 8)),
     y: clamp(y, 8, Math.max(8, window.innerHeight - box.offsetHeight - 8)),
   });
+  // 和 EQ 面板一致：按住标题栏拖动
   handle.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 || event.target.closest("button")) return;
     event.preventDefault();
@@ -7522,403 +9006,76 @@ function setLyricsPreviewVisible(visible) {
   if (saved && saved.visible) setLyricsPreviewVisible(true);
 })();
 
-let eqTrackId = null;
-let eqBands = [];
-let eqSaveTimer = null;
-let eqDragBand = null;
+// ---------------------------------------------------------------------------
+// 弹窗面板拖动：所有 .modal-panel 都按住标题栏拖动
+// ---------------------------------------------------------------------------
+(function initModalDrag() {
+  document.querySelectorAll(".modal-panel").forEach((panel) => {
+    const head = panel.querySelector(".modal-head");
+    if (!head) return;
+    let drag = null;
+    head.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      if (event.target.closest("button, input, select, textarea, a")) return;
+      const rect = panel.getBoundingClientRect();
+      // 用固定定位接管居中，拖动时不会和 flex 居中互相打架
+      panel.style.position = "fixed";
+      panel.style.margin = "0";
+      panel.style.left = `${rect.left}px`;
+      panel.style.top = `${rect.top}px`;
+      panel.style.maxHeight = `${Math.max(160, window.innerHeight - rect.top - 8)}px`;
+      drag = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
+      head.setPointerCapture(event.pointerId);
+      panel.classList.add("dragging");
+      event.preventDefault();
+    });
+    head.addEventListener("pointermove", (event) => {
+      if (!drag) return;
+      const rect = panel.getBoundingClientRect();
+      const left = clamp(event.clientX - drag.dx, 4, Math.max(4, window.innerWidth - rect.width - 4));
+      const top = clamp(event.clientY - drag.dy, 4, Math.max(4, window.innerHeight - 44));
+      panel.style.left = `${left}px`;
+      panel.style.top = `${top}px`;
+    });
+    const endDrag = (event) => {
+      if (!drag) return;
+      drag = null;
+      panel.classList.remove("dragging");
+      try {
+        head.releasePointerCapture(event.pointerId);
+      } catch (error) {
+        // 指针可能已经释放
+      }
+    };
+    head.addEventListener("pointerup", endDrag);
+    head.addEventListener("pointercancel", endDrag);
+  });
+})();
 
-function normalizeEqBands(raw) {
-  // 频段默认值与取值范围由后端 spec 决定（audio-spec.js 负责缓存）
-  return trackEqBands({ eq: raw });
-}
-
-function formatBandsGain(value) {
-  return `${value > 0 ? "+" : ""}${value.toFixed(1)}`;
-}
+const trackEqController = createTrackEqController({
+  state,
+  api,
+  player,
+  setStatus,
+});
 
 function openTrackEq(trackId) {
-  const track = state.tracks.find((item) => item.id === trackId);
-  if (!track) return;
-  if (eqTrackId && eqTrackId !== trackId) flushTrackEq();
-  eqTrackId = trackId;
-  eqBands = normalizeEqBands(track.eq);
-  $("trackEqTitle").textContent = `轨道均衡 · ${track.name}`;
-  $("trackEqDialog").classList.remove("hidden");
-  ensureTrackEqPosition();
-  renderTrackEqDialog();
+  return trackEqController.open(trackId);
 }
 
-// EQ 浮动窗口第一次打开时放到工作区右上角，之后可自由拖动
-function ensureTrackEqPosition() {
-  const dialog = $("trackEqDialog");
-  if (!dialog || dialog.dataset.positioned === "1") return;
-  const rect = dialog.getBoundingClientRect();
-  const left = Math.max(8, Math.min(window.innerWidth - rect.width - 280, window.innerWidth - rect.width - 8));
-  dialog.style.left = `${left}px`;
-  dialog.style.top = "72px";
-  dialog.dataset.positioned = "1";
-}
+// 测速对话框：先确认拍号（写入工程），再分析速度；优先 AI（Librosa），不可用时回退内置检测
+let tempoDialogState = null;
 
-function closeTrackEq() {
-  flushTrackEq();
-  eqTrackId = null;
-  eqDragBand = null;
-  $("trackEqDialog").classList.add("hidden");
-}
-
-function renderTrackEqDialog() {
-  const list = $("trackEqBands");
-  if (!list) return;
-  const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
-  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
-  const [qMin, qMax] = AUDIO_SPEC.track_eq.q_range;
-  list.innerHTML = eqBands.map((band, index) => `
-    <div class="teq-band">
-      <span class="teq-index" style="--band-color:${TRACK_EQ_COLORS[index]}">${index + 1}</span>
-      <select data-teq-type="${index}">
-        <option value="lowshelf" ${band.type === "lowshelf" ? "selected" : ""}>低架</option>
-        <option value="peaking" ${band.type === "peaking" ? "selected" : ""}>峰值</option>
-        <option value="highshelf" ${band.type === "highshelf" ? "selected" : ""}>高架</option>
-      </select>
-      <label class="teq-field">频率
-        <input type="number" min="${freqMin}" max="${freqMax}" step="10" value="${Math.round(band.freq)}" data-teq-freq="${index}">
-      </label>
-      <label class="teq-field teq-gain">增益
-        <input type="range" min="${gainMin}" max="${gainMax}" step="0.5" value="${band.gain}" data-teq-gain="${index}">
-        <b data-teq-gainval="${index}">${formatBandsGain(band.gain)}</b>
-      </label>
-      <label class="teq-field">Q
-        <input type="number" min="${qMin}" max="${qMax}" step="0.1" value="${band.q}" data-teq-q="${index}">
-      </label>
-    </div>
-  `).join("");
-
-  list.querySelectorAll("[data-teq-type]").forEach((select) => {
-    select.addEventListener("change", () => {
-      eqBands[Number(select.dataset.teqType)].type = select.value;
-      drawTrackEqCurve();
-      scheduleTrackEqSave();
-    });
-  });
-  list.querySelectorAll("[data-teq-freq]").forEach((input) => {
-    input.addEventListener("input", () => {
-      const index = Number(input.dataset.teqFreq);
-      eqBands[index].freq = clamp(Number(input.value) || freqMin, freqMin, freqMax);
-      drawTrackEqCurve();
-      scheduleTrackEqSave();
-    });
-  });
-  list.querySelectorAll("[data-teq-gain]").forEach((input) => {
-    input.addEventListener("input", () => {
-      const index = Number(input.dataset.teqGain);
-      eqBands[index].gain = clamp(Number(input.value) || 0, gainMin, gainMax);
-      updateTrackEqControls(index);
-      drawTrackEqCurve();
-      scheduleTrackEqSave();
-    });
-  });
-  list.querySelectorAll("[data-teq-q]").forEach((input) => {
-    input.addEventListener("input", () => {
-      const index = Number(input.dataset.teqQ);
-      eqBands[index].q = clamp(Number(input.value) || qMin, qMin, qMax);
-      drawTrackEqCurve();
-      scheduleTrackEqSave();
-    });
-  });
-  drawTrackEqCurve();
-}
-
-function updateTrackEqControls(index) {
-  const list = $("trackEqBands");
-  if (!list) return;
-  const freqInput = list.querySelector(`[data-teq-freq="${index}"]`);
-  if (freqInput) freqInput.value = Math.round(eqBands[index].freq);
-  const gainInput = list.querySelector(`[data-teq-gain="${index}"]`);
-  if (gainInput) gainInput.value = eqBands[index].gain;
-  const valueEl = list.querySelector(`[data-teq-gainval="${index}"]`);
-  if (valueEl) valueEl.textContent = formatBandsGain(eqBands[index].gain);
-}
-
-function eqBandResponse(band, freq) {
-  if (band.type === "peaking") {
-    const octaves = Math.log2(freq / band.freq);
-    const width = 1 / Math.max(0.3, band.q);
-    return band.gain * Math.exp(-(octaves * octaves) / (2 * width * width));
-  }
-  const signed = Math.log2(freq / band.freq) * (band.type === "lowshelf" ? 1 : -1);
-  return band.gain / (1 + Math.exp(signed * 2.2));
-}
-
-function drawTrackEqCurve() {
-  const canvas = $("trackEqCanvas");
-  if (!canvas) return;
-  const dpr = window.devicePixelRatio || 1;
-  const width = canvas.clientWidth || 380;
-  const height = canvas.clientHeight || 200;
-  canvas.width = Math.round(width * dpr);
-  canvas.height = Math.round(height * dpr);
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, width, height);
-
-  const padX = 12;
-  const padY = 12;
-  const [fMin, fMax] = AUDIO_SPEC.track_eq.freq_range;
-  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
-  const px = (freq) => padX + (Math.log(freq / fMin) / Math.log(fMax / fMin)) * (width - padX * 2);
-  const py = (db) => height / 2 - (clamp(db, gainMin, gainMax) / gainMax) * (height / 2 - padY);
-
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.07)";
-  ctx.fillStyle = "rgba(139, 152, 165, 0.75)";
-  ctx.font = "9px sans-serif";
-  [gainMin, gainMin / 2, gainMax / 2, gainMax].forEach((db) => {
-    const y = py(db);
-    ctx.beginPath();
-    ctx.moveTo(padX, y);
-    ctx.lineTo(width - padX, y);
-    ctx.stroke();
-  });
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
-  ctx.beginPath();
-  ctx.moveTo(padX, height / 2);
-  ctx.lineTo(width - padX, height / 2);
-  ctx.stroke();
-  [100, 1000, 10000].forEach((freq) => {
-    const x = px(freq);
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.05)";
-    ctx.beginPath();
-    ctx.moveTo(x, padY);
-    ctx.lineTo(x, height - padY);
-    ctx.stroke();
-    ctx.fillText(freq >= 1000 ? `${freq / 1000}k` : `${freq}`, x - 6, height - 3);
-  });
-
-  ctx.beginPath();
-  const steps = 240;
-  for (let index = 0; index <= steps; index += 1) {
-    const freq = fMin * Math.pow(fMax / fMin, index / steps);
-    let gain = 0;
-    eqBands.forEach((band) => {
-      gain += eqBandResponse(band, freq);
-    });
-    const x = px(freq);
-    const y = py(gain);
-    if (index === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
-  ctx.lineWidth = 1.6;
-  ctx.stroke();
-
-  eqBands.forEach((band, index) => {
-    const x = px(band.freq);
-    const y = py(band.gain);
-    ctx.beginPath();
-    ctx.arc(x, y, eqDragBand === index ? 6 : 4.5, 0, Math.PI * 2);
-    ctx.fillStyle = TRACK_EQ_COLORS[index];
-    ctx.fill();
-    ctx.strokeStyle = eqDragBand === index ? "#ffffff" : "#0d1012";
-    ctx.lineWidth = eqDragBand === index ? 1.8 : 1.4;
-    ctx.stroke();
-    ctx.fillStyle = "rgba(8, 11, 13, 0.85)";
-    ctx.font = "bold 9px sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(String(index + 1), x, y + 0.5);
-  });
-  ctx.textAlign = "start";
-  ctx.textBaseline = "alphabetic";
-}
-
-function scheduleTrackEqSave() {
-  clearTimeout(eqSaveTimer);
-  eqSaveTimer = setTimeout(flushTrackEq, 220);
-}
-
-async function flushTrackEq() {
-  if (!eqTrackId) return;
-  clearTimeout(eqSaveTimer);
-  const trackId = eqTrackId;
-  const track = state.tracks.find((item) => item.id === trackId);
-  if (!track) return;
-  const payload = eqBands.map((band) => ({ ...band }));
-  track.eq = payload;
-  try {
-    await api.patchTrack(trackId, { eq: payload });
-    player.applyMix(state);
-  } catch (error) {
-    setStatus(`轨道 EQ 保存失败：${error.message}`, "error");
-  }
-}
-
-function trackEqPosition(event) {
-  const canvas = $("trackEqCanvas");
-  const rect = canvas.getBoundingClientRect();
-  return { x: event.clientX - rect.left, y: event.clientY - rect.top, width: rect.width, height: rect.height };
-}
-
-function applyTrackEqPointer(x, y, width, height) {
-  if (eqDragBand === null) return;
-  const padX = 12;
-  const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
-  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
-  const ratio = clamp((x - padX) / Math.max(1, width - padX * 2), 0, 1);
-  eqBands[eqDragBand].freq = clamp(
-    freqMin * Math.pow(freqMax / freqMin, ratio), freqMin, freqMax,
-  );
-  eqBands[eqDragBand].gain = clamp(
-    (height / 2 - y) / (height / 2 - 12) * gainMax, gainMin, gainMax,
-  );
-  updateTrackEqControls(eqDragBand);
-  drawTrackEqCurve();
-  scheduleTrackEqSave();
-}
-
-$("btnTrackEqClose").addEventListener("click", closeTrackEq);
-$("btnTrackEqReset").addEventListener("click", () => {
-  eqBands = normalizeEqBands([]);
-  renderTrackEqDialog();
-  scheduleTrackEqSave();
-});
-
-$("trackEqCanvas").addEventListener("pointerdown", (event) => {
-  const pos = trackEqPosition(event);
-  const padX = 12;
-  const [freqMin, freqMax] = AUDIO_SPEC.track_eq.freq_range;
-  const [gainMin, gainMax] = AUDIO_SPEC.track_eq.gain_range;
-  const px = (freq) => padX + (Math.log(freq / freqMin) / Math.log(freqMax / freqMin)) * (pos.width - padX * 2);
-  const py = (db) => pos.height / 2 - (clamp(db, gainMin, gainMax) / gainMax) * (pos.height / 2 - 12);
-  // 在曲线任意位置按下都会抓取最近的频段，而不是只能点中小圆点
-  let nearest = 0;
-  let best = Infinity;
-  eqBands.forEach((band, index) => {
-    const distance = Math.abs(px(band.freq) - pos.x)
-      + Math.abs(py(band.gain) - pos.y) * 0.12;
-    if (distance < best) {
-      best = distance;
-      nearest = index;
-    }
-  });
-  eqDragBand = nearest;
-  $("trackEqCanvas").setPointerCapture(event.pointerId);
-  applyTrackEqPointer(pos.x, pos.y, pos.width, pos.height);
-  event.preventDefault();
-});
-
-$("trackEqCanvas").addEventListener("wheel", (event) => {
-  const pos = trackEqPosition(event);
-  const padX = 12;
-  const px = (freq) => padX + (Math.log(freq / 20) / Math.log(20000 / 20)) * (pos.width - padX * 2);
-  let nearest = 0;
-  let best = Infinity;
-  eqBands.forEach((band, index) => {
-    const distance = Math.abs(px(band.freq) - pos.x);
-    if (distance < best) {
-      best = distance;
-      nearest = index;
-    }
-  });
-  const band = eqBands[nearest];
-  if (!band) return;
-  const factor = event.deltaY < 0 ? 1.15 : 1 / 1.15;
-  band.q = clamp(band.q * factor, 0.1, 10);
-  updateTrackEqControls(nearest);
-  drawTrackEqCurve();
-  scheduleTrackEqSave();
-  event.preventDefault();
-}, { passive: false });
-
-$("trackEqCanvas").addEventListener("dblclick", (event) => {
-  const pos = trackEqPosition(event);
-  const padX = 12;
-  const px = (freq) => padX + (Math.log(freq / 20) / Math.log(20000 / 20)) * (pos.width - padX * 2);
-  let nearest = 0;
-  let best = Infinity;
-  eqBands.forEach((band, index) => {
-    const distance = Math.abs(px(band.freq) - pos.x);
-    if (distance < best) {
-      best = distance;
-      nearest = index;
-    }
-  });
-  const band = eqBands[nearest];
-  if (!band) return;
-  band.gain = 0;
-  updateTrackEqControls(nearest);
-  drawTrackEqCurve();
-  scheduleTrackEqSave();
-});
-
-$("trackEqCanvas").addEventListener("pointermove", (event) => {
-  if (eqDragBand === null) return;
-  const pos = trackEqPosition(event);
-  applyTrackEqPointer(pos.x, pos.y, pos.width, pos.height);
-});
-
-$("trackEqCanvas").addEventListener("pointerup", (event) => {
-  if (eqDragBand === null) return;
-  eqDragBand = null;
-  try {
-    $("trackEqCanvas").releasePointerCapture(event.pointerId);
-  } catch (error) {
-    // 指针可能已释放
-  }
-  flushTrackEq();
-});
-
-// 拖动 EQ 标题栏移动浮动窗口；右下角还可拖拽调整大小
-let eqWindowDrag = null;
-const eqDialogEl = $("trackEqDialog");
-const eqHeadEl = eqDialogEl ? eqDialogEl.querySelector(".eq-dialog-head") : null;
-if (eqHeadEl) {
-  eqHeadEl.addEventListener("pointerdown", (event) => {
-    if (event.target.closest("button")) return;
-    const rect = eqDialogEl.getBoundingClientRect();
-    eqWindowDrag = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
-    eqHeadEl.setPointerCapture(event.pointerId);
-    eqDialogEl.classList.add("dragging");
-    event.preventDefault();
-  });
-  eqHeadEl.addEventListener("pointermove", (event) => {
-    if (!eqWindowDrag) return;
-    const rect = eqDialogEl.getBoundingClientRect();
-    const left = clamp(event.clientX - eqWindowDrag.dx, 4, window.innerWidth - rect.width - 4);
-    const top = clamp(event.clientY - eqWindowDrag.dy, 4, window.innerHeight - 44);
-    eqDialogEl.style.left = `${left}px`;
-    eqDialogEl.style.top = `${top}px`;
-  });
-  const endEqWindowDrag = (event) => {
-    if (!eqWindowDrag) return;
-    eqWindowDrag = null;
-    eqDialogEl.classList.remove("dragging");
-    try {
-      eqHeadEl.releasePointerCapture(event.pointerId);
-    } catch (error) {
-      // 指针可能已释放
-    }
-  };
-  eqHeadEl.addEventListener("pointerup", endEqWindowDrag);
-  eqHeadEl.addEventListener("pointercancel", endEqWindowDrag);
-}
-if (eqDialogEl && typeof ResizeObserver !== "undefined") {
-  const eqResizeObserver = new ResizeObserver(() => {
-    if (!eqDialogEl.classList.contains("hidden")) drawTrackEqCurve();
-  });
-  eqResizeObserver.observe(eqDialogEl);
-}
-
-async function detectProjectBpm() {
+function tempoSourceClip() {
   const selected = selectedClips();
   let clip = null;
   let source = "";
   if (selected.length) {
-    // 选中时以选中片段的实际范围为准（多个选中取最长的一段）
     clip = selected.reduce((best, item) => (
       !best || (item.src_out - item.src_in) > (best.src_out - best.src_in) ? item : best
     ), null);
     source = "选中片段";
   } else {
-    // 未选中时，从第一条有音频的轨道开始，取该轨最长片段
     for (const track of state.tracks) {
       if (!track.clips.length) continue;
       clip = track.clips.reduce((best, item) => (
@@ -7928,36 +9085,215 @@ async function detectProjectBpm() {
       break;
     }
   }
+  return { clip, source };
+}
+
+function openTempoDialog() {
+  const { clip, source } = tempoSourceClip();
   if (!clip) {
     setStatus("时间线里没有可分析的音频", "warn");
     return;
   }
+  tempoDialogState = { clipId: clip.id, source, analyzing: false, error: "", result: null };
+  renderTempoDialog();
+  $("tempoDialog")?.classList.remove("hidden");
+}
+
+function closeTempoDialog() {
+  $("tempoDialog")?.classList.add("hidden");
+  tempoDialogState = null;
+}
+
+function renderTempoDialog() {
+  const body = $("tempoBody");
+  const st = tempoDialogState;
+  if (!body || !st) return;
+  if (st.analyzing) {
+    body.innerHTML = `
+      <div class="tempo-wait"><span class="sep-spinner"></span>正在按 ${escapeHtml(state.timeSig)} 拍号分析速度…</div>
+      <div class="op-desc">AI 节拍识别通常需要几秒；关闭窗口不会中断分析，但结果不会自动应用。</div>`;
+    return;
+  }
+  if (st.result) {
+    const r = st.result;
+    body.innerHTML = `
+      <div class="tempo-result">
+        <div class="tempo-bpm"><b>${r.bpm.toFixed(2)}</b><span>BPM</span></div>
+        <div class="tempo-meta">
+          <span>拍号：<b>${escapeHtml(r.timeSig)}</b></span>
+          <span>分析来源：${escapeHtml(r.method)}</span>
+          ${r.analyzed ? `<span>分析时长：${Number(r.analyzed).toFixed(1)} 秒</span>` : ""}
+          ${r.beats ? `<span>检测到 ${r.beats} 个节拍点</span>` : ""}
+          ${r.key ? `<span>调性：${escapeHtml(r.key)}</span>` : ""}
+          ${r.suggestedTimeSig
+            ? `<span>AI 建议拍号：<b>${escapeHtml(r.suggestedTimeSig)}</b>（置信度 ${r.suggestedConfidence.toFixed(2)}）</span>`
+            : ""}
+        </div>
+      </div>
+      ${r.fallbackNote ? `<div class="op-desc">${escapeHtml(r.fallbackNote)}</div>` : ""}
+      <div class="tempo-actions">
+        ${r.suggestedTimeSig && r.suggestedTimeSig !== r.timeSig
+          ? `<button id="btnTempoUseSuggested" class="chip">改用 ${escapeHtml(r.suggestedTimeSig)} 拍号</button>`
+          : ""}
+        <button id="btnTempoApply" class="primary">应用到项目（${r.bpm.toFixed(2)} BPM）</button>
+        <button id="btnTempoRetry" class="chip">重新分析</button>
+      </div>`;
+    $("btnTempoApply")?.addEventListener("click", applyDetectedTempo);
+    $("btnTempoUseSuggested")?.addEventListener("click", applySuggestedTimeSig);
+    $("btnTempoRetry")?.addEventListener("click", () => {
+      st.result = null;
+      st.error = "";
+      renderTempoDialog();
+    });
+    return;
+  }
+  body.innerHTML = `
+    <div class="tempo-step">
+      <div class="tempo-step-label">第 1 步：先定拍号</div>
+      <label class="field tempo-sig-field">
+        <span>拍号</span>
+        <select id="tempoTimeSig">
+          <option value="4/4">4/4</option>
+          <option value="3/4">3/4</option>
+          <option value="6/8">6/8</option>
+          <option value="5/4">5/4</option>
+          <option value="2/4">2/4</option>
+        </select>
+      </label>
+      <div class="op-desc">分析对象：${escapeHtml(st.source)}。确认拍号后会先写入工程，再分析速度（BPM）。</div>
+      <div class="tempo-step-label">第 2 步：分析速度</div>
+      <div class="op-desc">优先使用 AI（Librosa 节拍识别）分析 BPM、节拍点与调性；未安装 AI 分析工具时自动回退到内置节拍检测。</div>
+    </div>
+    ${st.error ? `<div class="mm-error">${escapeHtml(st.error)}</div>` : ""}
+    <div class="tempo-actions">
+      <button id="btnTempoAnalyze" class="primary">确认拍号并分析速度</button>
+    </div>`;
+  const select = $("tempoTimeSig");
+  if (select) select.value = state.timeSig || "4/4";
+  $("btnTempoAnalyze")?.addEventListener("click", runTempoAnalysis);
+}
+
+async function runTempoAnalysis() {
+  const st = tempoDialogState;
+  if (!st || st.analyzing) return;
+  const timeSig = $("tempoTimeSig")?.value || state.timeSig || "4/4";
+  const clip = findClip(st.clipId);
+  if (!clip) {
+    st.error = "片段已不存在，请重新打开测速窗口";
+    renderTempoDialog();
+    return;
+  }
+  const projectId = state.activeProjectId;
   const button = $("btnDetectBpm");
+  st.analyzing = true;
+  st.error = "";
+  st.result = null;
+  renderTempoDialog();
   if (button) {
     button.disabled = true;
     button.classList.add("busy");
-    button.title = "正在检测 BPM…";
   }
-  setStatus(`正在检测 BPM（${source}）…`);
+  setStatus(`正在分析速度（${st.source}）…`);
   try {
-    const result = await api.detectBpm(clip.asset_id, clip.src_in, clip.src_out);
-    const bpm = Math.round(result.bpm * 100) / 100;
-    await api.updateProject(state.activeProjectId, { bpm });
-    await syncProject({ preserveView: true });
-    player.setMetronome(state.metronome, state);
-    setStatus(
-      `检测完成：BPM ${result.bpm}（${source} · 分析 ${result.analyzed_seconds}s，已应用到项目）`,
-      "ok",
-    );
+    // 先定拍号：写入工程后再测速
+    if (timeSig !== state.timeSig) {
+      state.timeSig = timeSig;
+      draw();
+      player.setMetronome(state.metronome, state);
+      await saveProjectTempo({ time_sig: timeSig }, `拍号已设为 ${timeSig}`);
+    }
+    let detected = null;
+    let fallbackNote = "";
+    try {
+      const { task_id: taskId } = await api.analyzeMusic(clip.id);
+      const data = await waitForTask(taskId, (task) => {
+        const pct = Math.round((task.progress || 0) * 100);
+        setStatus(`AI 速度分析：${task.message || "处理中"} ${pct}%`);
+      });
+      const bpm = Number(data && data.bpm);
+      if (Number.isFinite(bpm) && bpm > 0) {
+        const suggested = Number(data.time_signature);
+        detected = {
+          bpm: Math.round(bpm * 100) / 100,
+          method: "AI 节拍分析（Librosa）",
+          analyzed: Number(data.duration) || 0,
+          beats: (data.beats || []).length,
+          key: data.key
+            ? `${data.key}${data.scale === "minor" ? " 小调" : (data.scale ? " 大调" : "")}`
+            : "",
+          suggestedTimeSig: [2, 3, 4, 5, 6].includes(suggested) ? `${suggested}/4` : "",
+          suggestedConfidence: Number(data.time_signature_confidence) || 0,
+        };
+      }
+    } catch (aiError) {
+      fallbackNote = `AI 分析不可用（${aiError.message}），已改用内置节拍检测。`;
+    }
+    if (!detected) {
+      const result = await api.detectBpm(clip.asset_id, clip.src_in, clip.src_out);
+      const bpm = Number(result && result.bpm);
+      if (!Number.isFinite(bpm) || bpm <= 0) throw new Error("未能估计出速度");
+      detected = {
+        bpm: Math.round(bpm * 100) / 100,
+        method: "内置节拍检测",
+        analyzed: Number(result.analyzed_seconds) || 0,
+        beats: 0,
+        key: "",
+      };
+    }
+    if (state.activeProjectId !== projectId || tempoDialogState !== st) {
+      setStatus(`测速完成：${detected.bpm} BPM（${detected.method}）；窗口已关闭或项目已切换，未自动应用`, "warn");
+      return;
+    }
+    st.result = { ...detected, timeSig, fallbackNote };
+    setStatus(`测速完成：${detected.bpm} BPM（${detected.method}），点击「应用到项目」生效`, "ok");
   } catch (error) {
-    setStatus(`BPM 检测失败：${error.message}`, "error");
+    if (tempoDialogState === st) st.error = `测速失败：${error.message}`;
+    setStatus(`测速失败：${error.message}`, "error");
   } finally {
     if (button) {
       button.disabled = false;
       button.classList.remove("busy");
-      button.title = "测速：选中片段时测选中范围，否则从第一条有音频的轨道自动检测";
+    }
+    if (tempoDialogState === st) {
+      st.analyzing = false;
+      renderTempoDialog();
     }
   }
+}
+
+async function applySuggestedTimeSig() {
+  const st = tempoDialogState;
+  if (!st || !st.result || !st.result.suggestedTimeSig) return;
+  const sig = st.result.suggestedTimeSig;
+  try {
+    state.timeSig = sig;
+    st.result.timeSig = sig;
+    draw();
+    player.setMetronome(state.metronome, state);
+    await saveProjectTempo({ time_sig: sig }, `拍号已改为 AI 建议的 ${sig}`);
+    renderTempoDialog();
+  } catch (error) {
+    setStatus(`拍号保存失败：${error.message}`, "error");
+  }
+}
+
+async function applyDetectedTempo() {
+  const st = tempoDialogState;
+  if (!st || !st.result) return;
+  const { bpm, timeSig } = st.result;
+  try {
+    await api.updateProject(state.activeProjectId, { bpm });
+    await syncProject({ preserveView: true });
+    player.setMetronome(state.metronome, state);
+    setStatus(`BPM 已设为 ${bpm}（${timeSig} 拍号）`, "ok");
+    closeTempoDialog();
+  } catch (error) {
+    setStatus(`应用 BPM 失败：${error.message}`, "error");
+  }
+}
+
+function detectProjectBpm() {
+  openTempoDialog();
 }
 
 $("trackHeaders").addEventListener("click", async (event) => {
@@ -7978,6 +9314,7 @@ $("trackHeaders").addEventListener("click", async (event) => {
     }
     // 和音频轨一样：单击只选中轨道，具体操作交给按钮
     state.activeLyricLane = laneIndex;
+    clearTrackSelection();
     renderTrackHeaders();
     draw();
     const button = event.target.closest("button[data-lyric-head-act]");
@@ -7993,22 +9330,50 @@ $("trackHeaders").addEventListener("click", async (event) => {
   if (!header) return;
   const track = state.tracks.find((item) => item.id === header.dataset.track);
   if (!track) return;
-  state.activeTrackIndex = state.tracks.indexOf(track);
+  const trackIndex = state.tracks.indexOf(track);
+  const nameEl = event.target.closest(".th-name");
+  const volumeLabel = event.target.closest(".th-vol-val");
+  const colorButton = event.target.closest(".th-color");
+  const button = event.target.closest("button[data-act]");
+  // 只有点在轨道头的空白区域 / 名称上才改变轨道选区；
+  // 点 M / S / e（均衡）/ 折叠 / 颜色 / 音量等控件时保留当前片段与歌词选择，
+  // 否则选中片段后再点轨道均衡，右侧检查器会被清空，看起来像“选择丢了”。
+  const headerControl = Boolean(
+    button
+    || event.target.closest(".th-collapse")
+    || event.target.closest("input")
+    || volumeLabel
+    || colorButton
+  );
+  if (!headerControl) {
+    state.activeTrackIndex = trackIndex;
+    // 单击选中 / Ctrl 加减选 / Shift 连续选择；选区变化后统一刷新高亮
+    if (updateTrackSelection(track, trackIndex, event)) applyTrackSelectionChange();
+  }
 
-  if (event.target.closest(".th-name")) {
+  if (nameEl) {
     renderTrackHeaders();
     renameTrack(track);
     return;
   }
-  const volumeLabel = event.target.closest(".th-vol-val");
   if (volumeLabel) {
     editTrackVolume(track, volumeLabel.querySelector(".vol-num") || volumeLabel);
     return;
   }
+  if (colorButton) {
+    // 这个菜单由左键单击打开；阻止冒泡，否则 document click 会立刻把它关掉
+    event.stopPropagation();
+    const rect = colorButton.getBoundingClientRect();
+    showContextMenu(rect.left - 6, rect.bottom + 4, trackColorMenuItems(track));
+    return;
+  }
 
-  const button = event.target.closest("button[data-act]");
   if (!button) return;
 
+  if (button.dataset.act === "collapse") {
+    toggleTrackCollapsed(track.id);
+    return;
+  }
   if (button.dataset.act === "eq") {
     openTrackEq(track.id);
     return;
@@ -8104,7 +9469,13 @@ $("trackHeaders").addEventListener("contextmenu", (event) => {
   if (!track) return;
   const index = state.tracks.indexOf(track);
   state.activeTrackIndex = index;
-  renderTrackHeaders();
+  // 右键未选中的轨道时改为只选中它；已在选区内则保留整组选区
+  if (!hasTrackSelection() || !state.selectedTrackIds.has(track.id)) {
+    updateTrackSelection(track, index, {});
+    applyTrackSelectionChange();
+  } else {
+    renderTrackHeaders();
+  }
   showContextMenu(event.clientX, event.clientY, trackContextItems(track, index));
 });
 
@@ -8138,9 +9509,42 @@ $("btnStop").addEventListener("click", stopPlayback);
 
 $("btnLoop").addEventListener("click", () => {
   state.loop = !state.loop;
-  $("btnLoop").classList.toggle("active", state.loop);
-  setStatus(state.loop ? "循环播放已开启" : "循环播放已关闭");
+  // 第一次开启循环且还没有左右标记时，默认标记整段工程，
+  // 这样时间尺上立刻能看到循环区间，再拖两端调整。
+  if (state.loop && !currentLoopRange()) {
+    const end = projectEnd();
+    if (end > 0.1) setLoopRange(0, end, "");
+  }
+  updateLoopRangeUi();
+  draw();
+  const range = currentLoopRange();
+  if (state.loop) {
+    setStatus(
+      range
+        ? `循环播放已开启：${formatDuration(range.start)} – ${formatDuration(range.end)}（拖时间尺两端可调整）`
+        : "循环播放已开启：在时间尺上右键可设置循环起止点",
+    );
+  } else {
+    setStatus("循环播放已关闭");
+  }
 });
+
+// 播放头跟随模式：翻页 / 连续 / 不跟随
+const followModeSelect = $("followMode");
+if (followModeSelect) {
+  followModeSelect.value = state.followMode;
+  followModeSelect.addEventListener("change", () => {
+    const mode = FOLLOW_MODES.includes(followModeSelect.value) ? followModeSelect.value : "page";
+    state.followMode = mode;
+    state.followResumeAt = 0;
+    try {
+      localStorage.setItem("musicx.followMode", mode);
+    } catch (error) {
+      // 隐私模式下忽略持久化失败
+    }
+    setStatus(`播放头跟随：${FOLLOW_MODE_LABELS[mode]}`);
+  });
+}
 
 async function saveProjectTempo(patch, message) {
   try {
@@ -8191,6 +9595,7 @@ $("btnSpectrum").addEventListener("click", () => {
 
 $("btnSplit").addEventListener("click", splitSelected);
 $("btnAddTrack").addEventListener("click", (event) => {
+  event.stopPropagation();
   const rect = event.currentTarget.getBoundingClientRect();
   showContextMenu(rect.left, rect.bottom + 4, [
     { label: "添加音频轨", action: addTrack },
@@ -8220,6 +9625,8 @@ $("tracksManageList").addEventListener("click", (event) => {
   }
 });
 $("btnDetectBpm").addEventListener("click", detectProjectBpm);
+$("btnTempoClose")?.addEventListener("click", closeTempoDialog);
+$("btnTempoCancel")?.addEventListener("click", closeTempoDialog);
 $("btnMetronome").addEventListener("click", () => {
   state.metronome = !state.metronome;
   $("btnMetronome").classList.toggle("active", state.metronome);
@@ -8231,13 +9638,14 @@ $("btnMetronome").addEventListener("click", () => {
 // 播放头时钟走，所以不需要给它们单独做一套"加速"，也不会错位。
 async function applyPlayRate(value) {
   const rate = clampRate(value);
+  // 必须先按旧速率取当前素材时间，再改速率；否则旧时间会被新速率放大导致跳点
+  const position = player.playing ? player.currentTime() : null;
   state.playRate = rate;
   player.setRate(rate);
   const select = $("playRate");
   if (select) select.classList.toggle("engaged", Math.abs(rate - 1) > 0.001);
-  if (player.playing) {
+  if (position !== null) {
     // 播放中改速度：从当前播放头重新调度，素材时间点不变
-    const position = player.currentTime();
     state.playhead = position;
     try {
       const result = await player.play(position, state);
@@ -8288,7 +9696,7 @@ $("gotoDialog").addEventListener("click", (event) => {
   if (event.target.id === "gotoDialog") $("gotoDialog").classList.add("hidden");
 });
 $("btnMarker").addEventListener("click", addMarker);
-$("btnDelete").addEventListener("click", deleteAllSelected);
+$("btnDelete").addEventListener("click", () => deleteWithShortcut(false));
 $("btnExport").addEventListener("click", openExportDialog);
 $("btnExportClose").addEventListener("click", () => $("exportDialog").classList.add("hidden"));
 $("btnExportCancel").addEventListener("click", () => $("exportDialog").classList.add("hidden"));
@@ -8302,9 +9710,14 @@ $("exportChannels").addEventListener("change", updateExportForm);
 $("exportBitDepth").addEventListener("change", updateExportForm);
 $("exportBitrate").addEventListener("change", updateExportForm);
 $("exportLyricsFile").addEventListener("change", updateExportForm);
+$("exportLoopRange")?.addEventListener("change", updateExportForm);
 $("btnFit").addEventListener("click", fitView);
 $("btnZoomIn").addEventListener("click", () => setZoom(state.pxPerSec * 2, viewCenterTime()));
 $("btnZoomOut").addEventListener("click", () => setZoom(state.pxPerSec / 2, viewCenterTime()));
+$("locatorL")?.addEventListener("click", () => seek(currentLocators().left));
+$("locatorR")?.addEventListener("click", () => seek(currentLocators().right));
+bindLocatorEditor("left");
+bindLocatorEditor("right");
 $("btnUndo").addEventListener("click", undoEdit);
 $("btnRedo").addEventListener("click", redoEdit);
 
@@ -8374,7 +9787,7 @@ window.addEventListener("keydown", (event) => {
       }
       if (event.key === "Delete" || event.key === "Backspace") {
         event.preventDefault();
-        deleteAllSelected();
+        deleteWithShortcut(event.shiftKey);
         return;
       }
       if (event.key === "Enter") {
@@ -8466,7 +9879,7 @@ window.addEventListener("keydown", (event) => {
     togglePlay();
   } else if (event.key === "Delete" || event.key === "Backspace") {
     event.preventDefault();
-    deleteAllSelected();
+    deleteWithShortcut(event.shiftKey);
   } else if (event.key.toLowerCase() === "s") {
     splitSelected();
   } else if (event.key.toLowerCase() === "l") {

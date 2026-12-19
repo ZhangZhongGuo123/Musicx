@@ -7,23 +7,29 @@
 from __future__ import annotations
 
 import json
+import math
 
 
 def _no_filter(name: str) -> bool:
     return False
 
 
+# Web Audio 的 lowshelf / highshelf 使用固定斜率 S=1，等价于 Q = 1/√2
+SHELF_WIDTH = 0.70710678
+
+
 AUDIO_SPEC = {
     "track_eq": {
         "bands": [
-            {"type": "lowshelf", "freq": 80, "gain": 0, "q": 0.7},
-            {"type": "peaking", "freq": 500, "gain": 0, "q": 1.0},
-            {"type": "peaking", "freq": 3000, "gain": 0, "q": 1.0},
-            {"type": "highshelf", "freq": 12000, "gain": 0, "q": 0.7},
+            {"type": "lowshelf", "freq": 80, "gain": 0, "q": 0.7, "enabled": True},
+            {"type": "peaking", "freq": 500, "gain": 0, "q": 1.0, "enabled": True},
+            {"type": "peaking", "freq": 3000, "gain": 0, "q": 1.0, "enabled": True},
+            {"type": "highshelf", "freq": 12000, "gain": 0, "q": 0.7, "enabled": True},
         ],
+        "max_bands": 8,
         "freq_range": [20, 20000],
         "q_range": [0.1, 10],
-        "gain_range": [-18, 18],
+        "gain_range": [-24, 24],
     },
     # 淡入淡出：tri 在 FFmpeg 里就是线性振幅，与前端 gain ramp 一致
     "fade": {"curve": "tri", "linear_amplitude": True},
@@ -46,43 +52,81 @@ def parse_track_eq(value) -> list[dict]:
     gain_min, gain_max = spec["gain_range"]
     q_min, q_max = spec["q_range"]
     bands = []
-    for item in data[: len(spec["bands"])]:
+    allowed_types = {
+        "lowpass", "highpass", "lowshelf", "peaking", "highshelf", "notch", "bandpass",
+    }
+    allowed_slopes = {12, 24, 36, 48}
+    for item in data[: spec["max_bands"]]:
         if not isinstance(item, dict):
             continue
         kind = str(item.get("type") or "peaking")
-        if kind not in {"lowshelf", "peaking", "highshelf"}:
+        if kind not in allowed_types:
             kind = "peaking"
         try:
             freq = max(float(freq_min), min(float(freq_max), float(item.get("freq", 1000))))
             gain = max(float(gain_min), min(float(gain_max), float(item.get("gain", 0))))
             q = max(float(q_min), min(float(q_max), float(item.get("q", 0.8))))
+            slope = int(item.get("slope", 24))
         except (TypeError, ValueError):
             continue
+        enabled_value = item.get("enabled", True)
+        enabled = (
+            enabled_value
+            if isinstance(enabled_value, bool)
+            else bool(enabled_value) if enabled_value in (0, 1) else True
+        )
         bands.append({
             "type": kind,
             "freq": round(freq, 1),
             "gain": round(gain, 2),
             "q": round(q, 2),
+            "enabled": enabled,
+            "slope": slope if slope in allowed_slopes else 24,
         })
     return bands
 
 
+def butterworth_stage_qs(slope: int) -> list[float]:
+    sections = max(1, min(4, int(slope) // 12))
+    order = sections * 2
+    return [
+        1 / (2 * math.cos((2 * index + 1) * math.pi / (2 * order)))
+        for index in range(sections)
+    ]
+
+
 def eq_filters_for_bands(bands: list[dict], filter_available=None) -> list[str]:
-    filter_available = filter_available or _no_filter
     """把轨道 EQ 频段转换为 FFmpeg 滤镜。"""
+    filter_available = filter_available or _no_filter
     filters = []
     for band in bands:
+        if band.get("enabled", True) is False:
+            continue
         gain = float(band.get("gain", 0) or 0)
-        if abs(gain) < 0.01:
+        kind = band.get("type", "peaking")
+        if kind in {"lowshelf", "highshelf", "peaking"} and abs(gain) < 0.01:
             continue
         freq = float(band.get("freq", 1000))
         q = float(band.get("q", 0.8))
-        kind = band.get("type", "peaking")
+        if kind in {"lowpass", "highpass"}:
+            if not filter_available(kind):
+                raise ValueError(f"FFmpeg 缺少 {kind} 滤镜，无法导出轨道 EQ")
+            filters.extend(
+                f"{kind}=f={freq:.1f}:t=q:w={stage_q:.6f}:p=2"
+                for stage_q in butterworth_stage_qs(int(band.get("slope", 24)))
+            )
+        elif kind in {"bandpass", "notch"}:
+            filter_name = "bandpass" if kind == "bandpass" else "bandreject"
+            if not filter_available(filter_name):
+                raise ValueError(f"FFmpeg 缺少 {filter_name} 滤镜，无法导出轨道 EQ")
+            filters.append(f"{filter_name}=f={freq:.1f}:t=q:w={q:.2f}")
         if kind == "lowshelf" and filter_available("lowshelf"):
-            filters.append(f"lowshelf=f={freq:.1f}:g={gain:.1f}")
+            # 与 Web Audio BiquadFilter lowshelf 对齐：搁架固定斜率 S=1，
+            # 等价于 q≈0.7071；FFmpeg 默认 width=0.5（S=0.5）曲线明显更钝。
+            filters.append(f"lowshelf=f={freq:.1f}:g={gain:.1f}:w={SHELF_WIDTH:.4f}")
         elif kind == "highshelf" and filter_available("highshelf"):
-            filters.append(f"highshelf=f={freq:.1f}:g={gain:.1f}")
-        else:
+            filters.append(f"highshelf=f={freq:.1f}:g={gain:.1f}:w={SHELF_WIDTH:.4f}")
+        elif kind == "peaking" or kind in {"lowshelf", "highshelf"}:
             filters.append(f"equalizer=f={freq:.1f}:t=q:w={q:.2f}:g={gain:.1f}")
     return filters
 

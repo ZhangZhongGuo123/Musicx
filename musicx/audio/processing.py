@@ -10,6 +10,7 @@ import math
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -24,6 +25,18 @@ ASSET_DIR = Path("data") / "assets"
 FFMPEG = "ffmpeg"
 
 _db_path = None
+_rack_locks_guard = threading.Lock()
+_rack_locks: dict[str, threading.Lock] = {}
+_rack_last_revision: dict[tuple[str, str], float] = {}
+
+
+def _clip_rack_lock(clip_id: str) -> threading.Lock:
+    with _rack_locks_guard:
+        lock = _rack_locks.get(clip_id)
+        if lock is None:
+            lock = threading.Lock()
+            _rack_locks[clip_id] = lock
+        return lock
 
 
 def configure(asset_dir: Path, ffmpeg: str, db_path_getter) -> None:
@@ -76,7 +89,13 @@ def _source_render_args(source: sqlite3.Row, chain: list[str], output: Path) -> 
     ]
 
 
-def apply_clip_rack(clip: sqlite3.Row, steps: list[dict], label: str = "效果") -> dict:
+def apply_clip_rack(
+    clip: sqlite3.Row,
+    steps: list[dict],
+    label: str = "效果",
+    revision: float | None = None,
+    session_id: str = "",
+) -> dict:
     """把片段的效果机架渲染成素材，并把片段指过去（自动应用的后端）。
 
     两条规则：
@@ -85,8 +104,52 @@ def apply_clip_rack(clip: sqlite3.Row, steps: list[dict], label: str = "效果")
     - 有可执行效果：**永远从原件出发**重新渲染，写一个新素材。因为每次重算的输入
       都是未处理的原件，反复调参不会叠加失真、也不会越改越糊——这是"自动应用"
       能安全存在的前提。
+
+    同一片段的多请求串行执行；携带 revision 时，较旧的请求不会覆盖较新的结果。
     """
+    clip_id = str(clip["id"])
+    session_key = str(session_id or "")[:128]
+    with _clip_rack_lock(clip_id):
+        result = _apply_clip_rack_locked(
+            clip, steps, label, revision, session_key
+        )
+        if revision is not None and not result.get("stale"):
+            key = (clip_id, session_key)
+            previous = _rack_last_revision.get(key)
+            if previous is None or revision > previous:
+                _rack_last_revision[key] = revision
+        return result
+
+
+def _apply_clip_rack_locked(
+    clip: sqlite3.Row,
+    steps: list[dict],
+    label: str,
+    revision: float | None,
+    session_id: str = "",
+) -> dict:
     from musicx.audio.effects import build_chain
+
+    if revision is not None:
+        fresh = query_one("SELECT * FROM clips WHERE id = ?", (clip["id"],))
+        if fresh is None:
+            raise LookupError("片段不存在")
+        clip = fresh
+        last = _rack_last_revision.get((str(clip["id"]), session_id))
+        if last is not None and revision < last:
+            current_asset = query_one(
+                "SELECT * FROM assets WHERE id = ?", (clip["asset_id"],)
+            )
+            if current_asset is None:
+                raise LookupError("片段引用的素材不存在")
+            return {
+                "clip": serialize_clip(clip),
+                "asset": serialize_asset(current_asset),
+                "reverted": False,
+                "stale": True,
+                "command": "",
+                "elapsed": 0.0,
+            }
 
     current = query_one("SELECT * FROM assets WHERE id = ?", (clip["asset_id"],))
     if current is None:

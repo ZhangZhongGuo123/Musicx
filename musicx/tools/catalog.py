@@ -75,7 +75,7 @@ TOOLS = [
         "category": "separation",
         "required": False,
         "gpu_capable": True,
-        "tagline": "326 个模型 · 新一代 SOTA 合集",
+        "tagline": "官方模型目录 · 新一代 SOTA 合集",
         "desc": (
             "当前业内主流的开源分离模型合集：BS / Mel-Band RoFormer、Conformer、"
             "MDX23C、SCNet、Bandit v1/v2、Apollo 修复、HTDemucs 与 UVR VR，"

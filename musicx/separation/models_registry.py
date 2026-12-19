@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS model_meta (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS model_root_prefs (
+    path TEXT PRIMARY KEY,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS runtimes (
     engine TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'python',
@@ -184,14 +190,61 @@ def user_roots() -> list[dict]:
     ]
 
 
+def _norm_root(path: str) -> str:
+    try:
+        return str(Path(path).expanduser().resolve())
+    except OSError:
+        return str(Path(path).expanduser())
+
+
+def root_entry(path: str) -> dict | None:
+    """按路径查一个扫描目录（容忍大小写 / 斜杠差异）。"""
+    wanted = _norm_root(path)
+    for item in roots():
+        if item["path"] == path or _norm_root(item["path"]) == wanted:
+            return item
+    return None
+
+
+def root_prefs() -> dict[str, bool]:
+    """读取每个扫描目录的启用开关（没记录过的默认启用）。"""
+    try:
+        with closing(connect()) as conn:
+            rows = conn.execute(
+                "SELECT path, enabled FROM model_root_prefs"
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    return {row["path"]: bool(row["enabled"]) for row in rows}
+
+
+def set_root_enabled(path: str, enabled: bool) -> str:
+    """启用/停用某个扫描目录；目录本身不动，下次扫描时生效。"""
+    target = _norm_root(path)
+    with closing(connect()) as conn, conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO model_root_prefs(path, enabled, updated_at) "
+            "VALUES(?, ?, ?)",
+            (target, 1 if enabled else 0, now_iso()),
+        )
+    return target
+
+
 def roots() -> list[dict]:
-    """合并内置与用户添加的目录，按路径去重（用户配置优先）。"""
+    """合并内置与用户添加的目录，按路径去重（用户配置优先），附带启用开关。"""
     merged: dict[str, dict] = {}
     for item in default_roots():
         merged.setdefault(item["path"], item)
     for item in user_roots():
         merged[item["path"]] = item
-    return list(merged.values())
+    prefs = root_prefs()
+    result = []
+    for path, item in merged.items():
+        enabled = prefs.get(path)
+        if enabled is None:
+            enabled = prefs.get(_norm_root(path), True)
+        result.append({**item, "enabled": bool(enabled)})
+    return result
 
 
 def add_root(path: str, engine: str = "any", source: str = "user") -> dict:
@@ -202,13 +255,20 @@ def add_root(path: str, engine: str = "any", source: str = "user") -> dict:
         raise ValueError("engine 只能是 demucs / uvr / any")
     if source not in {"user", "discovered", "managed"}:
         raise ValueError("source 只能是 user / discovered / managed")
+    resolved = str(target.resolve())
     with closing(connect()) as conn, conn:
         conn.execute(
             "INSERT OR REPLACE INTO model_roots(path, engine, source, added_at) "
             "VALUES(?, ?, ?, ?)",
-            (str(target.resolve()), engine, source, now_iso()),
+            (resolved, engine, source, now_iso()),
         )
-    return {"path": str(target.resolve()), "engine": engine, "source": source}
+        # 重新添加一个曾停用的目录 = 重新启用
+        conn.execute(
+            "INSERT OR REPLACE INTO model_root_prefs(path, enabled, updated_at) "
+            "VALUES(?, 1, ?)",
+            (resolved, now_iso()),
+        )
+    return {"path": resolved, "engine": engine, "source": source, "enabled": True}
 
 
 MODEL_ROOT_KEY = "model_root"
@@ -251,9 +311,10 @@ def get_model_root() -> str:
 
 
 def remove_root(path: str) -> bool:
-    target = str(Path(path).expanduser().resolve())
+    target = _norm_root(path)
     with closing(connect()) as conn, conn:
         cursor = conn.execute("DELETE FROM model_roots WHERE path = ?", (target,))
+        conn.execute("DELETE FROM model_root_prefs WHERE path = ?", (target,))
     return cursor.rowcount > 0
 
 
@@ -309,7 +370,7 @@ def scan() -> dict:
         skipped = 0
         records: list[tuple] = []
         live_paths: set[str] = set()
-        root_items = roots()
+        root_items = [item for item in roots() if item.get("enabled", True)]
         incomplete_roots: set[Path] = set()
 
         for root in root_items:
@@ -1004,6 +1065,12 @@ def best_home(engine: str) -> str | None:
     return row["home"] if row else None
 
 
+def _root_model_count(path: str, files: list[str]) -> int:
+    prefix = path.rstrip("\\/") + os.sep
+    lowered = prefix.lower()
+    return sum(1 for item in files if item.lower().startswith(lowered))
+
+
 def status() -> dict:
     with closing(connect()) as conn:
         total = conn.execute("SELECT COUNT(*) FROM model_files").fetchone()[0]
@@ -1013,15 +1080,21 @@ def status() -> dict:
                 "SELECT engine, COUNT(*) AS count FROM model_files GROUP BY engine"
             ).fetchall()
         }
+        files = [row["path"] for row in conn.execute("SELECT path FROM model_files")]
+    root_items = []
+    for item in roots():
+        is_dir = Path(item["path"]).is_dir()
+        root_items.append({
+            **item,
+            "exists": is_dir,
+            "model_count": _root_model_count(item["path"], files) if is_dir else 0,
+        })
     return {
         "db": str(DB_PATH),
         "total": total,
         "by_engine": by_engine,
         "last_scan": last_scan(),
         "model_root": get_model_root(),
-        "roots": [
-            {**item, "exists": Path(item["path"]).is_dir()}
-            for item in roots()
-        ],
+        "roots": root_items,
         "runtimes": runtimes(),
     }

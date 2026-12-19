@@ -6,6 +6,7 @@ compose_render 是纯函数：项目、轨道、片段都由调用方查好后�
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 from musicx.audio.audio import (
@@ -84,6 +85,34 @@ def compose_render(
     bitrate = int(opts.get("bitrate") or 320)
     if bitrate not in EXPORT_BITRATES:
         bitrate = 320
+    try:
+        master_volume = float(opts.get("master_volume", 1.0))
+    except (TypeError, ValueError):
+        master_volume = 1.0
+    if not (0.0 <= master_volume <= 1.5):
+        master_volume = 1.0
+    # 循环区间导出：只截取指定时间范围（导出对话框勾选「仅导出循环区间」时传入）
+    range_start = None
+    range_end = None
+    raw_start = opts.get("range_start")
+    raw_end = opts.get("range_end")
+    if raw_start is not None or raw_end is not None:
+        if raw_start is None or raw_end is None:
+            raise ValueError("循环区间参数不完整")
+        try:
+            parsed_start = float(raw_start)
+            parsed_end = float(raw_end)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("循环区间参数不合法") from exc
+        if (
+            not math.isfinite(parsed_start)
+            or not math.isfinite(parsed_end)
+            or parsed_start < 0
+            or parsed_end <= parsed_start + 0.01
+        ):
+            raise ValueError("循环区间参数不合法")
+        range_start = parsed_start
+        range_end = parsed_end
     channel_layout = "stereo" if channels == 2 else "mono"
     if not tracks:
         return empty_render()
@@ -190,13 +219,32 @@ def compose_render(
             f"{inputs}amix=inputs={len(rows)}:normalize=0:dropout_transition=0[out]"
         )
 
+    # 循环区间：先裁剪时间范围，再套总电平，保证范围外的声音不会漏出去
+    out_label = "[out]"
+    if range_start is not None and range_end is not None:
+        trimmed_start = max(0.0, range_start)
+        trimmed_end = min(range_end, duration) if duration > 0 else range_end
+        if trimmed_end - trimmed_start <= 0.01:
+            raise ValueError("循环区间不在项目时间线内")
+        filters.append(
+            f"[out]atrim=start={trimmed_start:.6f}:end={trimmed_end:.6f},"
+            "asetpts=PTS-STARTPTS[range]"
+        )
+        out_label = "[range]"
+        duration = trimmed_end - trimmed_start
+
+    # 混音面板的总电平：与播放端 masterGain 使用同一个倍数，试听和导出保持一致
+    if abs(master_volume - 1.0) > 1e-4:
+        filters.append(f"{out_label}volume={master_volume:.4f}[master]")
+        out_label = "[master]"
+
     filter_complex = ";".join(filters)
     args = [ffmpeg, "-y"]
     for path in input_paths:
         args += ["-i", path]
     args += [
         "-filter_complex", filter_complex,
-        "-map", "[out]",
+        "-map", out_label,
         "-ar", str(sample_rate), "-ac", str(channels),
         *export_codec_args(fmt, bit_depth, bitrate),
         str(target),

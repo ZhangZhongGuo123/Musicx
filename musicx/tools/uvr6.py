@@ -59,7 +59,7 @@ _MODEL_TYPE_GROUP = {
     "Orchestra": "多轨 / 分乐器",
     "Denoise": "降噪 / 去混响",
     "Dereverb": "降噪 / 去混响",
-    "Specialty": "降噪 / 去混响",
+    "Specialty": "其他",
     "Karaoke": "卡拉 OK / 主唱和声",
     "Backing Vocals": "卡拉 OK / 主唱和声",
 }

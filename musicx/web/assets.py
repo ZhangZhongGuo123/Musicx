@@ -1,0 +1,218 @@
+"""Asset upload, waveform, spectrum, and deletion routes."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from pathlib import Path
+
+from flask import Blueprint, Response, abort, jsonify, request, send_file
+
+from musicx.web.runtime import runtime
+
+
+bp = Blueprint("musicx_assets", __name__)
+
+
+@bp.post("/api/assets")
+def api_upload_asset():
+    upload = request.files.get("file")
+    if upload is None or not upload.filename:
+        return runtime.json_error("没有收到文件")
+
+    suffix = Path(upload.filename).suffix.lower() or ".bin"
+    asset_id = uuid.uuid4().hex
+    path = runtime.ASSET_DIR / f"{asset_id}{suffix}"
+    upload.save(path)
+
+    # 视频容器先抽音轨：data/ 只留音频，播放和解码都不用等整段画面。
+    display_name = upload.filename
+    if runtime.media.is_video_name(upload.filename):
+        try:
+            path = runtime.media.extract_audio_track(path, asset_id)
+        except RuntimeError as exc:
+            path.unlink(missing_ok=True)
+            return runtime.json_error(str(exc))
+        display_name = f"{Path(upload.filename).stem}（视频音轨）{path.suffix}"
+
+    try:
+        asset = runtime.add_asset(
+            path, display_name, runtime.active_project()["id"], asset_id=asset_id
+        )
+    except Exception as exc:  # noqa: BLE001
+        path.unlink(missing_ok=True)
+        return runtime.json_error(f"无法读取音频：{exc}")
+    return jsonify(asset), 201
+
+
+@bp.get("/api/assets/<asset_id>/file")
+def api_asset_file(asset_id: str):
+    row = runtime.query_one(
+        "SELECT path, play_path FROM assets WHERE id = ?", (asset_id,)
+    )
+    if row is None:
+        abort(404)
+    return send_file(row["play_path"] or row["path"], conditional=True)
+
+
+@bp.get("/api/assets/<asset_id>/peaks")
+def api_asset_peaks(asset_id: str):
+    row = runtime.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    start = request.args.get("start", type=float)
+    end = request.args.get("end", type=float)
+    buckets = request.args.get("buckets", type=int)
+    if start is not None and end is not None and buckets:
+        start = max(0.0, start)
+        end = min(float(row["duration"]), end)
+        if end <= start:
+            return jsonify([])
+        peaks = runtime.compute_peak_window(
+            Path(row["path"]),
+            start,
+            end - start,
+            min(4000, max(64, buckets)),
+            int(row["sample_rate"]),
+            normalize=False,
+        )
+        # 用整段素材的固定最大峰值做归一化，滚动时波形细节保持一致。
+        if peaks:
+            gain = runtime.asset_peak_gain(asset_id, Path(row["path"]))
+            peaks = [round(min(1.0, value / gain), 3) for value in peaks]
+        return jsonify(peaks)
+    peak_path = runtime.PEAK_DIR / f"{asset_id}.json"
+    marker = runtime.PEAK_DIR / f"{asset_id}.v2"
+    if peak_path.exists() and marker.exists():
+        return send_file(peak_path, mimetype="application/json")
+    try:
+        peaks = runtime.compute_peaks(Path(row["path"]), float(row["duration"]))
+        runtime.write_peak_cache(asset_id, peaks)
+        return jsonify(peaks)
+    except Exception:  # noqa: BLE001
+        if peak_path.exists():
+            return send_file(peak_path, mimetype="application/json")
+        return jsonify([])
+
+
+@bp.get("/api/assets/<asset_id>/wave")
+def api_asset_wave(asset_id: str):
+    """波形金字塔元数据；长素材后台构建，首次请求返回 202。"""
+    row = runtime.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    if not runtime.is_wave_cache_fresh(row):
+        state = runtime.wave_build_state(asset_id)
+        if state == "failed":
+            return runtime.json_error("波形缓存生成失败", 500)
+        runtime.start_wave_build(row)
+        return jsonify({"asset_id": asset_id, "status": "building"}), 202
+    meta = runtime.read_wave_meta(asset_id)
+    if not meta:
+        return runtime.json_error("波形缓存生成失败", 500)
+    return jsonify({
+        "asset_id": asset_id,
+        "v": meta["v"],
+        "rate": meta["rate"],
+        "total": meta["total"],
+        "duration": meta["duration"],
+        "gain": meta["gain"],
+        "base_bucket": meta["base_bucket"],
+        "pcm": bool(meta.get("pcm")),
+        "pcm_rate": meta.get("pcm_rate") or meta["rate"],
+        "levels": meta["levels"],
+    })
+
+
+@bp.get("/api/assets/<asset_id>/wave/level/<int:level>")
+def api_asset_wave_level(asset_id: str, level: int):
+    """按桶区间读取某一级的 min/max 数据（int16 交错，4 字节一桶）。"""
+    row = runtime.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    meta = runtime.ensure_wave_cache(row)
+    levels = (meta or {}).get("levels") or []
+    if level < 0 or level >= len(levels):
+        abort(404)
+    info = levels[level]
+    try:
+        start = int(request.args.get("from", 0))
+        count = int(request.args.get("count", 2048))
+    except (TypeError, ValueError):
+        return runtime.json_error("参数不合法")
+    start = max(0, min(int(info["count"]), start))
+    count = max(0, min(int(info["count"]) - start, min(count, 65536)))
+    wave_path, _, _ = runtime.wave_paths(asset_id)
+    try:
+        with wave_path.open("rb") as handle:
+            handle.seek(int(info["offset"]) + start * 4)
+            data = handle.read(count * 4)
+    except OSError:
+        return runtime.json_error("波形缓存缺失", 500)
+    response = Response(data, mimetype="application/octet-stream")
+    response.headers["X-Bucket"] = str(info["bucket"])
+    response.headers["X-From"] = str(start)
+    response.headers["X-Count"] = str(len(data) // 4)
+    response.headers["ETag"] = f'W"{meta["mtime"]}-{info["bucket"]}-{start}-{count}"'
+    response.headers["Cache-Control"] = "public, max-age=600"
+    return response
+
+
+@bp.get("/api/assets/<asset_id>/spectrum")
+def api_asset_spectrum(asset_id: str):
+    """按素材生成频谱图并缓存，供时间线切换频谱视图使用。"""
+    row = runtime.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+    if not runtime.has_filter("showspectrumpic"):
+        return runtime.json_error("当前 FFmpeg 不支持频谱图生成", 501)
+
+    duration = float(row["duration"]) or 0.0
+    width = request.args.get("width", type=int) or int(
+        min(8192, max(1024, duration * 60))
+    )
+    width = max(256, min(8192, int(round(width / 256.0)) * 256))
+    height = request.args.get("height", type=int) or 240
+    height = max(64, min(512, int(round(height / 16.0)) * 16))
+
+    target = runtime.SPEC_DIR / f"{asset_id}_{width}x{height}.png"
+    if not target.exists():
+        command = [
+            runtime.FFMPEG, "-v", "error", "-y", "-i", row["path"],
+            "-lavfi",
+            f"showspectrumpic=s={width}x{height}:legend=0:scale=log:color=intensity",
+            "-frames:v", "1", str(target),
+        ]
+        try:
+            result = runtime.subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+            )
+            ok = result.returncode == 0 and target.exists()
+        except runtime.subprocess.TimeoutExpired:
+            ok = False
+        if not ok:
+            target.unlink(missing_ok=True)
+            return runtime.json_error("频谱图生成失败", 500)
+    return send_file(target, mimetype="image/png", conditional=True)
+
+
+@bp.delete("/api/assets/<asset_id>")
+def api_delete_asset(asset_id: str):
+    asset = runtime.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if asset is None:
+        return runtime.json_error("素材不存在", 404)
+    if runtime.query_one(
+        "SELECT id FROM clips WHERE asset_id = ? LIMIT 1", (asset_id,)
+    ):
+        return runtime.json_error("素材正在被片段使用，请先删除相关片段", 400)
+    for remix in runtime.query_all("SELECT * FROM remixes"):
+        if any(stem["asset_id"] == asset_id for stem in json.loads(remix["stems"])):
+            return runtime.json_error("素材属于再平衡分轨，无法删除", 400)
+    # 只摘数据库行：撤销要能还原素材，物理文件交给存储清理回收。
+    runtime.execute("DELETE FROM assets WHERE id = ?", (asset_id,))
+    return jsonify({"ok": True, "reclaim": "storage-cleanup"})

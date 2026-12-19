@@ -20,7 +20,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from musicx.core import db, media, tasks
+from musicx.core import db, media, status_cache, tasks
 from musicx.engines import base as engine_base
 from musicx.engines import registry as engine_registry
 from musicx.separation import models_registry
@@ -62,6 +62,8 @@ def configure(base_dir: Path, data_dir: Path, export_dir: Path, ffmpeg: str, db_
     ASSET_DIR = DATA_DIR / "assets"
     FFMPEG = ffmpeg
     _db_path = db_path_getter
+    # 引擎探测结果的磁盘缓存：重启后仍能秒开工具页 / 分离面板
+    status_cache.configure(DATA_DIR / "status_cache.json")
 
 
 def query_all(sql: str, args: tuple = ()):
@@ -321,12 +323,11 @@ def demucs_model_info(models_dir: Path) -> list[dict]:
 
 
 def check_demucs(force: bool = False) -> dict:
-    """检测 Demucs 运行环境，结果缓存两分钟。"""
-    now = time.time()
-    cached = DEMUCS_CACHE["status"]
-    if not force and cached is not None and now - float(DEMUCS_CACHE["checked_at"]) < 120:
-        return cached  # type: ignore[return-value]
+    """检测 Demucs 运行环境；结果走 status_cache（10 分钟新鲜，过期后台刷新）。"""
+    return status_cache.cached_status("demucs", force, _probe_demucs)
 
+
+def _probe_demucs() -> dict:
     python, gui, models = demucs_paths()
     status = {
         "available": False,
@@ -377,9 +378,6 @@ def check_demucs(force: bool = False) -> dict:
                 status["available"] = True
         except Exception as exc:  # noqa: BLE001
             status["error"] = str(exc)[:300]
-
-    DEMUCS_CACHE["checked_at"] = now
-    DEMUCS_CACHE["status"] = status
     return status
 
 
@@ -601,55 +599,61 @@ def _place_stem_tracks(
     new_assets: list[dict],
     place: bool,
 ) -> int:
-    """把分轨放到空轨道，返回放置数量。"""
-    if not place:
-        return 0
-    placed = 0
-    empty_tracks = query_all(
-        "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
-        "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
-        (asset["project_id"],),
-    )
-    missing = len(new_assets) - len(empty_tracks)
-    if missing > 0:
-        existing = query_all(
-            "SELECT * FROM tracks WHERE project_id = ? ORDER BY position",
-            (asset["project_id"],),
-        )
-        next_position = (max(int(item["position"]) for item in existing) + 1) if existing else 0
-        for _offset in range(missing):
-            execute(
-                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo) "
-                "VALUES(?, ?, ?, ?, ?, 0, 0)",
-                (
-                    uuid.uuid4().hex,
-                    asset["project_id"],
-                    f"轨道 {next_position + 1}",
-                    next_position,
-                    1.0,
-                ),
-            )
-            next_position += 1
-        empty_tracks = query_all(
-            "SELECT * FROM tracks t WHERE t.project_id = ? AND NOT EXISTS ("
-            "SELECT 1 FROM clips c WHERE c.track_id = t.id) ORDER BY t.position",
-            (asset["project_id"],),
-        )
+    """把分轨创建为原轨道的子轨，位置紧跟在主轨（及其已有子轨）下方。
 
-    for index, (row, track) in enumerate(zip(new_assets, empty_tracks)):
-        label = found[index][1]
-        # 分离出的分轨挂到原轨道下面，时间线里显示为一级缩进的子轨
-        parent_id = clip["track_id"] if track["id"] != clip["track_id"] else ""
+    之前是"找任意空轨道再挂 parent_id"：分轨可能落到列表另一头、和主轨脱节。
+    现在直接在主轨后面插入新轨道并带 parent_id，主轨头部可一键折叠这些子轨。
+    """
+    if not place or not new_assets:
+        return 0
+    project_id = asset["project_id"]
+    parent_id = ""
+    try:
+        parent_id = str(clip["track_id"] or "")
+    except (KeyError, IndexError):
+        parent_id = ""
+
+    tracks = query_all(
+        "SELECT * FROM tracks WHERE project_id = ? ORDER BY position, rowid",
+        (project_id,),
+    )
+    parent = next((item for item in tracks if item["id"] == parent_id), None)
+    if parent is None:
+        parent_id = ""
+        insert_after = max((int(item["position"] or 0) for item in tracks), default=-1)
+    else:
+        # 主轨下已有子轨（比如再次分离）时，追加在整组子轨的末尾
+        block_ids = {parent_id}
+        changed = True
+        while changed:
+            changed = False
+            for item in tracks:
+                if item["id"] not in block_ids and item["parent_id"] in block_ids:
+                    block_ids.add(item["id"])
+                    changed = True
+        insert_after = max(int(item["position"] or 0) for item in tracks if item["id"] in block_ids)
+
+    count = len(new_assets)
+    execute(
+        "UPDATE tracks SET position = position + ? WHERE project_id = ? AND position > ?",
+        (count, project_id, insert_after),
+    )
+
+    placed = 0
+    for index, row in enumerate(new_assets):
+        label = found[index][1] if index < len(found) else f"分轨 {index + 1}"
+        track_id = uuid.uuid4().hex
         execute(
-            "UPDATE tracks SET name = ?, parent_id = ? WHERE id = ?",
-            (label, parent_id, track["id"]),
+            "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo, parent_id) "
+            "VALUES(?, ?, ?, ?, 1.0, 0, 0, ?)",
+            (track_id, project_id, label, insert_after + 1 + index, parent_id),
         )
         execute(
             "INSERT INTO clips(id, track_id, asset_id, name, start, src_in, src_out, "
             "gain, fade_in, fade_out) VALUES(?, ?, ?, ?, ?, 0, ?, 1, 0, 0)",
             (
                 uuid.uuid4().hex,
-                track["id"],
+                track_id,
                 row["id"],
                 Path(row["name"]).stem,
                 float(clip["start"]),
@@ -936,6 +940,14 @@ UVR_MODELS = [
 # 二级“人声再分”：把人声 stem 拆成主唱 / 和声。
 # karaoke 模型的 Vocals 输出 = 主唱，Instrumental 输出 = 其余（输入是人声时即和声）。
 # 顺序按 UVR6 里的可用性排：前两个装好就能直接跑，gabox 需要额外模型卡。
+_VOCAL_SPLIT_MODEL_RE = re.compile(
+    r"karaoke|kara\d|卡拉|主唱|和声|伴唱|backing\s*vocal|bve|solo\s*voice|lead\s*vocal",
+    re.IGNORECASE,
+)
+_VOCAL_SPLIT_EXCLUDE_RE = re.compile(
+    r"男女|男声|女声|合唱|chorus|四部|气声|呼吸|说话人|二重唱|双人|duet",
+    re.IGNORECASE,
+)
 VOCAL_SPLIT_MODELS = [
     {
         "id": "UVR_MDXNET_KARA_2.onnx",
@@ -1092,9 +1104,6 @@ PYMSS_MODELS = [
     },
 ]
 
-PYMSS_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
-UVR_CATALOG_CACHE: dict[str, object] = {"checked_at": 0.0, "items": None}
-PYMSS_CATALOG_CACHE: dict[str, object] = {"checked_at": 0.0, "items": None}
 MODEL_CATALOG_TTL = 3600.0
 
 # 输出文件名 → 分轨角色。pymss / audio-separator 的输出名都按这个规则归类。
@@ -1113,8 +1122,6 @@ UVR_STEM_RULES = (
     ("other", "其他", ("other",)),
 )
 
-UVR_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
-DEMUCS_CACHE: dict[str, object] = {"checked_at": 0.0, "status": None}
 
 
 def uvr_paths() -> tuple[Path | None, Path]:
@@ -1204,12 +1211,21 @@ def uvr_model_installed(model: str, models_dir: Path | None = None) -> bool:
     return False
 
 
-def uvr_model_info(models_dir: Path | None = None) -> list[dict]:
+def _uvr_active_resolver():
+    """取当前 UVR 引擎的 resolve 函数 + ready 名称集合（一次探测，循环里复用）。"""
     index = model_index()
     ready = {item["name"] for item in index if item["ready"]}
+    fam = engine_registry.family_status("uvr")
+    provider = engine_registry.provider(fam.get("active") or "")
+    resolve = provider.resolve if provider is not None else (lambda name: name)
+    return resolve, ready
+
+
+def uvr_model_info(models_dir: Path | None = None) -> list[dict]:
+    resolve, ready = _uvr_active_resolver()
     items = []
     for spec in UVR_MODELS:
-        display = resolve_uvr_model(spec["id"])[0]
+        display = resolve(spec["id"])
         cached = display in ready or spec["id"] in ready
         items.append({
             "id": spec["id"],
@@ -1224,11 +1240,10 @@ def uvr_model_info(models_dir: Path | None = None) -> list[dict]:
 
 
 def uvr_vocal_split_model_info(models_dir: Path | None = None) -> list[dict]:
-    index = model_index()
-    ready = {item["name"] for item in index if item["ready"]}
+    resolve, ready = _uvr_active_resolver()
     items = []
     for spec in VOCAL_SPLIT_MODELS:
-        display = resolve_uvr_model(spec["id"])[0]
+        display = resolve(spec["id"])
         cached = display in ready or spec["id"] in ready
         items.append({
             "id": spec["id"],
@@ -1243,13 +1258,12 @@ def uvr_vocal_split_model_info(models_dir: Path | None = None) -> list[dict]:
 
 
 def check_uvr(force: bool = False) -> dict:
-    """检测 UVR 家族引擎（UVR6 / audio-separator），结果缓存两分钟。"""
-    now = time.time()
-    cached = UVR_CACHE["status"]
-    if not force and cached is not None and now - float(UVR_CACHE["checked_at"]) < 120:
-        return cached  # type: ignore[return-value]
+    """检测 UVR 家族引擎（UVR6 / audio-separator）；结果走 status_cache。"""
+    return status_cache.cached_status("uvr", force, _probe_uvr)
 
-    fam = engine_registry.family_status("uvr", force=force)
+
+def _probe_uvr() -> dict:
+    fam = engine_registry.family_status("uvr", force=True)
     models_dir = Path(fam.get("models_dir") or "") if fam.get("models_dir") else DATA_DIR / "uvr_models"
     status = {
         "available": bool(fam.get("available")),
@@ -1280,8 +1294,6 @@ def check_uvr(force: bool = False) -> dict:
             fam.get("error")
             or "未检测到 UVR 引擎：UVR6（自带命令行）或 audio-separator（可直接用 UVR5 的权重）装一个即可"
         )
-    UVR_CACHE["checked_at"] = now
-    UVR_CACHE["status"] = status
     return status
 
 
@@ -1350,22 +1362,27 @@ def _venv_script(python: Path, name: str) -> Path | None:
     return candidate if candidate.exists() else None
 
 
+CATALOG_UVR_KEY = "catalog:uvr"
+CATALOG_PYMSS_KEY = "catalog:pymss"
+
+
 def uvr_catalog(force: bool = False) -> list[dict]:
     """UVR 家族的模型目录 + 已装状态。
 
     模型来源由引擎层决定：UVR6 用自带的 ``model_catalog.json``（离线可读），
     audio-separator 用 ``--list_models``，两者都拿不到时退回内置常用列表。
-    本项目维护的中文标签按文件名贴回去。
+    本项目维护的中文标签按文件名贴回去。结果落盘缓存（1 小时新鲜，过期先返旧值后台刷新）。
     """
-    now = time.time()
-    cached = UVR_CATALOG_CACHE["items"]
-    if (
-        not force
-        and cached is not None
-        and now - float(UVR_CATALOG_CACHE["checked_at"]) < MODEL_CATALOG_TTL
-    ):
-        return cached  # type: ignore[return-value]
+    data = status_cache.cached_status(
+        CATALOG_UVR_KEY,
+        force,
+        lambda: {"items": _build_uvr_catalog()},
+        ttl=MODEL_CATALOG_TTL,
+    )
+    return data.get("items", [])
 
+
+def _build_uvr_catalog() -> list[dict]:
     curated: dict[str, dict] = {}
     for spec in UVR_MODELS:
         curated[_norm_model(spec["id"])] = spec
@@ -1428,8 +1445,6 @@ def uvr_catalog(force: bool = False) -> list[dict]:
         "其他": 6,
     }
     items.sort(key=lambda item: (order.get(item["group"], 9), not item["cached"], item["label"].lower()))
-    UVR_CATALOG_CACHE["checked_at"] = now
-    UVR_CATALOG_CACHE["items"] = items
     return items
 
 
@@ -1469,16 +1484,21 @@ def _local_model_names(models_dir: Path) -> list[str]:
 
 
 def pymss_catalog(force: bool = False) -> list[dict]:
-    """读取 pymss 官方目录；未安装时退回内置常用模型列表。"""
-    now = time.time()
-    cached = PYMSS_CATALOG_CACHE["items"]
-    if (
-        not force
-        and cached is not None
-        and now - float(PYMSS_CATALOG_CACHE["checked_at"]) < MODEL_CATALOG_TTL
-    ):
-        return cached  # type: ignore[return-value]
+    """读取 pymss 官方目录；未安装时退回内置常用模型列表。
 
+    目录走 ``pymss list --json``（起一次子进程要几秒），结果落盘缓存：
+    1 小时内直接用；过期先返旧值后台刷新；``force=True``（手动刷新）同步重跑。
+    """
+    data = status_cache.cached_status(
+        CATALOG_PYMSS_KEY,
+        force,
+        lambda: {"items": _build_pymss_catalog()},
+        ttl=MODEL_CATALOG_TTL,
+    )
+    return data.get("items", [])
+
+
+def _build_pymss_catalog() -> list[dict]:
     python, models_dir = pymss_paths()
     entries: list[dict] = []
     if python.exists():
@@ -1508,6 +1528,7 @@ def pymss_catalog(force: bool = False) -> list[dict]:
                         or "全部"
                     ),
                     "stems": [str(row.get("target_stem"))] if row.get("target_stem") else [],
+                    "target_stems": [str(row.get("target_stem"))] if row.get("target_stem") else [],
                     "size": int(row.get("size_bytes") or 0),
                     "supported": bool(row.get("supported", True)),
                     "download_files": [relpath] if relpath else [],
@@ -1530,32 +1551,51 @@ def pymss_catalog(force: bool = False) -> list[dict]:
                 "cached": any(needle in name for name in names),
             })
 
-    PYMSS_CATALOG_CACHE["checked_at"] = now
-    PYMSS_CATALOG_CACHE["items"] = entries
     return entries
+
+
+def _refresh_pymss_cached_flags(models_dir: Path) -> dict[str, dict]:
+    """本地模型文件变了：只重算已缓存目录条目的 cached 标记（不重跑 pymss list）。"""
+    data = status_cache.peek(CATALOG_PYMSS_KEY)
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return {}
+    for item in items:
+        files = item.get("download_files") or []
+        relpath = str(files[0]) if files else ""
+        if relpath:
+            item["cached"] = (models_dir / relpath).exists()
+    status_cache.update(CATALOG_PYMSS_KEY, lambda entry: entry.update({"items": items}))
+    return {str(item.get("id")): item for item in items if item.get("id")}
 
 
 def invalidate_model_catalog(engine: str) -> None:
     if engine == "uvr":
-        UVR_CATALOG_CACHE["checked_at"] = 0.0
-        UVR_CATALOG_CACHE["items"] = None
+        # UVR6 自己的模型库变了：目录和状态缓存一起作废，下次重新探测
+        status_cache.invalidate([CATALOG_UVR_KEY, "uvr"])
     elif engine == "pymss":
-        PYMSS_CATALOG_CACHE["checked_at"] = 0.0
-        PYMSS_CATALOG_CACHE["items"] = None
+        python, models_dir = pymss_paths()
+        catalog = _refresh_pymss_cached_flags(models_dir)
+        # 只是本地多/少了模型文件：重算 models 的 cached 标记即可，
+        # 不重跑 torch 探测（否则每次下完模型页面又卡 5 秒）
+        fresh_models = pymss_model_info(models_dir, catalog or None)
+        status_cache.update("pymss", lambda status: status.update({"models": fresh_models}))
 
 
 def pymss_model_info(models_dir: Path, catalog: dict | None = None) -> list[dict]:
     """把内置常用模型与官方目录合并，返回是否已下载。"""
-    if catalog is None:
-        names = _local_model_names(models_dir)
-    else:
-        names = []
+    by_norm = {
+        _norm_model(str(key)): value for key, value in (catalog or {}).items()
+    }
+    names: list[str] | None = None
     items = []
     for spec in PYMSS_MODELS:
-        entry = (catalog or {}).get(spec["id"], {})
+        entry = (catalog or {}).get(spec["id"]) or by_norm.get(_norm_model(spec["id"])) or {}
         if entry:
             cached = bool(entry.get("cached"))
         else:
+            if names is None:
+                names = _local_model_names(models_dir)
             needle = spec["id"].lower()
             cached = any(needle in name for name in names)
         items.append({
@@ -1573,12 +1613,11 @@ def pymss_model_info(models_dir: Path, catalog: dict | None = None) -> list[dict
 
 
 def check_pymss(force: bool = False) -> dict:
-    """检测 pymss 运行环境，结果缓存两分钟。"""
-    now = time.time()
-    cached = PYMSS_CACHE["status"]
-    if not force and cached is not None and now - float(PYMSS_CACHE["checked_at"]) < 120:
-        return cached  # type: ignore[return-value]
+    """检测 PyMSS 运行环境；结果走 status_cache。"""
+    return status_cache.cached_status("pymss", force, _probe_pymss)
 
+
+def _probe_pymss() -> dict:
     python, models = pymss_paths()
     status = {
         "available": False,
@@ -1636,9 +1675,6 @@ def check_pymss(force: bool = False) -> dict:
                 )
         except Exception as exc:  # noqa: BLE001
             status["error"] = f"PyMSS 运行环境检测失败：{exc}"
-
-    PYMSS_CACHE["checked_at"] = now
-    PYMSS_CACHE["status"] = status
     return status
 
 
@@ -1908,6 +1944,122 @@ def _pymss_download(task_id: str, python: Path, models_dir: Path, model: str) ->
     return process.returncode
 
 
+def _pymss_run(
+    task_id: str,
+    model: str,
+    source_path: Path | str,
+    output_root: Path,
+    device: str = "cpu",
+) -> list[Path]:
+    """跑一次 PyMSS 推理（缺模型时先下载），返回生成的所有 wav。
+
+    分离与人声拆分共用；取消时抛 TaskCancelled，由调用方收尾。
+    """
+    python, models_dir = pymss_paths()
+    output_root.mkdir(parents=True, exist_ok=True)
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env["NO_COLOR"] = "1"
+    env["PYMSS_MODEL_DIR"] = str(models_dir)
+    if device != "cuda":
+        env["CUDA_VISIBLE_DEVICES"] = "-1"
+
+    cached = pymss_model_cached(models_dir, model)
+    if not cached:
+        # 明确先下载，再推理；下载失败就直接报错，不把 infer 拉起来空跑
+        _set_task(
+            task_id,
+            status="running",
+            message="模型未下载，正在下载…",
+            progress=0.02,
+        )
+        _append_task_log(task_id, f"模型「{model}」不在本地，先下载到 {models_dir}")
+        code = _pymss_download(task_id, python, models_dir, model)
+        if _task_cancelled(task_id):
+            raise TaskCancelled()
+        if code != 0:
+            with TASK_LOCK:
+                task = TASKS.get(task_id) or {}
+            tail = str(task.get("log", "")).strip().splitlines()
+            raise RuntimeError(
+                "PyMSS 模型下载失败：" + (tail[-1] if tail else f"退出码 {code}")
+            )
+        if not pymss_model_cached(models_dir, model, force=True):
+            raise RuntimeError(
+                f"模型下载后仍没在 {models_dir} 里找到「{model}」的文件，"
+                "可能是下载中断，请重试或在工具页手动下载"
+            )
+        _append_task_log(task_id, f"模型已下载完成：{model}")
+
+    args = pymss_infer_args(
+        python,
+        models_dir,
+        model,
+        source_path,
+        output_root,
+        "cuda" if device == "cuda" else "cpu",
+    )
+    if _task_cancelled(task_id):
+        raise TaskCancelled()
+    base_progress = 0.30 if not cached else 0.05
+    _set_task(
+        task_id,
+        status="running",
+        message=(
+            "正在加载 PyMSS 模型（"
+            + ("GPU" if device == "cuda" else "CPU")
+            + "）…"
+        ),
+        progress=base_progress,
+    )
+
+    process = subprocess.Popen(
+        args,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+    _set_task(task_id, process=process)
+    assert process.stdout is not None
+    for line in _iter_process_lines(process.stdout):
+        if _task_cancelled(task_id):
+            _terminate_process(process)
+            break
+        low = line.lower()
+        match = re.search(r"(\d{1,3})%", line)
+        if match:
+            pct = min(99, int(match.group(1)))
+            _set_task(
+                task_id,
+                progress=round(base_progress + pct / 100.0 * (0.97 - base_progress), 3),
+                message=f"正在分离音轨 · {pct}%",
+            )
+        elif "load" in low and "model" in low and not _is_progress_noise(line):
+            _set_task(task_id, message="正在加载模型…")
+        elif "separat" in low and not _is_progress_noise(line):
+            _set_task(task_id, message="正在分离音轨…")
+        if not _is_progress_noise(line):
+            _append_task_log(task_id, line)
+
+    process.wait()
+    if _task_cancelled(task_id):
+        raise TaskCancelled()
+    if process.returncode != 0:
+        with TASK_LOCK:
+            task = TASKS.get(task_id) or {}
+        tail = str(task.get("log", "")).strip().splitlines()
+        raise RuntimeError(tail[-1] if tail else "PyMSS 执行失败")
+
+    files = sorted(output_root.rglob("*.wav"))
+    if not files:
+        raise RuntimeError("PyMSS 没有生成音轨")
+    return files
+
+
 def _pymss_worker(
     task_id: str,
     clip: sqlite3.Row,
@@ -1919,112 +2071,8 @@ def _pymss_worker(
 ) -> None:
     output_root: Path | None = None
     try:
-        python, models_dir = pymss_paths()
         output_root = EXPORT_DIR / "separate" / task_id
-        output_root.mkdir(parents=True, exist_ok=True)
-        models_dir.mkdir(parents=True, exist_ok=True)
-
-        env = os.environ.copy()
-        env["PYTHONUNBUFFERED"] = "1"
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUTF8"] = "1"
-        env["NO_COLOR"] = "1"
-        env["PYMSS_MODEL_DIR"] = str(models_dir)
-        if device != "cuda":
-            env["CUDA_VISIBLE_DEVICES"] = "-1"
-
-        cached = pymss_model_cached(models_dir, model)
-        if not cached:
-            # 明确先下载，再推理；下载失败就直接报错，不把 infer 拉起来空跑
-            _set_task(
-                task_id,
-                status="running",
-                message="模型未下载，正在下载…",
-                progress=0.02,
-            )
-            _append_task_log(task_id, f"模型「{model}」不在本地，先下载到 {models_dir}")
-            code = _pymss_download(task_id, python, models_dir, model)
-            if _task_cancelled(task_id):
-                _finish_cancelled(task_id, output_root)
-                return
-            if code != 0:
-                with TASK_LOCK:
-                    task = TASKS.get(task_id) or {}
-                tail = str(task.get("log", "")).strip().splitlines()
-                raise RuntimeError(
-                    "PyMSS 模型下载失败：" + (tail[-1] if tail else f"退出码 {code}")
-                )
-            if not pymss_model_cached(models_dir, model, force=True):
-                raise RuntimeError(
-                    f"模型下载后仍没在 {models_dir} 里找到「{model}」的文件，"
-                    "可能是下载中断，请重试或在工具页手动下载"
-                )
-            _append_task_log(task_id, f"模型已下载完成：{model}")
-
-        args = pymss_infer_args(
-            python,
-            models_dir,
-            model,
-            asset["path"],
-            output_root,
-            "cuda" if device == "cuda" else "cpu",
-        )
-        if _task_cancelled(task_id):
-            _finish_cancelled(task_id, output_root)
-            return
-        base_progress = 0.30 if not cached else 0.05
-        _set_task(
-            task_id,
-            status="running",
-            message=(
-                "正在加载 PyMSS 模型（"
-                + ("GPU" if device == "cuda" else "CPU")
-                + "）…"
-            ),
-            progress=base_progress,
-        )
-
-        process = subprocess.Popen(
-            args,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        _set_task(task_id, process=process)
-        assert process.stdout is not None
-        for line in _iter_process_lines(process.stdout):
-            if _task_cancelled(task_id):
-                _terminate_process(process)
-                break
-            low = line.lower()
-            match = re.search(r"(\d{1,3})%", line)
-            if match:
-                pct = min(99, int(match.group(1)))
-                _set_task(
-                    task_id,
-                    progress=round(base_progress + pct / 100.0 * (0.97 - base_progress), 3),
-                    message=f"正在分离音轨 · {pct}%",
-                )
-            elif "load" in low and "model" in low and not _is_progress_noise(line):
-                _set_task(task_id, message="正在加载模型…")
-            elif "separat" in low and not _is_progress_noise(line):
-                _set_task(task_id, message="正在分离音轨…")
-            if not _is_progress_noise(line):
-                _append_task_log(task_id, line)
-
-        process.wait()
-        if _task_cancelled(task_id):
-            _finish_cancelled(task_id, output_root)
-            return
-        if process.returncode != 0:
-            with TASK_LOCK:
-                task = TASKS.get(task_id) or {}
-            tail = str(task.get("log", "")).strip().splitlines()
-            raise RuntimeError(tail[-1] if tail else "PyMSS 执行失败")
-
-        files = sorted(output_root.rglob("*.wav"))
-        if not files:
-            raise RuntimeError("PyMSS 没有生成音轨")
+        files = _pymss_run(task_id, model, asset["path"], output_root, device)
 
         found: list[tuple[str, str, Path]] = []
         used: set[str] = set()
@@ -2049,17 +2097,81 @@ def _pymss_worker(
 
 
 def _vocal_split_find_files(output_root: Path) -> tuple[Path | None, Path | None]:
-    """从 karaoke 模型输出里找出主唱与和声文件。"""
+    """从 karaoke 模型输出里找出主唱与和声文件。
+
+    UVR6 输出形如 1_歌名_(Vocals).wav / (Instrumental).wav；
+    PyMSS 的部分模型会直接输出 vocals.wav / instrumental.wav 或 lead/backing。
+    """
     lead = None
+    lead_vocal = None
     backing = None
-    for path in sorted(output_root.rglob("*.wav")):
+    backing_inst = None
+    files = sorted(output_root.rglob("*.wav"))
+    for path in files:
         name = path.name.lower()
-        # UVR6 的输出名形如 1_歌名_(Vocals).wav
-        if "(vocals)" in name:
-            lead = lead or path
-        elif "(instrumental)" in name:
+        if "(backing" in name or "(bve" in name:
             backing = backing or path
-    return lead, backing
+        elif "(instrumental)" in name or "(accompaniment)" in name:
+            backing_inst = backing_inst or path
+        elif "(lead" in name:
+            lead = lead or path
+        elif "(vocals)" in name or "(vocal)" in name:
+            lead_vocal = lead_vocal or path
+    if lead is None and lead_vocal is None and backing is None and backing_inst is None:
+        # 没有括号标签时按完整单词判断（vocals.wav / instrumental.wav / lead.wav …）
+        for path in files:
+            tokens = [part for part in re.split(r"[^a-z0-9]+", path.stem.lower()) if part]
+            if "backing" in tokens or "harmony" in tokens or "bve" in tokens:
+                backing = backing or path
+            elif "instrumental" in tokens or "accompaniment" in tokens:
+                backing_inst = backing_inst or path
+            elif "lead" in tokens:
+                lead = lead or path
+            elif "vocals" in tokens or "vocal" in tokens or "voice" in tokens:
+                lead_vocal = lead_vocal or path
+    return (lead or lead_vocal), (backing or backing_inst)
+
+
+def _vocal_split_model_looks_right(model_id: str, label: str = "", group: str = "") -> bool:
+    own = f"{model_id or ''} {label or ''}"
+    group_text = str(group or "")
+    if _VOCAL_SPLIT_EXCLUDE_RE.search(own) or _VOCAL_SPLIT_EXCLUDE_RE.search(group_text):
+        return False
+    if _VOCAL_SPLIT_MODEL_RE.search(own):
+        return True
+    return bool(re.search(r"卡拉|和声|伴唱|主唱", group_text))
+
+
+def vocal_split_model_allowed(model: str, engine: str = "uvr") -> bool:
+    """人声拆分允许的模型：内置的 3 个，加上引擎目录里登记为主唱/和声/卡拉OK 的模型。"""
+    wanted = str(model or "").strip()
+    if not wanted:
+        return False
+    if engine == "pymss":
+        for item in pymss_catalog():
+            if item.get("id") != wanted:
+                continue
+            return _vocal_split_model_looks_right(
+                str(item.get("id") or ""),
+                str(item.get("label") or ""),
+                str(item.get("group") or ""),
+            )
+        return False
+    if any(spec["id"] == wanted for spec in VOCAL_SPLIT_MODELS):
+        return True
+    for item in uvr_catalog():
+        if wanted not in {item.get("id"), item.get("alias")}:
+            continue
+        return _vocal_split_model_looks_right(
+            str(item.get("id") or ""),
+            str(item.get("label") or ""),
+            str(item.get("group") or ""),
+        )
+    # 也接受直接给出的文件名/显示名（例如已装模型的 uvr6 名称）
+    return bool(
+        _VOCAL_SPLIT_MODEL_RE.search(wanted)
+        and not _VOCAL_SPLIT_EXCLUDE_RE.search(wanted)
+    )
 
 
 def _vocal_split_worker(
@@ -2069,6 +2181,7 @@ def _vocal_split_worker(
     vocals_asset: sqlite3.Row,
     model: str,
     device: str = "cpu",
+    engine: str = "uvr",
 ) -> None:
     """第二段分离：把人声 stem 拆成主唱 / 和声，并写回或新建再平衡。"""
     output_root: Path | None = None
@@ -2078,14 +2191,17 @@ def _vocal_split_worker(
         if _task_cancelled(task_id):
             _finish_cancelled(task_id, output_root)
             return
-        _uvr6_run(
-            task_id,
-            model=model,
-            source_path=vocals_asset["path"],
-            output_root=output_root,
-            device=device,
-            what="主唱 / 和声",
-        )
+        if engine == "pymss":
+            _pymss_run(task_id, model, vocals_asset["path"], output_root, device)
+        else:
+            _uvr6_run(
+                task_id,
+                model=model,
+                source_path=vocals_asset["path"],
+                output_root=output_root,
+                device=device,
+                what="主唱 / 和声",
+            )
         lead_path, backing_path = _vocal_split_find_files(output_root)
         if lead_path is None or backing_path is None:
             raise RuntimeError("模型没有同时输出主唱与和声")

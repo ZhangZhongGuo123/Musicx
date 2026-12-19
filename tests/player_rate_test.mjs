@@ -4,10 +4,10 @@
 let now = 0;
 
 class FakeParam {
-  constructor() { this.value = 1; }
+  constructor() { this.value = 1; this.targets = []; }
   setValueAtTime() {}
   linearRampToValueAtTime() {}
-  setTargetAtTime() {}
+  setTargetAtTime(value) { this.targets.push(value); this.value = value; }
   cancelScheduledValues() {}
 }
 
@@ -40,12 +40,24 @@ class FakeContext {
     this.state = "running";
     this.destination = new FakeNode();
     this.sources = [];
+    this.sampleRate = 48000;
   }
   resume() { return Promise.resolve(); }
   createGain() { return new FakeNode(); }
   createAnalyser() {
     const node = new FakeNode();
     node.fftSize = 256;
+    node.smoothingTimeConstant = 0.5;
+    node.minDecibels = -100;
+    node.maxDecibels = -30;
+    Object.defineProperty(node, "frequencyBinCount", {
+      get() { return this.fftSize / 2; },
+    });
+    node.getFloatFrequencyData = (array) => {
+      for (let index = 0; index < array.length; index += 1) {
+        array[index] = -40 - index * 0.01;
+      }
+    };
     return node;
   }
   createBiquadFilter() { return new FakeNode(); }
@@ -156,6 +168,106 @@ for (const rate of [1, 2, 0.5]) {
     Math.abs(player.currentTime() - 4.5) < 1e-6,
     "0.5x 播放 1 秒后播放头前进 0.5 秒",
   );
+}
+
+// 5) setRate 在播放中重新锚定，不跳播放头
+{
+  const player = new Player();
+  const ctx = new FakeContext();
+  player.ctx = ctx;
+  player.buffers.set("a1", { duration: 60 });
+  ctx.currentTime = 0;
+  await player.play(4, makeState(1));
+  ctx.currentTime += 2;
+  const before = player.currentTime();
+  player.setRate(2);
+  assert(Math.abs(player.currentTime() - before) < 1e-6, "setRate 后播放头位置不跳变");
+  ctx.currentTime += 1;
+  assert(Math.abs(player.currentTime() - (before + 2)) < 1e-6, "setRate 后按新速率继续前进");
+}
+
+// 6) 切换项目清空缓存，LRU 上限在停止后裁剪
+{
+  const player = new Player();
+  const ctx = new FakeContext();
+  player.ctx = ctx;
+  player.buffers.set("old", { duration: 10 });
+  player.clearBuffers();
+  assert(player.buffers.size === 0, "clearBuffers 清空已解码缓存");
+
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, arrayBuffer: async () => new ArrayBuffer(0) });
+  try {
+    player.maxBufferEntries = 2;
+    for (const id of ["a", "b", "c"]) {
+      await player.decode({ id, url: `/x/${id}`, name: id });
+    }
+    assert(player.buffers.size === 3, "播放前解码的素材都保留");
+    player.stop();
+    assert(player.buffers.size === 2, "stop 后按上限裁剪最久未使用的缓冲");
+    assert(!player.buffers.has("a") && player.buffers.has("b") && player.buffers.has("c"),
+      "保留最近使用的两个缓冲");
+  } finally {
+    globalThis.fetch = oldFetch;
+  }
+}
+
+// 7) EQ 实时频谱：前级 8192 点 FFT，20 Hz 起有频率分辨率；无轨道数据时返回 null
+{
+  const player = new Player();
+  const ctx = new FakeContext();
+  player.ctx = ctx;
+  player.buffers.set("a1", { duration: 60 });
+  await player.play(0, makeState(1));
+  const analyser = player.spectrumMeters.get("t1");
+  assert(analyser && analyser.fftSize === 8192, "轨道频谱分析器使用 8192 点 FFT");
+  assert(analyser.smoothingTimeConstant === 0.72, "频谱平滑系数 0.72，起落更跟手");
+  assert(analyser.minDecibels === -96 && analyser.maxDecibels === 0, "频谱动态范围固定 -96..0 dBFS");
+  assert(player.meters.get("t1").fftSize === 256, "电平表仍使用 256 点 FFT");
+  const spectrum = player.getSpectrum("t1");
+  assert(spectrum && spectrum.fftSize === 8192 && spectrum.sampleRate === 48000,
+    "getSpectrum 返回采样率与 FFT 尺寸");
+  assert(spectrum.data.length === 4096, "频谱有 4096 个频点（48 kHz 下 5.9 Hz/bin）");
+  assert(Math.abs(spectrum.data[1] - -40.01) < 1e-3, "频谱为 dBFS 浮点数据");
+  assert(player.getSpectrum("missing") === null, "没有分析器的轨道不回退到总输出频谱");
+  player.stop();
+  assert(player.getSpectrum("t1") === null, "停止后不再返回频谱");
+  assert(player.spectrumMeters.size === 0 && player.spectrumSinks.size === 0,
+    "停止后释放频谱分析器与零增益汇点");
+}
+
+// 8) updateTrackEq：拖动频段时直接改现有滤波器参数（不重建音频图），听感立即跟手
+{
+  const player = new Player();
+  const ctx = new FakeContext();
+  player.ctx = ctx;
+  player.buffers.set("a1", { duration: 60 });
+  await player.play(0, makeState(1));
+  const filters = player.trackEq.get("t1");
+  assert(filters && filters.length === 8 && filters[0].length === 4,
+    "每条轨道预留 8 个频段，每段 4 个二阶滤波器");
+  const bands = [
+    { type: "lowshelf", freq: 90, gain: 5.5, q: 0.7 },
+    { type: "peaking", freq: 620, gain: -3, q: 1.4 },
+    { type: "highshelf", freq: 9500, gain: 2, q: 0.7 },
+    { type: "peaking", freq: 4000, gain: 1.5, q: 2 },
+  ];
+  player.updateTrackEq("t1", bands);
+  assert(filters[0][0].type === "lowshelf" && filters[2][0].type === "highshelf",
+    "滤波器类型即时切换");
+  assert(Math.abs(filters[0][0].frequency.value - 90) < 1e-6, "频率即时更新");
+  assert(Math.abs(filters[1][0].gain.value - -3) < 1e-6, "增益即时更新");
+  assert(Math.abs(filters[1][0].Q.value - 1.4) < 1e-6, "Q 即时更新");
+  assert(filters[3][0].type === "peaking", "峰值频段类型同步");
+  const highpass = { type: "highpass", freq: 120, gain: 0, q: 1, slope: 48 };
+  player.updateTrackEq("t1", [...bands, highpass]);
+  assert(filters[4].every((filter) => filter.type === "highpass"),
+    "48 dB/oct 高通使用四级二阶滤波器");
+  player.updateTrackEq("t1", [...bands, { ...highpass, enabled: false }]);
+  assert(filters[4].every((filter) => filter.type === "peaking" && filter.gain.value === 0),
+    "旁通频段保持单位增益");
+  assert(player.trackGains.has("t1") && player.playing, "未重建正在播放的音频图");
+  player.stop();
 }
 
 console.log(process.exitCode ? "\n有失败用例" : "\n全部通过");

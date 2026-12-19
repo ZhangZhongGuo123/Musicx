@@ -27,6 +27,11 @@
           <button id="btnPlay" class="icon-btn play-btn" title="播放 / 暂停（空格）"><i class="ui-icon icon-play"></i></button>
           <button id="btnStop" class="icon-btn" title="停止"><i class="ui-icon icon-stop"></i></button>
           <button id="btnLoop" class="icon-btn" title="循环播放（L）"><i class="ui-icon icon-loop"></i></button>
+          <select id="followMode" class="tempo-sig follow-select" title="播放头跟随模式：翻页跟随 / 连续跟随 / 不跟随">
+            <option value="page">跟随·翻页</option>
+            <option value="continuous">跟随·连续</option>
+            <option value="off">不跟随</option>
+          </select>
           <div class="timecode" id="timecode" data-unit="bars" title="单击各段直接编辑；点空白处打开定位（Ctrl+G）">
             <div class="tc-line" data-tc-group="bars">
               <span class="tc-seg tc-bar" data-tc="bar" title="小节">1</span><span class="tc-sep">.</span><span class="tc-seg tc-beat" data-tc="beat" title="拍">1</span><span class="tc-sep">.</span><span class="tc-seg tc-sixteenth" data-tc="sixteenth" title="十六分音符">0</span>
@@ -36,6 +41,16 @@
             </div>
             <div class="tc-line" data-tc-group="samples">
               <span class="tc-seg tc-samples" data-tc="samples" title="采样点">0</span><span class="tc-sep">smp</span>
+            </div>
+          </div>
+          <div class="locator-readout" id="locatorReadout" title="点击 L / R 跳转；点击各时间段分别编辑定位器">
+            <div class="locator-row locator-l">
+              <button type="button" class="locator-tag" id="locatorL" aria-label="跳转到左定位器位置">L</button>
+              <span class="locator-val" id="locatorLTime" role="group" aria-label="左定位器时间">0:00.000</span>
+            </div>
+            <div class="locator-row locator-r">
+              <button type="button" class="locator-tag" id="locatorR" aria-label="跳转到右定位器位置">R</button>
+              <span class="locator-val" id="locatorRTime" role="group" aria-label="右定位器时间">0:00.000</span>
             </div>
           </div>
         </div>
@@ -51,6 +66,7 @@
             <option value="3/4">3/4</option>
             <option value="6/8">6/8</option>
             <option value="5/4">5/4</option>
+            <option value="2/4">2/4</option>
           </select>
           <span id="sampleRateBadge" class="sr-badge" title="工程采样率">48 kHz</span>
           <button id="btnSnap" class="icon-btn" title="吸附到节拍网格（拖动时按住 Shift 可自由移动）"><i class="ui-icon icon-grid"></i></button>
@@ -72,6 +88,7 @@
           <button id="btnUndo" class="icon-btn" title="撤销（Ctrl+Z）"><i class="ui-icon icon-undo"></i></button>
           <button id="btnRedo" class="icon-btn" title="重做（Ctrl+Shift+Z）"><i class="ui-icon icon-redo"></i></button>
         </div>
+        <button id="btnTools" class="primary" title="工具与模型：安装运行环境、下载模型、管理模型目录">工具与模型</button>
         <button id="btnExport" class="primary" title="导出音频缩混（可选格式与歌词）"><i class="ui-icon icon-save"></i>导出</button>
       </div>
 
@@ -83,7 +100,7 @@
           <button class="tool-btn" data-tool="razor" title="剃刀工具（R）">
             <i class="ui-icon icon-cutter"></i>
           </button>
-          <button class="tool-btn" data-tool="glue" title="粘合工具（G）">
+          <button class="tool-btn" data-tool="glue" title="粘合工具：合并相邻音频片段（G）" aria-label="粘合工具，合并相邻音频片段，快捷键 G">
             <i class="ui-icon icon-glue"></i>
           </button>
           <button class="tool-btn" data-tool="eraser" title="橡皮擦工具（E）">
@@ -101,8 +118,11 @@
         <div class="tb-group edit-tools">
           <button id="btnSplit" class="icon-btn" title="在播放头处切割（S）"><i class="ui-icon icon-scissors"></i></button>
           <button id="btnMarker" class="icon-btn" title="在播放头添加标记（M）"><i class="ui-icon icon-pin"></i></button>
-          <button id="btnLyrics" class="icon-btn" title="歌词轨与歌词格式转换"><i class="ui-icon icon-text"></i></button>
-          <button id="btnLyricsWindow" class="icon-btn" title="桌面歌词预览"><i class="ui-icon icon-pencil"></i></button>
+          <button id="btnLyrics" class="text-btn glyph-btn" title="歌词轨与歌词格式转换" aria-label="打开歌词轨与歌词格式转换">
+            <span class="glyph">词</span>
+            <i class="ui-icon icon-pencil text-btn-badge"></i>
+          </button>
+          <button id="btnLyricsWindow" class="text-btn glyph-btn" title="桌面歌词预览" aria-label="显示桌面歌词预览">预览</button>
           <button id="btnAddTrack" class="icon-btn" title="添加音频轨 / 歌词轨，或管理轨道"><i class="ui-icon icon-track-add"></i></button>
           <button id="btnDelete" class="icon-btn danger" title="删除选中的片段与歌词（Delete）"><i class="ui-icon icon-trash"></i></button>
         </div>
@@ -110,6 +130,7 @@
         <span class="tb-sep"></span>
         <div class="tb-group view-tools">
           <button id="btnToggleLibrary" class="icon-btn" title="显示 / 隐藏素材库"><i class="ui-icon icon-panel"></i></button>
+          <button id="btnToggleInspector" class="icon-btn" title="显示 / 隐藏右侧面板"><i class="ui-icon icon-panel"></i></button>
           <button id="btnImport" class="icon-btn" title="导入音频或视频（视频自动提取音轨）并插入当前轨道"><i class="ui-icon icon-attachment"></i></button>
           <button id="btnSpectrum" class="icon-btn" title="切换波形 / 频谱视图"><i class="ui-icon icon-waves"></i></button>
         </div>
@@ -126,12 +147,16 @@
 
     <main>
       <aside class="sidebar left">
-        <section class="panel">
-          <div class="panel-head">
-            <span>素材库</span>
+        <button type="button" id="libraryRail" class="library-rail" title="展开素材库" aria-label="展开素材库">
+          <span class="library-rail-icon"><i class="ui-icon icon-panel"></i></span>
+          <span class="library-rail-text">素材库</span>
+        </button>
+        <section class="panel library-panel">
+          <div class="panel-head collapsible" id="libraryPanelHead" role="button" tabindex="0"
+               title="点击收起素材库（也可用顶栏按钮再展开）" aria-expanded="true">
+            <span class="panel-title"><span class="panel-chevron" aria-hidden="true"></span>素材库</span>
             <div class="panel-head-actions">
-              <button id="btnHideLibrary" class="mini" title="收起素材面板">×</button>
-              <button id="btnAssetUrl" class="mini" title="从链接导入音频">链接</button>
+              <button id="btnAssetUrl" class="mini" title="从链接导入音频 / B 站视频">链接</button>
               <button id="btnUpload" class="mini">上传</button>
             </div>
           </div>
@@ -149,54 +174,6 @@
           <div id="assetList" class="asset-list"></div>
         </section>
 
-        <section class="panel">
-          <div class="panel-head">
-            <span>处理引擎</span>
-            <button id="btnTools" class="mini" title="打开工具与模型下载页">工具</button>
-          </div>
-          <div class="engine-list">
-            <div class="engine-item" data-engine="ffmpeg">
-              <span class="dot ok"></span>
-              <div class="engine-info">
-                <div class="engine-name">FFmpeg</div>
-                <div class="engine-desc">转码 · 滤镜 · 渲染</div>
-              </div>
-              <span class="engine-state ok">就绪</span>
-            </div>
-            <div class="engine-item" data-engine="rubberband">
-              <span class="dot"></span>
-              <div class="engine-info">
-                <div class="engine-name">Rubber Band</div>
-                <div class="engine-desc">高质量变速 · 变调</div>
-              </div>
-              <span class="engine-state">可选</span>
-            </div>
-            <div class="engine-item" data-engine="demucs">
-              <span class="dot"></span>
-              <div class="engine-info">
-                <div class="engine-name">Demucs</div>
-                <div class="engine-desc">人声 · 鼓 · 贝斯 · 其他</div>
-              </div>
-              <span class="engine-state">检测中…</span>
-            </div>
-            <div class="engine-item" data-engine="uvr">
-              <span class="dot"></span>
-              <div class="engine-info">
-                <div class="engine-name">UVR 模型</div>
-                <div class="engine-desc">MDX · VR · RoFormer</div>
-              </div>
-              <span class="engine-state">检测中…</span>
-            </div>
-            <div class="engine-item" data-engine="pymss">
-              <span class="dot"></span>
-              <div class="engine-info">
-                <div class="engine-name">PyMSS</div>
-                <div class="engine-desc">326 个模型 · SOTA 合集</div>
-              </div>
-              <span class="engine-state">检测中…</span>
-            </div>
-          </div>
-        </section>
         <div id="sidebarResizer" class="sidebar-resizer" title="拖动调整素材面板宽度"></div>
       </aside>
 
@@ -214,14 +191,19 @@
       </section>
 
       <aside class="sidebar right">
+        <button type="button" id="inspectorRail" class="inspector-rail" title="展开右侧面板" aria-label="展开右侧面板">
+          <span class="inspector-rail-icon"><i class="ui-icon icon-panel"></i></span>
+          <span class="inspector-rail-text">面板</span>
+        </button>
         <section class="panel inspector-panel">
           <div class="panel-head tabs">
             <button class="tab active" data-tab="inspect">检查器</button>
             <button class="tab" data-tab="process">处理</button>
             <button class="tab" data-tab="diagnose">诊断</button>
             <button class="tab" data-tab="analyze">频率</button>
-            <button class="tab" data-tab="separate">分离</button>
+            <button class="tab" data-tab="separate">AI 处理</button>
             <button class="tab" data-tab="mixer">混音</button>
+            <button id="btnInspectorCollapse" class="tab-collapse" title="收起右侧面板" aria-label="收起右侧面板">›</button>
           </div>
           <div id="inspector" class="inspector"></div>
           <div id="processor" class="processor hidden"></div>
@@ -267,6 +249,8 @@
     <div class="eq-dialog-head">
       <span id="trackEqTitle">轨道均衡</span>
       <div class="eq-dialog-actions">
+        <span id="trackEqBandCount" class="eq-band-count">4/8</span>
+        <button id="btnTrackEqAddBand" class="mini">＋ 频段</button>
         <button id="btnTrackEqReset" class="mini">重置</button>
         <button id="btnTrackEqClose" class="mini">关闭</button>
       </div>
@@ -295,7 +279,6 @@
           <button id="btnLyricsImportLane" class="mini">导入为新歌词轨</button>
           <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc,.yrc" hidden>
           <button id="btnLyricsAdd" class="mini"><i class="ui-icon icon-pencil"></i>在播放头添加一句</button>
-          <button id="btnLyricsTranscribe" class="mini" title="用 faster-whisper 识别选中片段的人声">AI 识别歌词</button>
           <button id="btnLyricsAddLane" class="mini">＋ 歌词轨</button>
           <button id="btnLyricsFillDurations" class="mini" title="把当前歌词轨每句的时长补成「到下一句开始为止」，最后一句补 4 秒；已有手写时长的句子不动">补齐时长</button>
           <button id="btnLyricsPreview" class="mini">桌面歌词</button>
@@ -315,7 +298,7 @@
         </div>
         <div id="lyricsLines" class="lyrics-lines"></div>
         <div class="lyrics-footer">
-          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」两条歌词轨。时间线里的歌词块可直接拖动，拖右边缘改时长，方向键微调，Alt+↑/↓ 换轨。时长留空表示「持续到下一句」。</span>
+          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」两条歌词轨。时间线里的歌词块可直接拖动，拖右边缘改时长，方向键微调，Alt+↑/↓ 换轨。时长留空表示「持续到下一句」。AI 识别歌词在右侧「AI 处理 → 歌词识别」。</span>
           <button id="btnLyricsSave" class="primary">保存歌词</button>
         </div>
       </div>
@@ -487,6 +470,10 @@
           <span>文件名</span>
           <input id="exportFilename" type="text" maxlength="80" placeholder="留空自动生成">
         </label>
+        <label class="checkbox-row" id="exportRangeRow">
+          <input type="checkbox" id="exportLoopRange">
+          仅导出循环区间（<span id="exportLoopRangeText">未设置</span>）
+        </label>
         <label class="checkbox-row">
           <input type="checkbox" id="exportEmbedLyrics" checked>
           嵌入歌词到音频
@@ -510,6 +497,68 @@
       <div class="modal-foot">
         <button id="btnExportCancel" class="chip">取消</button>
         <button id="btnExportStart" class="primary">开始导出</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="tempoDialog" class="modal hidden">
+    <div class="modal-panel tempo-panel">
+      <div class="modal-head">
+        <span>测速 · 先定拍号，再分析速度</span>
+        <button id="btnTempoClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body" id="tempoBody"></div>
+      <div class="modal-foot">
+        <button id="btnTempoCancel" class="chip">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="linkImportDialog" class="modal hidden">
+    <div class="modal-panel link-panel">
+      <div class="modal-head">
+        <span>从链接导入</span>
+        <button id="btnLinkClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <label class="field" for="linkInput">
+          <span>音频 / B 站视频链接</span>
+          <textarea id="linkInput" rows="3" maxlength="2000" spellcheck="false"
+                    placeholder="粘贴 B 站视频链接或分享文案，例如 https://www.bilibili.com/video/BV… 或 https://b23.tv/…"></textarea>
+        </label>
+        <p id="linkHint" class="link-hint">支持 B 站视频（BV / av / 番剧 / 分P / b23.tv 短链，整段分享文案也行）以及 yt-dlp 支持的其他链接；自动抽取音频。</p>
+        <div class="link-auth-row">
+          <span class="link-auth-state">
+            <i id="linkAuthDot" class="link-auth-dot"></i>
+            <span id="linkAuthText">B 站：未登录</span>
+          </span>
+          <span class="link-auth-actions">
+            <button id="btnBiliLogin" class="chip" type="button">扫码登录</button>
+            <button id="btnBiliLogout" class="chip hidden" type="button">退出登录</button>
+          </span>
+        </div>
+        <div class="modal-foot">
+          <button id="btnLinkCancel" class="chip" type="button">取消</button>
+          <button id="btnLinkOk" class="primary" type="button">开始导入</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="biliLoginDialog" class="modal hidden">
+    <div class="modal-panel bili-login-panel">
+      <div class="modal-head">
+        <span>扫码登录 B 站</span>
+        <button id="btnBiliLoginClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="bili-login-note">用 B 站手机客户端扫码确认。登录后可获取更高音质以及登录可见 / 大会员内容；Cookie 只保存在本机 data/bilibili_auth.json。</p>
+        <div id="biliQrBox" class="bili-qr"><div class="bili-qr-placeholder">正在获取二维码…</div></div>
+        <div id="biliQrStatus" class="bili-qr-status">正在获取二维码…</div>
+        <div class="modal-foot">
+          <button id="btnBiliQrRefresh" class="chip" type="button">刷新二维码</button>
+          <button id="btnBiliQrClose" class="chip" type="button">关闭</button>
+        </div>
       </div>
     </div>
   </div>

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
+from musicx.core import status_cache
 from musicx.engines import base, registry
 
 
@@ -58,6 +61,15 @@ class FakeProvider:
 
 
 class RegistryTest(unittest.TestCase):
+    def setUp(self):
+        # provider 状态已持久化进 status_cache：测试用假 provider 会覆盖真实 id，
+        # 这里改用临时缓存文件，避免污染 data/status_cache.json
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        previous = status_cache._file()
+        status_cache.configure(Path(self._tmp.name) / "status_cache.json")
+        self.addCleanup(lambda: status_cache.configure(previous))
+
     def install(self, providers):
         patcher = patch.object(registry, "providers", return_value=providers)
         patcher.start()

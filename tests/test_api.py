@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -41,9 +42,34 @@ class ApiCase(unittest.TestCase):
             (self.project["id"],),
         )
         self.track = self.tracks[0]
-        self.asset = musicx.query_one("SELECT * FROM assets WHERE duration >= 6 LIMIT 1")
-        self.assertIsNotNone(self.asset, "测试库需要至少一个 6 秒以上的素材")
+        source_asset = musicx.query_one("SELECT * FROM assets WHERE duration >= 6 LIMIT 1")
+        self.assertIsNotNone(source_asset, "测试库需要至少一个 6 秒以上的素材")
+        # 复制一份素材到测试项目，项目归属校验要求轨道与素材属于同一项目
+        asset_id = uuid.uuid4().hex
+        musicx.execute(
+            "INSERT INTO assets(id, project_id, filename, path, play_path, duration, "
+            "sample_rate, channels, bitrate, codec, size, stem_role, origin, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                asset_id,
+                self.project["id"],
+                source_asset["filename"],
+                source_asset["path"],
+                source_asset["play_path"],
+                source_asset["duration"],
+                source_asset["sample_rate"],
+                source_asset["channels"],
+                source_asset["bitrate"],
+                source_asset["codec"],
+                source_asset["size"],
+                source_asset["stem_role"],
+                source_asset["origin"],
+                source_asset["created_at"],
+            ),
+        )
+        self.asset = musicx.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
         self.client = musicx.app.test_client()
+        self.client.environ_base["HTTP_ORIGIN"] = "http://localhost"
 
     def _restore_db(self):
         musicx.DB_PATH = self._original_db
@@ -101,6 +127,23 @@ class SetupApiTest(ApiCase):
 
 
 class ToolsApiTest(ApiCase):
+    def test_engines_exposes_lyrics_transcribe_status(self):
+        with (
+            patch.object(musicx, "check_ffmpeg", return_value={"available": True}),
+            patch.object(musicx, "check_demucs", return_value={"available": False}),
+            patch.object(musicx, "check_uvr", return_value={"available": False}),
+            patch.object(musicx, "check_pymss", return_value={"available": False}),
+            patch.object(musicx, "has_filter", return_value=True),
+            patch.object(musicx.denoise, "status", return_value={"available": False}),
+            patch.object(musicx.mastering, "status", return_value={"available": False}),
+            patch.object(musicx.transcribe, "status", return_value={"available": True}),
+            patch("musicx.web.tools.engine_registry.statuses", return_value=[]),
+        ):
+            response = self.client.get("/api/engines")
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertEqual(payload["transcribe"], {"available": True})
+
     def test_tools_page_and_catalog(self):
         page = self.client.get("/tools")
         self.assertEqual(page.status_code, 200)
@@ -140,6 +183,47 @@ class ToolsApiTest(ApiCase):
         )
         self.assertEqual(bad_download.status_code, 400)
 
+    def test_valid_model_download_starts_worker(self):
+        model = musicx.PYMSS_MODELS[0]["id"]
+
+        class FakeLock:
+            def __init__(self):
+                self.acquired = False
+
+            def acquire(self, blocking=False):
+                self.acquired = blocking is False
+                return True
+
+            def release(self):
+                self.acquired = False
+
+        lock = FakeLock()
+        with (
+            patch.object(musicx, "pymss_catalog", return_value=[]),
+            patch.object(musicx, "MODEL_LOCK", lock),
+            patch.object(musicx, "_new_task", return_value="download-task"),
+            patch("musicx.web.tools.threading.Thread") as thread_class,
+        ):
+            response = self.client.post(
+                "/api/models/download",
+                json={"engine": "pymss", "model": model},
+            )
+
+        self.assertEqual(response.status_code, 202, response.get_json())
+        self.assertEqual(response.get_json(), {"task_id": "download-task"})
+        self.assertTrue(lock.acquired)
+        thread_class.assert_called_once()
+        thread = thread_class.return_value
+        self.assertIs(
+            thread_class.call_args.kwargs["target"],
+            musicx._model_download_worker,
+        )
+        self.assertEqual(
+            thread_class.call_args.kwargs["args"],
+            ("download-task", "pymss", model),
+        )
+        thread.start.assert_called_once_with()
+
 
 class ProjectApiTest(ApiCase):
     def test_project_crud_and_validation(self):
@@ -177,6 +261,104 @@ class ProjectApiTest(ApiCase):
         bad = self.client.post("/api/projects/999999/activate")
         self.assertEqual(bad.status_code, 404)
         self.assertIn("error", bad.get_json())
+
+    def test_assets_expose_separation_parent_for_folding(self):
+        import json as _json
+
+        stem_id = uuid.uuid4().hex
+        musicx.execute(
+            "INSERT INTO assets(id, project_id, filename, path, play_path, duration, "
+            "sample_rate, channels, bitrate, codec, size, stem_role, origin, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                stem_id,
+                self.project["id"],
+                "测试_分离_人声.wav",
+                self.asset["path"],
+                self.asset["play_path"],
+                self.asset["duration"],
+                self.asset["sample_rate"],
+                self.asset["channels"],
+                self.asset["bitrate"],
+                self.asset["codec"],
+                self.asset["size"],
+                "vocals",
+                "uvr",
+                "2026-12-19T00:00:00",
+            ),
+        )
+        musicx.execute(
+            "INSERT INTO separations(id, project_id, source_asset_id, engine, model, stems, created_at) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (
+                uuid.uuid4().hex,
+                self.project["id"],
+                self.asset["id"],
+                "uvr",
+                "test-model",
+                _json.dumps([
+                    {"stem": "vocals", "label": "人声", "asset_id": stem_id, "name": "测试_分离_人声.wav"},
+                ], ensure_ascii=False),
+                "2026-12-19T00:00:00",
+            ),
+        )
+
+        payload = self.client.get("/api/project").get_json()
+        assets = {item["id"]: item for item in payload["assets"]}
+        self.assertIn(stem_id, assets)
+        self.assertEqual(assets[stem_id]["parent_asset_id"], self.asset["id"])
+        self.assertEqual(assets[self.asset["id"]]["parent_asset_id"], "")
+
+
+class ExportTaskTest(ApiCase):
+    def test_valid_export_starts_worker(self):
+        class FakeLock:
+            def __init__(self):
+                self.acquired = False
+
+            def acquire(self, blocking=False):
+                self.acquired = blocking is False
+                return True
+
+            def release(self):
+                self.acquired = False
+
+        lock = FakeLock()
+        with (
+            patch.object(musicx, "EXPORT_LOCK", lock),
+            patch.object(musicx, "_new_task", return_value="export-task"),
+            patch("musicx.web.exports.threading.Thread") as thread_class,
+        ):
+            response = self.client.post("/api/export", json={"format": "wav"})
+
+        self.assertEqual(response.status_code, 202, response.get_json())
+        self.assertEqual(response.get_json(), {"task_id": "export-task"})
+        self.assertTrue(lock.acquired)
+        thread_class.assert_called_once()
+        self.assertIs(
+            thread_class.call_args.kwargs["target"],
+            musicx._export_worker,
+        )
+        self.assertEqual(
+            thread_class.call_args.kwargs["args"][:2],
+            ("export-task", self.project["id"]),
+        )
+        thread_class.return_value.start.assert_called_once_with()
+
+    def test_loop_range_outside_timeline_is_rejected(self):
+        self._create_clip(src_out=3)
+
+        response = self.client.post(
+            "/api/export",
+            json={
+                "format": "wav",
+                "range_start": 10,
+                "range_end": 12,
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("循环区间", response.get_json()["error"])
 
 
 class ClipApiTest(ApiCase):
@@ -221,6 +403,38 @@ class ClipApiTest(ApiCase):
 
 
 class TrackApiTest(ApiCase):
+    def test_track_eq_persists_eight_bands_and_enable_state(self):
+        bands = [
+            {"type": "highpass", "freq": 35, "gain": 0, "q": 0.7, "slope": 48},
+            {"type": "lowshelf", "freq": 90, "gain": 2, "q": 0.7},
+            {"type": "peaking", "freq": 320, "gain": -3, "q": 1.4},
+            {"type": "notch", "freq": 700, "gain": 0, "q": 4},
+            {"type": "bandpass", "freq": 1200, "gain": 0, "q": 2},
+            {"type": "peaking", "freq": 3000, "gain": 1.5, "q": 2},
+            {"type": "highshelf", "freq": 9000, "gain": -2, "q": 0.7},
+            {
+                "type": "lowpass",
+                "freq": 18000,
+                "gain": 0,
+                "q": 0.7,
+                "slope": 12,
+                "enabled": False,
+            },
+        ]
+        response = self.client.patch(
+            f"/api/tracks/{self.track['id']}",
+            json={"eq": bands},
+        )
+        self.assertEqual(response.status_code, 200, response.get_json())
+        saved_bands = response.get_json()["eq"]
+        self.assertEqual(len(saved_bands), 8)
+        self.assertEqual(saved_bands[0]["slope"], 48)
+        self.assertFalse(saved_bands[-1]["enabled"])
+        stored = musicx.query_one(
+            "SELECT eq FROM tracks WHERE id = ?", (self.track["id"],)
+        )
+        self.assertEqual(musicx.parse_track_eq(stored["eq"]), saved_bands)
+
     def test_track_lifecycle(self):
         created = self.client.post("/api/tracks", json={"name": "旁白"})
         self.assertEqual(created.status_code, 201)
@@ -483,6 +697,43 @@ class AssetHistoryTest(ApiCase):
         self.assertEqual(self.client.post("/api/redo").status_code, 200)
         self.assertIsNone(musicx.query_one("SELECT id FROM assets WHERE id = ?", (asset_id,)))
 
+    def test_cleanup_keeps_asset_referenced_by_undo_history(self):
+        original_asset_dir = musicx.ASSET_DIR
+        asset_dir = self.tmp / "asset-cleanup"
+        asset_dir.mkdir()
+        musicx.ASSET_DIR = asset_dir
+        self.addCleanup(setattr, musicx, "ASSET_DIR", original_asset_dir)
+
+        asset_id, original_path = self._insert_asset("undo-needed.wav")
+        file_path = asset_dir / original_path.name
+        original_path.replace(file_path)
+        musicx.execute(
+            "UPDATE assets SET path = ? WHERE id = ?", (str(file_path), asset_id)
+        )
+        self.assertEqual(
+            self.client.delete(f"/api/assets/{asset_id}").status_code,
+            200,
+        )
+        self.assertTrue(file_path.exists())
+        stale = 1
+        os.utime(file_path, (stale, stale))
+
+        cleaned = self.client.post(
+            "/api/storage/cleanup",
+            json={"categories": ["assets"], "min_age_hours": 0},
+        )
+        self.assertEqual(cleaned.status_code, 200, cleaned.get_json())
+        self.assertTrue(
+            file_path.exists(),
+            "撤销历史仍能恢复该素材，清理不能删除它的文件",
+        )
+
+        self.assertEqual(self.client.post("/api/undo").status_code, 200)
+        self.assertIsNotNone(
+            musicx.query_one("SELECT id FROM assets WHERE id = ?", (asset_id,))
+        )
+        self.assertTrue(file_path.exists())
+
     def test_duplicate_track_is_undoable(self):
         self._create_clip()
         before = len(self.client.get("/api/project").get_json()["tracks"])
@@ -495,6 +746,23 @@ class AssetHistoryTest(ApiCase):
         self.assertEqual(self.client.post("/api/undo").status_code, 200)
         restored = len(self.client.get("/api/project").get_json()["tracks"])
         self.assertEqual(restored, before)
+
+    def test_undo_preserves_track_color(self):
+        musicx.execute(
+            "UPDATE tracks SET color = ? WHERE id = ?",
+            ("#ff0000", self.track["id"]),
+        )
+
+        self.assertEqual(
+            self.client.post(f"/api/tracks/{self.track['id']}/duplicate").status_code,
+            201,
+        )
+        self.assertEqual(self.client.post("/api/undo").status_code, 200)
+
+        track = musicx.query_one(
+            "SELECT color FROM tracks WHERE id = ?", (self.track["id"],)
+        )
+        self.assertEqual(track["color"], "#ff0000")
 
     def test_bad_track_volume_returns_400(self):
         response = self.client.patch(
@@ -599,6 +867,223 @@ class VideoImportTest(ApiCase):
         )
         self.assertEqual(response.status_code, 201, response.get_json())
         self.assertEqual(response.get_json()["name"], "plain.wav")
+
+
+class ProjectIsolationTest(ApiCase):
+    def test_create_clip_rejects_other_project_asset(self):
+        other = musicx.create_project("另一个项目")
+        other_tracks = musicx.query_all(
+            "SELECT * FROM tracks WHERE project_id = ? ORDER BY position", (other["id"],)
+        )
+        response = self.client.post(
+            "/api/clips",
+            json={
+                "track_id": other_tracks[0]["id"],
+                "asset_id": self.asset["id"],
+                "start": 0,
+                "src_in": 0,
+                "src_out": 3,
+            },
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("同一项目", response.get_json()["error"])
+
+    def test_patch_clip_rejects_moving_to_other_project_track(self):
+        clip = self._create_clip()
+        other = musicx.create_project("另一个项目")
+        other_track = musicx.query_one(
+            "SELECT * FROM tracks WHERE project_id = ? ORDER BY position LIMIT 1",
+            (other["id"],),
+        )
+        response = self.client.patch(
+            f"/api/clips/{clip['id']}", json={"track_id": other_track["id"]}
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("其他项目", response.get_json()["error"])
+
+    def test_request_header_scopes_project_context(self):
+        other = musicx.create_project("标签页项目")
+        self.assertEqual(
+            self.client.get(
+                "/api/project", headers={"X-Project-Id": str(other["id"])}
+            ).get_json()["project"]["id"],
+            other["id"],
+        )
+        created = self.client.post(
+            "/api/tracks",
+            headers={"X-Project-Id": str(other["id"])},
+            json={"name": "标签页轨道"},
+        )
+        self.assertEqual(created.status_code, 201)
+        stored = musicx.query_one(
+            "SELECT project_id FROM tracks WHERE id = ?",
+            (created.get_json()["track"]["id"],),
+        )
+        self.assertEqual(stored["project_id"], other["id"])
+        # 不能通过另一个项目的请求头操作当前项目的片段
+        clip = self._create_clip()
+        blocked = self.client.patch(
+            f"/api/clips/{clip['id']}",
+            headers={"X-Project-Id": str(other["id"])},
+            json={"gain": 0.5},
+        )
+        self.assertEqual(blocked.status_code, 404)
+
+    def test_header_rejects_nested_clip_resources_from_other_project(self):
+        other = musicx.create_project("隔离中的另一个项目")
+        headers = {"X-Project-Id": str(other["id"])}
+
+        created = self.client.post(
+            "/api/clips",
+            headers=headers,
+            json={
+                "track_id": self.track["id"],
+                "asset_id": self.asset["id"],
+                "start": 0,
+                "src_in": 0,
+                "src_out": 3,
+            },
+        )
+        self.assertEqual(created.status_code, 404)
+        self.assertEqual(self._clip_count(), 0)
+
+        clip = self._create_clip()
+        stretched = self.client.post(
+            "/api/clips/stretch",
+            headers=headers,
+            json={"clip_ids": [clip["id"]], "factor": 2},
+        )
+        self.assertEqual(stretched.status_code, 404)
+
+        separated = self.client.post(
+            "/api/separate",
+            headers=headers,
+            json={"clip_id": clip["id"]},
+        )
+        self.assertEqual(separated.status_code, 404)
+
+    def test_header_rejects_foreign_markers_assets_and_projects(self):
+        other = musicx.create_project("隔离中的另一个项目")
+        headers = {"X-Project-Id": str(other["id"])}
+        marker = self.client.post(
+            "/api/markers", json={"time": 1, "name": "原标记"}
+        ).get_json()
+
+        patched_marker = self.client.patch(
+            f"/api/markers/{marker['id']}",
+            headers=headers,
+            json={"name": "不应生效"},
+        )
+        self.assertEqual(patched_marker.status_code, 404)
+        self.assertEqual(
+            musicx.query_one(
+                "SELECT name FROM markers WHERE id = ?", (marker["id"],)
+            )["name"],
+            "原标记",
+        )
+
+        deleted_asset = self.client.delete(
+            f"/api/assets/{self.asset['id']}", headers=headers
+        )
+        self.assertEqual(deleted_asset.status_code, 404)
+        self.assertIsNotNone(
+            musicx.query_one(
+                "SELECT id FROM assets WHERE id = ?", (self.asset["id"],)
+            )
+        )
+
+        renamed_project = self.client.patch(
+            f"/api/projects/{self.project['id']}",
+            headers=headers,
+            json={"name": "不应生效"},
+        )
+        self.assertEqual(renamed_project.status_code, 404)
+        self.assertEqual(
+            musicx.query_one(
+                "SELECT name FROM projects WHERE id = ?", (self.project["id"],)
+            )["name"],
+            self.project["name"],
+        )
+
+    def test_task_polling_and_cancel_are_scoped_to_project(self):
+        other = musicx.create_project("任务隔离中的另一个项目")
+        task_id = uuid.uuid4().hex
+        musicx.TASKS[task_id] = {
+            "id": task_id,
+            "status": "running",
+            "progress": 0.5,
+            "message": "处理中",
+            "log": "",
+            "result": None,
+            "project_id": self.project["id"],
+        }
+        self.addCleanup(musicx.TASKS.pop, task_id, None)
+        headers = {"X-Project-Id": str(other["id"])}
+
+        polled = self.client.get(f"/api/tasks/{task_id}", headers=headers)
+        cancelled = self.client.post(f"/api/tasks/{task_id}/cancel", headers=headers)
+
+        self.assertEqual(polled.status_code, 404)
+        self.assertEqual(cancelled.status_code, 404)
+        self.assertFalse(musicx.TASKS[task_id].get("cancel_requested"))
+        self.assertEqual(
+            self.client.get(
+                f"/api/tasks/{task_id}",
+                headers={"X-Project-Id": str(self.project["id"])},
+            ).status_code,
+            200,
+        )
+
+    def test_unknown_project_header_does_not_fall_back(self):
+        response = self.client.get(
+            "/api/project", headers={"X-Project-Id": "99999999"}
+        )
+        self.assertEqual(response.status_code, 404)
+
+        recovered = self.client.post(
+            f"/api/projects/{self.project['id']}/activate",
+            headers={"X-Project-Id": "99999999"},
+        )
+        self.assertEqual(recovered.status_code, 200)
+
+    def test_delete_project_is_atomic_and_defers_file_removal(self):
+        clip = self._create_clip()
+        project_id = self.project["id"]
+        asset_path = Path(self.asset["path"])
+        conn = sqlite3.connect(musicx.DB_PATH)
+        conn.execute(
+            "CREATE TRIGGER fail_project_delete BEFORE DELETE ON projects "
+            "BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+        conn.commit()
+        conn.close()
+
+        failed = self.client.delete(f"/api/projects/{project_id}")
+        self.assertEqual(failed.status_code, 500)
+        self.assertIsNotNone(
+            musicx.query_one("SELECT id FROM projects WHERE id = ?", (project_id,))
+        )
+        self.assertIsNotNone(
+            musicx.query_one("SELECT id FROM clips WHERE id = ?", (clip["id"],))
+        )
+
+        conn = sqlite3.connect(musicx.DB_PATH)
+        conn.execute("DROP TRIGGER fail_project_delete")
+        conn.commit()
+        conn.close()
+        deleted = self.client.delete(f"/api/projects/{project_id}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertIsNone(
+            musicx.query_one("SELECT id FROM projects WHERE id = ?", (project_id,))
+        )
+        self.assertIsNone(
+            musicx.query_one("SELECT id FROM clips WHERE id = ?", (clip["id"],))
+        )
+        self.assertIsNone(
+            musicx.query_one("SELECT id FROM assets WHERE id = ?", (self.asset["id"],))
+        )
+        # 物理文件延迟交给存储清理回收，不在删除项目时立即 unlink
+        self.assertTrue(asset_path.exists())
 
 
 if __name__ == "__main__":

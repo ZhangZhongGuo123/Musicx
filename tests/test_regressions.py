@@ -230,6 +230,7 @@ class ModelIdValidationTest(unittest.TestCase):
             response = musicx.app.test_client().post(
                 "/api/separate",
                 json={"clip_id": "clip-id", "engine": "uvr"},
+                headers={"Origin": "http://localhost"},
             )
 
         self.assertEqual(response.status_code, 400)

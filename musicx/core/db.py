@@ -51,7 +51,8 @@ CREATE TABLE IF NOT EXISTS tracks (
     volume REAL NOT NULL DEFAULT 1.0,
     muted INTEGER NOT NULL DEFAULT 0,
     solo INTEGER NOT NULL DEFAULT 0,
-    parent_id TEXT NOT NULL DEFAULT ''
+    parent_id TEXT NOT NULL DEFAULT '',
+    color TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS clips (
@@ -195,6 +196,7 @@ _MIGRATIONS: dict[str, dict[str, str]] = {
     "tracks": {
         "eq": "TEXT NOT NULL DEFAULT '[]'",
         "parent_id": "TEXT NOT NULL DEFAULT ''",
+        "color": "TEXT NOT NULL DEFAULT ''",
     },
 }
 

@@ -4,13 +4,14 @@
 
 快照必须包含 assets：素材行是所有片段的根，只恢复片段不恢复素材的话，
 撤销出来的片段会指向已经不存在的素材（静默哑掉，导出时被 JOIN 丢掉）。
-磁盘文件不在这里处理——删除素材只摘数据库行，文件由存储清理回收，
-这样撤销 / 重做在文件层面永远是可逆的。
+磁盘文件不在这里处理。删除素材只摘数据库行，存储清理会把撤销 / 重做快照
+中的素材仍视为存活引用，直到对应历史真正过期。
 """
 
 from __future__ import annotations
 
 import json
+import threading
 from contextlib import closing
 
 from musicx.core import db
@@ -45,9 +46,34 @@ def now_iso() -> str:
 
 HISTORY_LIMIT = 50
 _history: dict[int, dict[str, list[dict]]] = {}
+_undo_lock = threading.RLock()
+
+
+def referenced_asset_refs() -> tuple[set[str], set[str]]:
+    """返回撤销 / 重做栈仍可能恢复的素材 id 和原始路径。"""
+    asset_ids: set[str] = set()
+    paths: set[str] = set()
+    with _undo_lock:
+        for stack in _history.values():
+            for bucket in ("undo", "redo"):
+                for snapshot in stack.get(bucket, []):
+                    for asset in snapshot.get("assets", []):
+                        asset_id = str(asset.get("id") or "")
+                        if asset_id:
+                            asset_ids.add(asset_id)
+                        for field in ("path", "play_path"):
+                            value = str(asset.get(field) or "")
+                            if value:
+                                paths.add(value)
+    return asset_ids, paths
 
 
 def capture_snapshot(project_id: int) -> dict:
+    with _undo_lock:
+        return _capture_snapshot(project_id)
+
+
+def _capture_snapshot(project_id: int) -> dict:
     assets = [
         dict(row)
         for row in query_all(
@@ -96,7 +122,7 @@ def capture_snapshot(project_id: int) -> dict:
 
 
 def restore_snapshot(project_id: int, snapshot: dict) -> None:
-    with closing(connect()) as conn, conn:
+    with _undo_lock, closing(connect()) as conn, conn:
         track_ids = [
             row["id"]
             for row in conn.execute(
@@ -172,8 +198,8 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
 
         for track in snapshot["tracks"]:
             conn.execute(
-                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo, eq, parent_id) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO tracks(id, project_id, name, position, volume, muted, solo, "
+                "eq, parent_id, color) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     track["id"],
                     project_id,
@@ -184,6 +210,7 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
                     track["solo"],
                     track.get("eq") or "[]",
                     track.get("parent_id") or "",
+                    track.get("color") or "",
                 ),
             )
         for clip in snapshot["clips"]:
@@ -259,8 +286,45 @@ def restore_snapshot(project_id: int, snapshot: dict) -> None:
 
 
 def push_history(project_id: int, snapshot: dict) -> None:
-    stack = _history.setdefault(project_id, {"undo": [], "redo": []})
-    stack["undo"].append(snapshot)
-    if len(stack["undo"]) > HISTORY_LIMIT:
-        stack["undo"].pop(0)
-    stack["redo"].clear()
+    with _undo_lock:
+        stack = _history.setdefault(project_id, {"undo": [], "redo": []})
+        stack["undo"].append(snapshot)
+        if len(stack["undo"]) > HISTORY_LIMIT:
+            stack["undo"].pop(0)
+        stack["redo"].clear()
+
+
+def undo(project_id: int) -> dict | None:
+    """原子地撤销一步：恢复快照、迁移 redo 栈都在同一把锁内完成。"""
+    with _undo_lock:
+        stack = _history.get(project_id)
+        if not stack or not stack["undo"]:
+            return None
+        snapshot = stack["undo"][-1]
+        current = _capture_snapshot(project_id)
+        restore_snapshot(project_id, snapshot)
+        stack["undo"].pop()
+        stack["redo"].append(current)
+        if len(stack["redo"]) > HISTORY_LIMIT:
+            stack["redo"].pop(0)
+        return snapshot
+
+
+def redo(project_id: int) -> dict | None:
+    with _undo_lock:
+        stack = _history.get(project_id)
+        if not stack or not stack["redo"]:
+            return None
+        snapshot = stack["redo"][-1]
+        current = _capture_snapshot(project_id)
+        restore_snapshot(project_id, snapshot)
+        stack["redo"].pop()
+        stack["undo"].append(current)
+        if len(stack["undo"]) > HISTORY_LIMIT:
+            stack["undo"].pop(0)
+        return snapshot
+
+
+def drop_project(project_id: int) -> None:
+    with _undo_lock:
+        _history.pop(project_id, None)

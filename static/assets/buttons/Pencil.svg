@@ -1,17 +1,4 @@
-<?xml version="1.0" encoding="iso-8859-1"?>
-<!-- Uploaded to: SVG Repo, www.svgrepo.com, Generator: SVG Repo Mixer Tools -->
-<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
-<svg fill="#000000" version="1.1" id="Capa_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" 
-	 width="800px" height="800px" viewBox="-56.335 -56.335 816.856 816.856"
-	 xml:space="preserve">
-<g>
-	<g>
-		<path d="M13.637,704.168c0.3,0,0.5,0,0.8,0l69.6-4.9l-21.1-58l-58-21.1l-4.9,69.6C-0.563,697.068,6.336,704.168,13.637,704.168z"
-			/>
-		<polygon points="97.737,606.468 121.836,672.868 195.836,689.268 613.036,272.168 431.937,91.168 431.937,91.168 14.836,508.268 
-			31.336,582.368 		"/>
-		<path d="M640.136,242.468l-178.399-178.5l58.1-58.1c7.8-7.801,20.5-7.801,28.3,0l150.2,150.199c7.8,7.801,7.8,20.5,0,28.301
-			L640.136,242.468z"/>
-	</g>
-</g>
+<?xml version="1.0" encoding="utf-8"?><!-- Uploaded to: SVG Repo, www.svgrepo.com, Generator: SVG Repo Mixer Tools -->
+<svg width="800px" height="800px" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M15.4998 5.49994L18.3282 8.32837M3 20.9997L3.04745 20.6675C3.21536 19.4922 3.29932 18.9045 3.49029 18.3558C3.65975 17.8689 3.89124 17.4059 4.17906 16.9783C4.50341 16.4963 4.92319 16.0765 5.76274 15.237L17.4107 3.58896C18.1918 2.80791 19.4581 2.80791 20.2392 3.58896C21.0202 4.37001 21.0202 5.63634 20.2392 6.41739L8.37744 18.2791C7.61579 19.0408 7.23497 19.4216 6.8012 19.7244C6.41618 19.9932 6.00093 20.2159 5.56398 20.3879C5.07171 20.5817 4.54375 20.6882 3.48793 20.9012L3 20.9997Z" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>

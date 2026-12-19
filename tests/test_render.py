@@ -95,6 +95,15 @@ class ComposeRenderTest(unittest.TestCase):
         self.assertEqual(compose([], [])["clip_count"], 0)
         self.assertEqual(compose([track()], [])["clip_count"], 0)
 
+    def test_range_outside_timeline_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "循环区间"):
+            compose(
+                [track()],
+                [clip()],
+                range_start=3.0,
+                range_end=4.0,
+            )
+
     def test_mix_has_no_hidden_limiter(self):
         # 实时播放（Web Audio）里没有母带限幅，导出也不能偷偷加：
         # 否则同一时间线会随片段数变化而变小 0.45dB、峰值被压。
@@ -102,6 +111,57 @@ class ComposeRenderTest(unittest.TestCase):
         mixed = compose([track()], [clip("a1", start=0.0), clip("a2", start=1.0)])
         for result in (single, mixed):
             self.assertNotIn("alimiter", result["command"])
+
+    def test_track_eq_shelf_matches_web_audio_slope(self):
+        # Web Audio 的搁架固定 S=1（等价 Q≈0.7071）；FFmpeg 默认 width=0.5 会明显更钝，
+        # 导出必须显式写 w，播放和导出曲线才一致。
+        from musicx.audio.audio import eq_filters_for_bands, parse_track_eq
+
+        bands = parse_track_eq(
+            '[{"type":"lowshelf","freq":80,"gain":6,"q":0.7},'
+            '{"type":"peaking","freq":1000,"gain":3,"q":1.2},'
+            '{"type":"highshelf","freq":12000,"gain":-4,"q":0.7}]'
+        )
+        filters = eq_filters_for_bands(bands, lambda name: True)
+        self.assertEqual(filters, [
+            "lowshelf=f=80.0:g=6.0:w=0.7071",
+            "equalizer=f=1000.0:t=q:w=1.20:g=3.0",
+            "highshelf=f=12000.0:g=-4.0:w=0.7071",
+        ])
+
+    def test_track_eq_filters_include_cutoffs_notches_and_bypass(self):
+        from musicx.audio.audio import eq_filters_for_bands, parse_track_eq
+
+        bands = parse_track_eq(
+            '[{"type":"highpass","freq":80,"slope":24},'
+            '{"type":"lowpass","freq":16000,"slope":48},'
+            '{"type":"notch","freq":1000,"q":4},'
+            '{"type":"bandpass","freq":500,"q":2},'
+            '{"type":"peaking","freq":2000,"gain":8,"enabled":false}]'
+        )
+        filters = eq_filters_for_bands(bands, lambda _name: True)
+        self.assertEqual(filters, [
+            "highpass=f=80.0:t=q:w=0.541196:p=2",
+            "highpass=f=80.0:t=q:w=1.306563:p=2",
+            "lowpass=f=16000.0:t=q:w=0.509796:p=2",
+            "lowpass=f=16000.0:t=q:w=0.601345:p=2",
+            "lowpass=f=16000.0:t=q:w=0.899976:p=2",
+            "lowpass=f=16000.0:t=q:w=2.562915:p=2",
+            "bandreject=f=1000.0:t=q:w=4.00",
+            "bandpass=f=500.0:t=q:w=2.00",
+        ])
+
+    def test_track_eq_reports_missing_cutoff_filter(self):
+        from musicx.audio.audio import eq_filters_for_bands
+
+        with self.assertRaisesRegex(ValueError, "缺少 highpass 滤镜"):
+            eq_filters_for_bands([{
+                "type": "highpass",
+                "freq": 80,
+                "gain": 0,
+                "q": 0.7,
+                "slope": 12,
+            }])
 
     def test_codec_arguments(self):
         result = compose([track()], [clip()], format="mp3", bitrate=192)

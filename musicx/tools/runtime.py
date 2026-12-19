@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from musicx.core import status_cache
 import codecs
 import json
 import os
@@ -20,7 +21,7 @@ TEMP_DIR = PROJECT_ROOT / "temp"
 ASSET_DIR = DATA_DIR / "assets"
 
 _STATUS_CACHE: dict[str, dict] = {}
-_STATUS_TTL = 30.0
+_STATUS_TTL = 600.0
 
 
 def venv_path(venv_name: str) -> Path:
@@ -251,13 +252,17 @@ def _has_cuda_libs(python: Path) -> bool:
 
 
 def check_tool(tool_id: str, force: bool = False) -> dict:
-    """检查工具虚拟环境与包版本，结果缓存两分钟。"""
-    from musicx.tools import catalog
+    """检查工具虚拟环境与包版本；结果走 status_cache（磁盘持久化 + 过期后台刷新）。"""
+    return status_cache.cached_status(
+        f"tool:{tool_id}",
+        force,
+        lambda: _probe_tool(tool_id),
+        ttl=_STATUS_TTL,
+    )
 
-    now = time.time()
-    cached = _STATUS_CACHE.get(tool_id)
-    if not force and cached and now - float(cached.get("checked_at") or 0) < _STATUS_TTL:
-        return cached["status"]  # type: ignore[return-value]
+
+def _probe_tool(tool_id: str) -> dict:
+    from musicx.tools import catalog
 
     spec = catalog.tool(tool_id) or {}
     venv_name = spec.get("venv") or ""
@@ -320,12 +325,12 @@ def check_tool(tool_id: str, force: bool = False) -> dict:
         except Exception as exc:  # noqa: BLE001
             status["error"] = str(exc)[:300]
 
-    _STATUS_CACHE[tool_id] = {"checked_at": now, "status": status}
     return status
 
 
 def invalidate_tool(tool_id: str) -> None:
     _STATUS_CACHE.pop(tool_id, None)
+    status_cache.invalidate([f"tool:{tool_id}"])
 
 
 def ffmpeg_bin() -> str:

@@ -1,6 +1,16 @@
 // 与后端通信的薄封装
+let activeProjectId = null;
+
+export function setApiProjectId(id) {
+  activeProjectId = id == null ? null : Number(id);
+}
+
 async function request(url, options = {}) {
-  const response = await fetch(url, options);
+  const headers = new Headers(options.headers || {});
+  if (activeProjectId && !headers.has("X-Project-Id")) {
+    headers.set("X-Project-Id", String(activeProjectId));
+  }
+  const response = await fetch(url, { ...options, headers });
   let data = null;
   const type = response.headers.get("content-type") || "";
   if (type.includes("application/json")) {
@@ -19,11 +29,13 @@ export const api = {
 
   getProjects: () => request("/api/projects"),
 
-  createProject: (name) => request("/api/projects", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name }),
-  }),
+  createProject: async (name) => {
+    return request("/api/projects", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    });
+  },
 
   activateProject: (id) => request(`/api/projects/${id}/activate`, { method: "POST" }),
 
@@ -150,11 +162,16 @@ export const api = {
   }),
 
   // 效果机架：渲染结果会替换片段引用，前端调它做自动应用
-  applyRack: (id, steps) => request(`/api/clips/${id}/rack`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ steps }),
-  }),
+  applyRack: (id, steps, revision, sessionId) => {
+    const body = { steps };
+    if (revision != null) body.revision = revision;
+    if (sessionId) body.session_id = sessionId;
+    return request(`/api/clips/${id}/rack`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  },
 
   processClip: (id, steps) => request(`/api/clips/${id}/process`, {
     method: "POST",
@@ -233,6 +250,14 @@ export const api = {
     body: JSON.stringify({ url }),
   }),
 
+  getBilibiliAuth: () => request("/api/bilibili/auth"),
+
+  getBilibiliQr: () => request("/api/bilibili/login/qr"),
+
+  pollBilibiliLogin: (key) => request(`/api/bilibili/login/poll?key=${encodeURIComponent(key)}`),
+
+  logoutBilibili: () => request("/api/bilibili/logout", { method: "POST" }),
+
   getModels: () => request("/api/models"),
 
   getTools: (force = false) => request(`/api/tools${force ? "?force=1" : ""}`),
@@ -281,10 +306,10 @@ export const api = {
     body: JSON.stringify({ clip_id: clipId, ...options }),
   }),
 
-  splitVocals: (clipId, model) => request(`/api/clips/${clipId}/vocal-split`, {
+  splitVocals: (clipId, model, engine = "uvr") => request(`/api/clips/${clipId}/vocal-split`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model }),
+    body: JSON.stringify({ model, engine }),
   }),
 
   getTask: (id) => request(`/api/tasks/${id}`),

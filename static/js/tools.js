@@ -21,6 +21,7 @@
     },
     search: '',
     download: null,
+    manager: null,
     installQueue: null,
     batchIndex: 0,
     batchTotal: 0,
@@ -187,7 +188,10 @@
       '<section class="tools-section">',
       '  <div class="tools-section-head">',
       '    <h2>模型下载</h2>',
-      '    <span class="catalog-summary" data-role="catalog-summary">' + catalogSummaryText() + '</span>',
+      '    <div class="catalog-head-right">',
+      '      <span class="catalog-summary" data-role="catalog-summary">' + catalogSummaryText() + '</span>',
+      '      <button type="button" class="tool-btn" id="openModelManager" title="管理模型搜索目录：启用/停用、添加目录">模型目录管理</button>',
+      '    </div>',
       '  </div>',
       '  <div class="catalog-toolbar">',
       '    <div class="catalog-tabs">' + catalogTabs() + '</div>',
@@ -573,6 +577,10 @@
         loadCatalog(state.catalog.engine, true);
       });
     }
+    var openManager = state.root.querySelector('#openModelManager');
+    if (openManager) {
+      openManager.addEventListener('click', openModelManager);
+    }
     // 目录行由 renderCatalogBody 异步生成，绑在会一直被替换的按钮上会失效，
     // 这里委托给 #catalogBody 容器（容器只在 render() 重建时换一次）。
     var catalogBody = state.root.querySelector('#catalogBody');
@@ -806,6 +814,367 @@
     tick();
   }
 
+  // ---------------------------------------------------------------------
+  // 模型目录管理窗口
+  // ---------------------------------------------------------------------
+
+  var ROOT_SOURCE_LABELS = {
+    default: '内置默认',
+    env: '环境变量',
+    user: '手动添加',
+    discovered: '自动发现',
+    managed: '统一总库'
+  };
+  var ROOT_ENGINE_LABELS = { any: '通用', uvr: 'UVR', demucs: 'Demucs' };
+
+  function managerState() {
+    if (!state.manager) {
+      state.manager = {
+        open: false,
+        loading: false,
+        status: null,
+        error: '',
+        busy: '',
+        addPath: '',
+        addEngine: 'any',
+        picker: null,
+        dirty: false,
+        maskEl: null
+      };
+    }
+    return state.manager;
+  }
+
+  function ensureManagerDom() {
+    var mgr = managerState();
+    if (mgr.maskEl) return mgr.maskEl;
+    var mask = document.createElement('div');
+    mask.id = 'modelManager';
+    mask.className = 'mm-mask hidden';
+    mask.addEventListener('click', function (event) {
+      if (event.target === mask) {
+        closeModelManager();
+        return;
+      }
+      var action = event.target.closest ? event.target.closest('[data-mm]') : null;
+      if (action) handleManagerAction(action);
+    });
+    mask.addEventListener('change', function (event) {
+      var box = event.target;
+      if (box && box.matches && box.matches('[data-mm-toggle]')) {
+        toggleRoot(box.getAttribute('data-mm-toggle'), box.checked);
+      } else if (box && box.id === 'mmAddEngine') {
+        managerState().addEngine = box.value;
+      }
+    });
+    mask.addEventListener('input', function (event) {
+      if (event.target && event.target.id === 'mmAddPath') {
+        managerState().addPath = event.target.value;
+      }
+    });
+    document.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && managerState().open) closeModelManager();
+    });
+    document.body.appendChild(mask);
+    mgr.maskEl = mask;
+    return mask;
+  }
+
+  function openModelManager() {
+    var mgr = managerState();
+    mgr.open = true;
+    ensureManagerDom().classList.remove('hidden');
+    document.body.classList.add('mm-open');
+    refreshModelManager();
+  }
+
+  function closeModelManager() {
+    var mgr = managerState();
+    mgr.open = false;
+    if (mgr.maskEl) mgr.maskEl.classList.add('hidden');
+    document.body.classList.remove('mm-open');
+    if (mgr.dirty) {
+      mgr.dirty = false;
+      // 目录变化会影响工具卡上的模型计数与模型目录列表；走缓存接口刷新，不强制重探测
+      loadTools(false);
+      if (state.catalog.loaded) loadCatalog(state.catalog.engine, false);
+    }
+  }
+
+  function refreshModelManager() {
+    var mgr = managerState();
+    if (!mgr.open) return;
+    mgr.loading = true;
+    if (!mgr.status) renderManager();
+    api('/api/models').then(function (status) {
+      mgr.status = status;
+      mgr.loading = false;
+      renderManager();
+    }).catch(function (error) {
+      mgr.loading = false;
+      mgr.error = error.message;
+      renderManager();
+    });
+  }
+
+  function reloadManagerStatus() {
+    var mgr = managerState();
+    return api('/api/models').then(function (status) {
+      mgr.status = status;
+      renderManager();
+      return status;
+    });
+  }
+
+  function applyManagerStatus(status) {
+    var mgr = managerState();
+    mgr.status = status;
+    mgr.dirty = true;
+  }
+
+  function rootRowHtml(root, busy) {
+    var enabled = root.enabled !== false;
+    var source = root.source || 'user';
+    var removable = source === 'user' || source === 'discovered';
+    var meta = [
+      '<span class="mm-tag mm-source-' + esc(source) + '">' + esc(ROOT_SOURCE_LABELS[source] || source) + '</span>',
+      '<span class="mm-tag">' + esc(ROOT_ENGINE_LABELS[root.engine] || root.engine || '通用') + '</span>'
+    ];
+    if (!root.exists) {
+      meta.push('<span class="mm-count warn">目录不存在</span>');
+    } else {
+      meta.push('<span class="mm-count">' + Number(root.model_count || 0) + ' 个模型文件</span>');
+    }
+    return [
+      '<div class="mm-row' + (enabled ? '' : ' is-off') + (root.exists ? '' : ' is-missing') + '">',
+      '  <label class="mm-switch" title="' + (enabled ? '参与扫描（点击停用）' : '已停用（点击启用）') + '">',
+      '    <input type="checkbox" data-mm-toggle="' + esc(root.path) + '"' + (enabled ? ' checked' : '') + (busy ? ' disabled' : '') + '>',
+      '    <span class="mm-switch-ui"></span>',
+      '  </label>',
+      '  <div class="mm-row-main">',
+      '    <div class="mm-path" title="' + esc(root.path) + '">' + esc(root.path) + '</div>',
+      '    <div class="mm-meta">' + meta.join('') + '</div>',
+      '  </div>',
+      removable
+        ? '<button type="button" class="mm-link danger" data-mm="remove-root" data-path="' + esc(root.path) + '"' + (busy ? ' disabled' : '') + '>移除</button>'
+        : '<span class="mm-lock">' + (source === 'managed' ? '总库' : '内置') + '</span>',
+      '</div>'
+    ].join('\n');
+  }
+
+  function pickerHtml(picker) {
+    // 改用系统原生文件夹选择窗口后，面板里只需要显示等待提示
+    if (!picker || !picker.loading) return '';
+    return '<div class="mm-picker-empty">请在弹出的系统文件夹窗口中选择目录…</div>';
+  }
+
+  function renderManager() {
+    var mgr = managerState();
+    var mask = mgr.maskEl;
+    if (!mask) return;
+    if (!mgr.open) {
+      mask.classList.add('hidden');
+      return;
+    }
+    mask.classList.remove('hidden');
+    var status = mgr.status || {};
+    var roots = status.roots || [];
+    var busy = Boolean(mgr.busy) || Boolean(mgr.picker && mgr.picker.loading);
+    var body;
+    if (mgr.loading && !mgr.status) {
+      body = '<div class="mm-empty">正在读取模型目录…</div>';
+    } else {
+      body = [
+        mgr.error ? '<div class="mm-error">' + esc(mgr.error) + '</div>' : '',
+        '<div class="mm-add">',
+        '  <input id="mmAddPath" class="mm-input" type="text" spellcheck="false" placeholder="模型目录路径，例如 D:\\Models" value="' + esc(mgr.addPath || '') + '"' + (busy ? ' disabled' : '') + '>',
+        '  <button type="button" class="tool-btn" data-mm="browse"' + (busy ? ' disabled' : '') + '>浏览…</button>',
+        '  <select id="mmAddEngine" class="mm-select"' + (busy ? ' disabled' : '') + '>',
+        ['any', 'uvr', 'demucs'].map(function (value) {
+          return '<option value="' + value + '"' + (mgr.addEngine === value ? ' selected' : '') + '>' + ROOT_ENGINE_LABELS[value] + '</option>';
+        }).join(''),
+        '  </select>',
+        '  <button type="button" class="tool-btn primary" data-mm="add"' + (busy ? ' disabled' : '') + '>添加目录</button>',
+        '</div>',
+        pickerHtml(mgr.picker),
+        '<div class="mm-list">',
+        roots.length
+          ? roots.map(function (root) { return rootRowHtml(root, busy); }).join('')
+          : '<div class="mm-empty">没有可扫描的目录</div>',
+        '</div>'
+      ].join('\n');
+    }
+    mask.innerHTML = [
+      '<div class="mm-dialog" role="dialog" aria-modal="true" aria-label="模型目录管理">',
+      '  <div class="mm-head">',
+      '    <div>',
+      '      <h3>模型目录管理</h3>',
+      '      <p>勾选要参与搜索的目录（每个目录向下找 3 层）；取消勾选只是不从这里找，不会删除文件。</p>',
+      '    </div>',
+      '    <button type="button" class="mm-close" data-mm="close" title="关闭">×</button>',
+      '  </div>',
+      '  <div class="mm-summary">',
+      '    <span>已索引 <b>' + Number(status.total || 0) + '</b> 个模型（Demucs ' + Number((status.by_engine || {}).demucs || 0) + ' · UVR ' + Number((status.by_engine || {}).uvr || 0) + '）</span>',
+      '    <span>上次扫描：' + esc(status.last_scan || '尚未扫描') + '</span>',
+      status.model_root ? '    <span>统一下载目录：<code>' + esc(status.model_root) + '</code></span>' : '',
+      '  </div>',
+      '  <div class="mm-body">' + body + '</div>',
+      '  <div class="mm-foot">',
+      '    <span class="mm-muted">' + esc(mgr.busy || '目录改动后会立即重新扫描') + '</span>',
+      '    <button type="button" class="tool-btn" data-mm="rescan"' + (busy ? ' disabled' : '') + '>重新扫描全部</button>',
+      '    <button type="button" class="tool-btn" data-mm="discover"' + (busy ? ' disabled' : '') + '>深度搜索本机</button>',
+      '    <button type="button" class="tool-btn primary" data-mm="close">完成</button>',
+      '  </div>',
+      '</div>'
+    ].join('\n');
+  }
+
+  function handleManagerAction(el) {
+    var mgr = managerState();
+    var action = el.getAttribute('data-mm');
+    if (action === 'close') {
+      closeModelManager();
+    } else if (action === 'browse') {
+      openPicker();
+    } else if (action === 'add') {
+      addModelRoot();
+    } else if (action === 'rescan') {
+      rescanRoots();
+    } else if (action === 'discover') {
+      discoverRoots();
+    } else if (action === 'remove-root') {
+      removeModelRoot(el.getAttribute('data-path'));
+    }
+  }
+
+  function openPicker() {
+    var mgr = managerState();
+    if (mgr.picker && mgr.picker.loading) return;
+    mgr.picker = { loading: true };
+    mgr.error = '';
+    renderManager();
+    // 浏览器无法把文件夹的绝对路径交给网页，这里由本机弹出系统原生的文件夹选择窗口
+    api('/api/fs/pick-dir', { method: 'POST' }).then(function (data) {
+      var current = managerState();
+      current.picker = null;
+      if (data && data.path) {
+        current.addPath = data.path;
+        current.error = '';
+      }
+      renderManager();
+    }).catch(function (error) {
+      var current = managerState();
+      current.picker = null;
+      current.error = '无法打开系统文件夹选择窗口：' + error.message + '（可直接在输入框填写路径）';
+      renderManager();
+    });
+  }
+
+  function addModelRoot() {
+    var mgr = managerState();
+    var path = String(mgr.addPath || '').trim();
+    if (!path) {
+      mgr.error = '请先填写或选择一个目录';
+      renderManager();
+      return;
+    }
+    mgr.busy = '正在添加并扫描目录…';
+    mgr.error = '';
+    renderManager();
+    api('/api/models/roots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: path, engine: mgr.addEngine || 'any' })
+    }).then(function (data) {
+      mgr.busy = '';
+      mgr.addPath = '';
+      applyManagerStatus(data.status);
+      renderManager();
+    }).catch(function (error) {
+      mgr.busy = '';
+      mgr.error = error.message;
+      renderManager();
+    });
+  }
+
+  function toggleRoot(path, enabled) {
+    var mgr = managerState();
+    mgr.busy = enabled ? '正在启用目录并重新扫描…' : '正在停用目录并更新索引…';
+    mgr.error = '';
+    renderManager();
+    api('/api/models/roots', {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: path, enabled: Boolean(enabled) })
+    }).then(function (data) {
+      mgr.busy = '';
+      applyManagerStatus(data.status);
+      renderManager();
+    }).catch(function (error) {
+      mgr.busy = '';
+      mgr.error = error.message;
+      reloadManagerStatus();
+    });
+  }
+
+  function removeModelRoot(path) {
+    if (!path) return;
+    if (!window.confirm('不再扫描这个目录？\n只移除登记，磁盘上的文件不会删除。')) return;
+    var mgr = managerState();
+    mgr.busy = '正在移除目录并重新扫描…';
+    mgr.error = '';
+    renderManager();
+    api('/api/models/roots', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: path })
+    }).then(function (data) {
+      mgr.busy = '';
+      applyManagerStatus(data.status);
+      renderManager();
+    }).catch(function (error) {
+      mgr.busy = '';
+      mgr.error = error.message;
+      reloadManagerStatus();
+    });
+  }
+
+  function rescanRoots() {
+    var mgr = managerState();
+    mgr.busy = '正在重新扫描全部目录…';
+    mgr.error = '';
+    renderManager();
+    api('/api/models/scan', { method: 'POST' }).then(function (status) {
+      mgr.busy = '';
+      applyManagerStatus(status);
+      renderManager();
+    }).catch(function (error) {
+      mgr.busy = '';
+      mgr.error = error.message;
+      renderManager();
+    });
+  }
+
+  function discoverRoots() {
+    var mgr = managerState();
+    mgr.busy = '正在深度搜索本机目录（最多 25 秒）…';
+    mgr.error = '';
+    renderManager();
+    api('/api/models/discover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deep: true })
+    }).then(function (data) {
+      mgr.busy = '';
+      applyManagerStatus(data.status || {});
+      renderManager();
+    }).catch(function (error) {
+      mgr.busy = '';
+      mgr.error = error.message;
+      renderManager();
+    });
+  }
+
   function mount(root, options) {
     if (!root) return;
     state.root = root;
@@ -816,6 +1185,9 @@
     } catch (err) { /* 忽略 */ }
     render();
     loadTools(false);
+    if (/[?&]manage=1\b/.test(window.location.search)) {
+      setTimeout(openModelManager, 0);
+    }
   }
 
   window.MusicxTools = {

@@ -38,11 +38,35 @@ class PureLogicTest(unittest.TestCase):
         band = bands[0]
         self.assertEqual(band["type"], "peaking")
         self.assertEqual(band["freq"], 20000.0)
-        self.assertEqual(band["gain"], 18.0)
+        self.assertEqual(band["gain"], 24.0)
         self.assertEqual(band["q"], 0.1)
 
     def test_parse_track_eq_invalid_json(self):
         self.assertEqual(musicx.parse_track_eq("not json"), [])
+
+    def test_parse_track_eq_supports_eight_bands_and_new_filter_types(self):
+        bands = musicx.parse_track_eq(json.dumps([
+            {"type": "highpass", "freq": 40, "slope": 48, "enabled": False},
+            {"type": "notch", "freq": 700, "q": 14},
+            {"type": "bandpass", "freq": 1200, "q": 2.5},
+            *[{"type": "peaking", "freq": 1000 + index} for index in range(7)],
+        ]))
+        self.assertEqual(len(bands), 8)
+        self.assertEqual(
+            bands[0],
+            {
+                "type": "highpass",
+                "freq": 40.0,
+                "gain": 0.0,
+                "q": 0.8,
+                "enabled": False,
+                "slope": 48,
+            },
+        )
+        self.assertEqual(bands[1]["type"], "notch")
+        self.assertEqual(bands[1]["q"], 10.0)
+        self.assertEqual(bands[2]["type"], "bandpass")
+        self.assertEqual(bands[3]["slope"], 24)
 
     def test_lrc_parse_and_export(self):
         parsed = musicx.parse_lyrics_text("[ti:测试]\n[00:01.50]第一句\n[00:03.00]第二句\n")

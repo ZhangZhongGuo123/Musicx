@@ -120,6 +120,40 @@ def main() -> int:
     else:
         progression = []
 
+    # 拍号建议：按"每小节几拍"分组统计重音位置，取周期性最强的一组。
+    # 只是给用户的参考值，最终仍由用户在测速对话框里确认。
+    time_signature = 4
+    time_signature_confidence = 0.0
+    try:
+        if beats.size >= 8:
+            print("正在估计拍号…", flush=True)
+            onset_env = librosa.onset.onset_strength(y=audio, sr=sr)
+            onset_times = librosa.times_like(onset_env, sr=sr)
+            strengths = np.interp(beats, onset_times, onset_env)
+            strengths = strengths - float(strengths.mean())
+            spread = float(strengths.std()) or 1.0
+            best_n = 4
+            best_score = 0.0
+            for candidate in (2, 3, 4, 5, 6):
+                if strengths.size < candidate * 2:
+                    continue
+                accents = np.array([
+                    float(strengths[offset::candidate].mean())
+                    for offset in range(candidate)
+                    if strengths[offset::candidate].size
+                ])
+                if accents.size < 2:
+                    continue
+                score = float(accents.max() - accents.min())
+                if score > best_score:
+                    best_score = score
+                    best_n = candidate
+            time_signature = int(best_n)
+            time_signature_confidence = round(min(1.0, best_score / (spread * 2.0)), 2)
+    except Exception:  # noqa: BLE001
+        time_signature = 4
+        time_signature_confidence = 0.0
+
     payload = {
         "key": best_key,
         "scale": best_scale,
@@ -128,6 +162,8 @@ def main() -> int:
         "beat_confidence": 0.0,
         "beats": [round(float(item), 3) for item in list(beats)[:400]],
         "chords": progression,
+        "time_signature": time_signature,
+        "time_signature_confidence": time_signature_confidence,
         "duration": round(audio.size / float(sr), 2),
     }
     print("RESULT:" + json.dumps(payload, ensure_ascii=False), flush=True)

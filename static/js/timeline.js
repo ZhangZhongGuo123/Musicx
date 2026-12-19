@@ -22,6 +22,7 @@ export const MAX_TIMELINE_WIDTH = 32000000;
 
 // 自绘滚动条与视口边缘的内缩，和 .tl-hbar{right:12px} / .tl-vbar{top:ruler-h;bottom:12px} 对应
 const SCROLLBAR_INSET = 12;
+const EMPTY_SET = new Set();
 const SCROLLBAR_MIN_THUMB = 28;
 
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
@@ -30,6 +31,37 @@ const FONT_MONO = "10px ui-monospace, Consolas, monospace";
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+// 左右定位器（Cubase 的 Locator）：始终存在，缺省都叠在 00:00
+export function locatorTimesOf(state) {
+  const left = Number(state && state.loopStart);
+  const right = Number(state && state.loopEnd);
+  return {
+    left: Number.isFinite(left) && left > 0 ? left : 0,
+    right: Number.isFinite(right) && right > 0 ? right : 0,
+  };
+}
+
+// 循环区间：左右定位器之间至少 0.05 秒才算有区间（两者重合或太近时等同于未设置）
+function loopRangeOf(state) {
+  const { left, right } = locatorTimesOf(state);
+  if (right - left < 0.05) return null;
+  return { start: left, end: right };
+}
+
+// #rrggbb + 透明度 -> rgba()，用于轨道配色的浅色填充
+function withAlpha(hex, alpha) {
+  const value = String(hex || "").replace("#", "");
+  const full = value.length === 3
+    ? value.split("").map((char) => char + char).join("")
+    : value.padEnd(6, "0").slice(0, 6);
+  const num = parseInt(full, 16);
+  if (!Number.isFinite(num)) return `rgba(34, 211, 238, ${alpha})`;
+  const r = (num >> 16) & 255;
+  const g = (num >> 8) & 255;
+  const b = num & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
 function roundRect(ctx, x, y, width, height, radius) {
@@ -157,7 +189,12 @@ export class Timeline {
   }
 
   setOrigin(seconds) {
-    const next = clamp(Number(seconds) || 0, 0, this.maxOrigin());
+    // 连续跟随时每帧都会调用 setOrigin；浮点原点会让波形/网格在亚像素上重采样，
+    // 表现为画面持续轻微抖动。这里把原点量化到设备像素网格，滚动步长始终是整数像素。
+    const scale = Math.max(1, this.pxPerSec * (this.dpr || 1));
+    const raw = Number(seconds) || 0;
+    const snapped = Math.round(raw * scale) / scale;
+    const next = clamp(snapped, 0, this.maxOrigin());
     if (Math.abs(next - this.viewOrigin) < 1e-9) return false;
     this.state.viewOrigin = next;
     this.requestDraw();
@@ -167,7 +204,7 @@ export class Timeline {
   // ------------------------------------------------------------------ 尺寸
 
   contentHeight() {
-    const tracks = Math.max(1, (this.state.tracks || []).length);
+    const tracks = Math.max(1, this.trackLayout().visible.length);
     return RULER_H + this.lyricsHeight() + tracks * TRACK_H;
   }
 
@@ -195,12 +232,13 @@ export class Timeline {
   syncHeaders() {
     const inner = document.getElementById("trackHeadersInner");
     if (inner) {
-      inner.style.transform = `translateY(${-this.scrollY}px)`;
+      // 取整后再位移：滚动位置是浮点时，亚像素平移会让轨道名发虚
+      inner.style.transform = `translateY(${-Math.round(this.scrollY)}px)`;
       return;
     }
     // 兜底：容器结构被意外替换时退回原生滚动，别让轨道名停在原地
     const wrap = document.getElementById("trackHeaders");
-    if (wrap) wrap.scrollTop = this.scrollY;
+    if (wrap) wrap.scrollTop = Math.round(this.scrollY);
   }
 
   sizeLayer(canvas, ctx, width, height, dpr, opaque) {
@@ -448,15 +486,67 @@ export class Timeline {
     return RULER_H - this.scrollY + index * LYRIC_LANE_H;
   }
 
+  // 折叠的主轨会把子孙轨道从时间线上藏起来；这里按（全部轨道, 折叠集合）缓存
+  // 可见行号映射，供 trackTopY / trackIndexAt / 绘制循环共用。
+  trackLayout() {
+    const tracks = this.state.tracks || [];
+    const collapsed = this.state.collapsedTracks instanceof Set
+      ? this.state.collapsedTracks
+      : EMPTY_SET;
+    if (
+      this._trackLayout
+      && this._trackLayout.tracks === tracks
+      && this._trackLayout.collapsed === collapsed
+    ) {
+      return this._trackLayout;
+    }
+    const byId = new Map(tracks.map((track) => [track.id, track]));
+    const visible = [];
+    const rowById = new Map();
+    const hidden = new Set();
+    for (const track of tracks) {
+      let cursor = track;
+      let isHidden = false;
+      let guard = 0;
+      while (cursor && guard < 64) {
+        const parentId = cursor.parent_id || "";
+        if (!parentId) break;
+        if (collapsed.has(parentId)) {
+          isHidden = true;
+          break;
+        }
+        cursor = byId.get(parentId);
+        guard += 1;
+      }
+      if (isHidden) {
+        hidden.add(track.id);
+        continue;
+      }
+      rowById.set(track.id, visible.length);
+      visible.push(track);
+    }
+    this._trackLayout = { tracks, collapsed, byId, visible, rowById, hidden };
+    return this._trackLayout;
+  }
+
+  // index 是 state.tracks 里的全量下标；隐藏轨道返回各自行号会失真，调用方应先判断可见性
   trackTopY(index) {
-    return RULER_H + this.lyricsHeight() - this.scrollY + index * TRACK_H;
+    const track = (this.state.tracks || [])[index];
+    const layout = this.trackLayout();
+    const row = track && layout.rowById.has(track.id)
+      ? layout.rowById.get(track.id)
+      : index;
+    return RULER_H + this.lyricsHeight() - this.scrollY + row * TRACK_H;
   }
 
   trackIndexAt(y) {
     const contentY = y + this.scrollY - RULER_H - this.lyricsHeight();
     if (contentY < 0) return null;
-    const index = Math.floor(contentY / TRACK_H);
-    return index >= 0 && index < (this.state.tracks || []).length ? index : null;
+    const row = Math.floor(contentY / TRACK_H);
+    const layout = this.trackLayout();
+    const track = layout.visible[row];
+    if (!track) return null;
+    return (this.state.tracks || []).indexOf(track);
   }
 
   lyricLaneAt(y) {
@@ -495,7 +585,8 @@ export class Timeline {
     ctx.fillStyle = "#0e1113";
     ctx.fillRect(0, 0, width, height);
 
-    const trackCount = Math.max(1, (state.tracks || []).length);
+    const trackLayout = this.trackLayout();
+    const trackCount = Math.max(1, trackLayout.visible.length);
     const lyricsHeight = this.lyricsHeight();
     const contentTop = RULER_H + lyricsHeight - this.scrollY;
 
@@ -504,11 +595,22 @@ export class Timeline {
     ctx.rect(0, RULER_H, width, Math.max(0, height - RULER_H));
     ctx.clip();
 
-    (state.tracks || []).forEach((track, index) => {
-      const y = contentTop + index * TRACK_H;
+    trackLayout.visible.forEach((track, row) => {
+      const y = contentTop + row * TRACK_H;
       if (y > height || y + TRACK_H < RULER_H) return;
-      ctx.fillStyle = index % 2 === 0 ? "#101417" : "#12161a";
+      ctx.fillStyle = row % 2 === 0 ? "#101417" : "#12161a";
       ctx.fillRect(0, y, width, TRACK_H);
+      // 轨道颜色作为整条轨道的主色：轨道行也铺一层很淡的同色底
+      const colorIndex = (state.tracks || []).indexOf(track);
+      const rowColor = track.color
+        || TRACK_COLORS[((colorIndex % TRACK_COLORS.length) + TRACK_COLORS.length) % TRACK_COLORS.length];
+      ctx.fillStyle = withAlpha(rowColor, track.color ? 0.07 : 0.035);
+      ctx.fillRect(0, y, width, TRACK_H);
+      // 选中的轨道：整行加一层同色高亮，和轨道头的高亮状态对应
+      if (state.selectedTrackIds instanceof Set && state.selectedTrackIds.has(track.id)) {
+        ctx.fillStyle = withAlpha(rowColor, 0.16);
+        ctx.fillRect(0, y, width, TRACK_H);
+      }
       hline(ctx, 0, width, y + TRACK_H, "#1c2328");
     });
 
@@ -534,9 +636,10 @@ export class Timeline {
       });
     }
 
-    // 片段
+    // 片段（折叠隐藏的子轨跳过；trackTopY 会按可见行号换算出 y）
     const soloMode = (state.tracks || []).some((track) => track.solo);
     (state.tracks || []).forEach((track, index) => {
+      if (trackLayout.hidden.has(track.id)) return;
       const dim = track.muted || (soloMode && !track.solo);
       track.clips.forEach((clip) => {
         this.drawClip(ctx, clip, index, dim);
@@ -600,6 +703,25 @@ export class Timeline {
         if (x < 0 || x > width) continue;
         ctx.moveTo(x, RULER_H);
         ctx.lineTo(x, height);
+      }
+    }
+    ctx.stroke();
+
+    // 拍内细分（Cubase 式的 1/2、1/4 拍网格）：放大后才出现，避免糊成一片
+    if (beatPx < 52) return;
+    ctx.strokeStyle = "#151a1e";
+    ctx.beginPath();
+    for (let bar = firstBar; bar <= lastBar; bar += gridBarStep) {
+      const barStart = bar * secondsPerBar;
+      for (let beat = 0; beat < beatsPerBar; beat += 1) {
+        for (let sub = 1; sub < 4; sub += 1) {
+          const x = Math.round(
+            this.timeToX(barStart + (beat + sub / 4) * secondsPerBeat),
+          ) + 0.5;
+          if (x < 0 || x > width) continue;
+          ctx.moveTo(x, RULER_H);
+          ctx.lineTo(x, height);
+        }
       }
     }
     ctx.stroke();
@@ -668,6 +790,22 @@ export class Timeline {
             ctx.fillText(`${bar + 1}.${beat + 1}`, beatX + 3, 24);
             ctx.font = FONT_MONO;
           }
+          // 拍内 1/4 细分刻度：只在放大到一拍足够宽时画，和 Cubase 的刻度密度一致
+          if (beatPx >= 52) {
+            for (let sub = 1; sub < 4; sub += 1) {
+              const subX = Math.round(
+                this.timeToX(
+                  bar * secondsPerBar + (beat + sub / 4) * secondsPerBeat,
+                ),
+              ) + 0.5;
+              if (subX < -10 || subX > width + 10) continue;
+              ctx.strokeStyle = "#232a2f";
+              ctx.beginPath();
+              ctx.moveTo(subX, height - 6);
+              ctx.lineTo(subX, height - 1);
+              ctx.stroke();
+            }
+          }
         }
       }
     } else {
@@ -713,6 +851,80 @@ export class Timeline {
           ctx.lineTo(minorX, height - 1);
           ctx.stroke();
         }
+      }
+    }
+
+    // 循环区间色带（左右定位器之间）
+    const loop = loopRangeOf(state);
+    if (loop) {
+      const loopX0 = this.timeToX(loop.start);
+      const loopX1 = this.timeToX(loop.end);
+      if (loopX1 >= -40 && loopX0 <= width + 40) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, 0, width, height);
+        ctx.clip();
+        ctx.fillStyle = state.loop ? "rgba(34, 211, 238, 0.18)" : "rgba(34, 211, 238, 0.1)";
+        ctx.fillRect(loopX0, 0, Math.max(1, loopX1 - loopX0), height);
+        ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(Math.round(loopX0) + 0.5, 0);
+        ctx.lineTo(Math.round(loopX0) + 0.5, height);
+        ctx.moveTo(Math.round(loopX1) + 0.5, 0);
+        ctx.lineTo(Math.round(loopX1) + 0.5, height);
+        ctx.stroke();
+        // 顶部横条
+        ctx.fillStyle = "rgba(34, 211, 238, 0.75)";
+        ctx.fillRect(loopX0, 0, Math.max(1, loopX1 - loopX0), 3);
+        ctx.restore();
+      }
+    }
+
+    // 左右定位器三角旗标（Cubase 风格）：高边（竖边）压在定位线上，
+    // 旗尖朝区间内侧。两个定位器都始终显示；叠在 0 或贴近画布边时把旗面翻到可见一侧。
+    {
+      const locators = locatorTimesOf(state);
+      const leftX = this.timeToX(locators.left);
+      const rightX = this.timeToX(locators.right);
+      const FLAG_W = 11;
+      const flagTop = Math.max(2, height - 14);
+      const flagBottom = height - 1;
+      const drawFlag = (x, color, tag, extendRight) => {
+        const dir = extendRight ? 1 : -1;
+        const tipX = x + dir * FLAG_W;
+        const tipY = flagTop + 3.5;
+        ctx.beginPath();
+        ctx.moveTo(x, flagTop);
+        ctx.lineTo(x, flagBottom);
+        ctx.lineTo(tipX, tipY);
+        ctx.closePath();
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.strokeStyle = "rgba(8, 11, 13, 0.9)";
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        // 字母贴在竖边一侧，叠在一起时也能从字母看出当前抓到的是哪一个
+        ctx.font = "bold 7px ui-monospace, Consolas, monospace";
+        ctx.textBaseline = "middle";
+        ctx.fillStyle = "#0a0d10";
+        if (extendRight) {
+          ctx.textAlign = "left";
+          ctx.fillText(tag, x + 2, flagBottom - 6.5);
+        } else {
+          ctx.textAlign = "right";
+          ctx.fillText(tag, x - 2, flagBottom - 6.5);
+        }
+        ctx.font = FONT_MONO;
+        ctx.textAlign = "left";
+      };
+      // 左定位器：正常朝右（区间内侧）；贴近右边缘时翻转
+      if (leftX >= -FLAG_W && leftX <= width + FLAG_W) {
+        drawFlag(leftX, "#aebcc8", "L", leftX + FLAG_W <= width);
+      }
+      // 右定位器：正常朝左；贴在 0（或左边缘）时翻转朝右，保证 00:00 处也能抓住
+      if (rightX >= -FLAG_W && rightX <= width + FLAG_W) {
+        drawFlag(rightX, "#f8fafc", "R", rightX - FLAG_W < 0);
       }
     }
 
@@ -822,19 +1034,49 @@ export class Timeline {
       ctx.stroke();
     }
 
+    // 循环区间：在轨道区域也画出淡淡的区间色与两条边界线，方便看出范围
+    const loopOverlay = loopRangeOf(state);
+    if (loopOverlay) {
+      const loopX0 = this.timeToX(loopOverlay.start);
+      const loopX1 = this.timeToX(loopOverlay.end);
+      if (loopX1 >= 0 && loopX0 <= width) {
+        const left = Math.max(0, loopX0);
+        const right = Math.min(width, loopX1);
+        if (right > left) {
+          ctx.fillStyle = state.loop ? "rgba(34, 211, 238, 0.055)" : "rgba(34, 211, 238, 0.025)";
+          ctx.fillRect(left, RULER_H, right - left, Math.max(0, height - RULER_H));
+        }
+        ctx.strokeStyle = "rgba(34, 211, 238, 0.4)";
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        if (loopX0 >= 0 && loopX0 <= width) {
+          ctx.moveTo(Math.round(loopX0) + 0.5, RULER_H);
+          ctx.lineTo(Math.round(loopX0) + 0.5, height);
+        }
+        if (loopX1 >= 0 && loopX1 <= width) {
+          ctx.moveTo(Math.round(loopX1) + 0.5, RULER_H);
+          ctx.lineTo(Math.round(loopX1) + 0.5, height);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+
     // 播放头
     const playheadX = this.timeToX(state.playhead);
     if (playheadX >= -1 && playheadX <= width + 1) {
+      // 竖线落在半像素上保证清晰；三角尖必须对齐同一条线，否则会差半个像素
+      const lineX = Math.round(playheadX) + 0.5;
       ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
       ctx.beginPath();
-      ctx.moveTo(playheadX + 0.5, 0);
-      ctx.lineTo(playheadX + 0.5, height);
+      ctx.moveTo(lineX, 0);
+      ctx.lineTo(lineX, height);
       ctx.stroke();
       ctx.fillStyle = "#22d3ee";
       ctx.beginPath();
-      ctx.moveTo(playheadX - 5, 0);
-      ctx.lineTo(playheadX + 5, 0);
-      ctx.lineTo(playheadX, 8);
+      ctx.moveTo(lineX - 5, 0);
+      ctx.lineTo(lineX + 5, 0);
+      ctx.lineTo(lineX, 8);
       ctx.closePath();
       ctx.fill();
     }
@@ -857,9 +1099,16 @@ export class Timeline {
     const x = this.timeToX(time);
     const duration = this.lyricDuration(lane, lines, index);
     const nextTime = time + duration;
-    const span = Math.max(24, this.timeToX(nextTime) - x);
-    // 不再按文字宽度截短，块的长度就是这句歌词的实际时长
-    return { x: x + 1, width: Math.max(40, span - 2), time, nextTime, duration };
+    // 与音频片段一致：块宽 = 这句歌词的实际时长，只保留 6px 的最小可点宽度。
+    // 之前强制最小 40px，适配缩放下一句只隔 8px，几十句全叠在一起，根本无法单独拖动/框选。
+    const span = this.timeToX(nextTime) - x;
+    return {
+      x: x + 1,
+      width: Math.max(6, span - 2),
+      time,
+      nextTime,
+      duration,
+    };
   }
 
   lyricDuration(lane, lines, index) {
@@ -952,12 +1201,12 @@ export class Timeline {
         ctx.fillStyle = selected ? colors.activeText : colors.text;
         ctx.fillText(line.text, chip.x + 9, top + LYRIC_LANE_H / 2);
         ctx.restore();
-        // 右边缘的时长抓手：只在块够宽时画，太窄会糊成一片
-        if (chip.width >= 44) {
+        // 右边缘的时长抓手：块够宽才画，太窄时右边整个都是边缘，容易误触
+        if (chip.width >= 26) {
           ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;
-          ctx.globalAlpha = selected ? 0.9 : 0.55;
-          ctx.fillRect(chip.x + chip.width - 4, boxTop + 5, 1.5, boxHeight - 10);
-          ctx.fillRect(chip.x + chip.width - 2, boxTop + 5, 1.5, boxHeight - 10);
+          ctx.globalAlpha = selected ? 0.95 : 0.6;
+          ctx.fillRect(chip.x + chip.width - 4, boxTop + 8, 1.5, boxHeight - 16);
+          ctx.fillRect(chip.x + chip.width - 2, boxTop + 8, 1.5, boxHeight - 16);
           ctx.globalAlpha = 1;
         }
       });
@@ -994,20 +1243,22 @@ export class Timeline {
     const top = trackTop + 8;
     const height = TRACK_H - 16;
     const selected = state.selectedIds.has(clip.id);
-    const color = TRACK_COLORS[trackIndex % TRACK_COLORS.length];
+    const track = (state.tracks || [])[trackIndex];
+    // 轨道颜色跟着片段一起走：改轨道颜色 = 改这条轨道上所有事件的颜色
+    const color = (track && track.color) || TRACK_COLORS[trackIndex % TRACK_COLORS.length];
 
     roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
-    ctx.fillStyle = selected ? "#172b31" : "#1a2226";
+    ctx.fillStyle = selected ? withAlpha(color, 0.3) : withAlpha(color, 0.16);
     ctx.fill();
-    ctx.strokeStyle = selected ? "#22d3ee" : "#2b353b";
+    ctx.strokeStyle = selected ? color : withAlpha(color, 0.5);
     ctx.lineWidth = 1;
     ctx.stroke();
 
     const asset = state.assetMap.get(clip.asset_id);
     if (state.spectralView) {
-      this.drawClipSpectrum(ctx, clip, asset, x0, x1, top, height, selected);
+      this.drawClipSpectrum(ctx, clip, asset, x0, x1, top, height, selected, color);
     } else {
-      this.drawClipWave(ctx, clip, asset, x0, x1, top, height, selected);
+      this.drawClipWave(ctx, clip, asset, x0, x1, top, height, selected, color);
     }
 
     // 淡入淡出
@@ -1054,7 +1305,7 @@ export class Timeline {
       ctx.save();
       roundRect(ctx, x0, top, Math.max(2, x1 - x0), height, 4);
       ctx.clip();
-      ctx.fillStyle = selected ? "#d9f7fc" : "#b7c4cc";
+      ctx.fillStyle = selected ? "#eafcff" : "#c9dbe2";
       ctx.font = "10.5px 'Inter', 'Microsoft YaHei', sans-serif";
       ctx.textBaseline = "top";
       const labelWidth = Math.max(0, x1 - x0 - 14);
@@ -1134,7 +1385,7 @@ export class Timeline {
 
   // ------------------------------------------------------------------ 波形
 
-  drawClipWave(ctx, clip, asset, x0, x1, top, height, selected) {
+  drawClipWave(ctx, clip, asset, x0, x1, top, height, selected, trackColor) {
     if (!asset) return;
     const store = this.waves;
     const meta = store.meta(asset.id);
@@ -1168,11 +1419,12 @@ export class Timeline {
     );
     const samplesPerPixel = rate / this.pxPerSec;
     const levelIndex = store.pickLevel(meta, samplesPerPixel);
-    const color = selected ? "rgba(34, 211, 238, 0.82)" : "rgba(126, 160, 172, 0.6)";
-    const peakColor = selected ? "rgba(34, 211, 238, 0.95)" : "rgba(160, 196, 208, 0.75)";
+    const tint = trackColor || "#22d3ee";
+    const color = withAlpha(tint, selected ? 0.95 : 0.58);
+    const peakColor = withAlpha(tint, selected ? 0.98 : 0.75);
 
     // 零线
-    ctx.strokeStyle = selected ? "rgba(34, 211, 238, 0.18)" : "rgba(126, 160, 172, 0.16)";
+    ctx.strokeStyle = withAlpha(tint, selected ? 0.24 : 0.14);
     ctx.beginPath();
     ctx.moveTo(leftX, Math.round(centerY) + 0.5);
     ctx.lineTo(rightX, Math.round(centerY) + 0.5);
@@ -1385,11 +1637,35 @@ export class Timeline {
 
   // ------------------------------------------------------------------ 频谱
 
-  drawClipSpectrum(ctx, clip, asset, x0, x1, top, height, selected) {
+  drawClipSpectrum(ctx, clip, asset, x0, x1, top, height, selected, trackColor) {
     const entry = this.spectrumEntry(asset);
     const duration = Number(asset && asset.duration) || 0;
     if (!entry || !entry.loaded || duration <= 0) {
-      this.drawClipWave(ctx, clip, asset, x0, x1, top, height, selected);
+      this.drawClipWave(ctx, clip, asset, x0, x1, top, height, selected, trackColor);
+      // 频谱图由 FFmpeg 首次生成（约 1–2 秒）：在占位波形上盖一层「频谱生成中」，
+      // 让切换频谱视图后有明确反馈，而不是看起来什么都没发生
+      const width = x1 - x0;
+      if (width >= 40) {
+        ctx.save();
+        roundRect(ctx, x0, top, Math.max(2, width), height, 4);
+        ctx.clip();
+        ctx.fillStyle = "rgba(8, 12, 15, 0.58)";
+        ctx.fillRect(x0, top, Math.max(2, width), height);
+        if (width >= 72) {
+          ctx.font = "9px ui-monospace, Consolas, monospace";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = entry && entry.failed
+            ? "rgba(248, 113, 113, 0.82)"
+            : "rgba(34, 211, 238, 0.78)";
+          ctx.fillText(
+            entry && entry.failed ? "频谱不可用" : "频谱生成中…",
+            x0 + width / 2,
+            top + height / 2,
+          );
+        }
+        ctx.restore();
+      }
       return;
     }
     const img = entry.img;
@@ -1404,6 +1680,19 @@ export class Timeline {
       sx, 0, Math.min(sw, img.width - sx), img.height,
       x0, top, x1 - x0, height,
     );
+    // FL 式频谱视图：在片段左侧标出频率刻度（横轴时间、纵轴频率）
+    if (x1 - x0 >= 96 && height >= 40) {
+      ctx.font = "8px ui-monospace, Consolas, monospace";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "rgba(8, 11, 13, 0.55)";
+      ctx.fillRect(x0 + 2, top + 2, 26, height - 4);
+      ctx.fillStyle = "rgba(220, 236, 244, 0.72)";
+      ["20k", "2k", "200", "20"].forEach((label, index) => {
+        const y = top + 7 + (index * (height - 12)) / 3;
+        ctx.fillText(label, x0 + 4, y);
+      });
+    }
     ctx.restore();
   }
 
@@ -1412,7 +1701,8 @@ export class Timeline {
     const duration = Number(asset.duration) || 0;
     const desired = Math.max(1024, Math.min(8192, Math.ceil(duration * 60)));
     const width = Math.max(256, Math.round(desired / 256) * 256);
-    const key = `${asset.id}:${width}`;
+    const spectrumHeight = 512;
+    const key = `${asset.id}:${width}:${spectrumHeight}`;
     let entry = this._spectra.get(key);
     if (!entry) {
       const img = new Image();
@@ -1424,7 +1714,7 @@ export class Timeline {
       img.onerror = () => {
         entry.failed = true;
       };
-      img.src = `/api/assets/${asset.id}/spectrum?width=${width}&height=240`;
+      img.src = `/api/assets/${asset.id}/spectrum?width=${width}&height=${spectrumHeight}`;
       this._spectra.set(key, entry);
     }
     return entry;
@@ -1476,6 +1766,25 @@ export class Timeline {
     const state = this.state;
     if (y < RULER_H) {
       const time = this.xToTime(x);
+      // 左右定位器：底部三角旗标区域优先命中（±8px）。
+      // 两个定位器叠在同一位置时右定位器画在上层，也优先命中右定位器。
+      if (y >= RULER_H - 16) {
+        const locators = locatorTimesOf(state);
+        const startX = this.timeToX(locators.left);
+        const endX = this.timeToX(locators.right);
+        // 命中区跟着旗面走（竖边贴在定位线上，旗面朝区间内侧；贴边时翻向可见一侧），
+        // 这样点在三角旗面上就能抓，而不是只能点准竖线那一像素。
+        const FLAG = 12;
+        const leftDir = startX + FLAG <= this.width ? 1 : -1;
+        const rightDir = endX - FLAG < 0 ? 1 : -1;
+        const inFlag = (px, baseX, dir) => (dir > 0
+          ? px >= baseX - 3 && px <= baseX + FLAG + 2
+          : px <= baseX + 3 && px >= baseX - FLAG - 2);
+        const hitR = inFlag(x, endX, rightDir);
+        const hitL = inFlag(x, startX, leftDir);
+        if (hitR) return { type: "loopHandle", edge: "end", time };
+        if (hitL) return { type: "loopHandle", edge: "start", time };
+      }
       let nearest = null;
       let best = 6;
       for (const marker of state.markers || []) {
@@ -1499,13 +1808,14 @@ export class Timeline {
       }
       const lane = lanes[laneIndex];
       const lines = Array.isArray(lane.lines) ? lane.lines : [];
-      for (let index = 0; index < lines.length; index += 1) {
+      // 与绘制顺序相反：后画的歌词块在上层，命中时优先返回看得见的那一块
+      for (let index = lines.length - 1; index >= 0; index -= 1) {
         const line = lines[index];
         if (line.time === null || line.time === undefined) continue;
         const chip = this.lyricChip(lane, lines, index, this.ctx);
         if (x >= chip.x - 1 && x <= chip.x + chip.width + 1) {
-          // 右边缘 6px 拖动改时长；块本身拖动整体平移
-          const nearEnd = x >= chip.x + chip.width - 6;
+          // 右边缘 6px 拖动改时长；块太窄时不划边缘区，整块都能拖动
+          const nearEnd = chip.width >= 18 && x >= chip.x + chip.width - 6;
           return {
             type: "lyric",
             lane: laneIndex,

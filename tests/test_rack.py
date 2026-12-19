@@ -179,6 +179,75 @@ class RackRenderTest(unittest.TestCase):
         prune.assert_called_once_with("render1")
 
 
+class RackRevisionTest(unittest.TestCase):
+    def test_older_revision_does_not_override_newer_result(self):
+        clip = make_clip(id="revision-clip", asset_id="src1")
+        statements: list[tuple[str, tuple]] = []
+
+        def fake_query(sql, args=()):
+            if "FROM clips" in sql:
+                return make_clip(id="revision-clip", asset_id="src1")
+            return SOURCE_ROW
+
+        processing._rack_last_revision.pop(("revision-clip", ""), None)
+        with (
+            patch.object(processing, "query_one", side_effect=fake_query),
+            patch.object(
+                processing,
+                "execute",
+                side_effect=lambda sql, args=(): statements.append((sql, args)),
+            ),
+            patch.object(processing.media, "delete_asset_if_unused"),
+        ):
+            first = processing.apply_clip_rack(clip, [], revision=10)
+            self.assertFalse(first.get("stale"))
+            count = len(statements)
+            stale = processing.apply_clip_rack(clip, [], revision=9)
+        self.assertTrue(stale.get("stale"))
+        self.assertEqual(len(statements), count, "过期版本不应再执行渲染/写库")
+
+    def test_revisions_are_scoped_to_one_browser_session(self):
+        clip = make_clip(id="separate-session-clip", asset_id="src1")
+        statements: list[tuple[str, tuple]] = []
+
+        def fake_query(sql, args=()):
+            if "FROM clips" in sql:
+                return make_clip(id="separate-session-clip", asset_id="src1")
+            return SOURCE_ROW
+
+        processing._rack_last_revision.pop(
+            ("separate-session-clip", "old-tab"), None
+        )
+        processing._rack_last_revision.pop(
+            ("separate-session-clip", "new-tab"), None
+        )
+        with (
+            patch.object(processing, "query_one", side_effect=fake_query),
+            patch.object(
+                processing,
+                "execute",
+                side_effect=lambda sql, args=(): statements.append((sql, args)),
+            ),
+            patch.object(processing.media, "delete_asset_if_unused"),
+        ):
+            older_tab = processing.apply_clip_rack(
+                clip, [], revision=10, session_id="old-tab"
+            )
+            newer_tab = processing.apply_clip_rack(
+                clip, [], revision=100, session_id="new-tab"
+            )
+            older_tab_again = processing.apply_clip_rack(
+                clip, [], revision=11, session_id="old-tab"
+            )
+
+        self.assertFalse(older_tab.get("stale"))
+        self.assertFalse(newer_tab.get("stale"))
+        self.assertFalse(
+            older_tab_again.get("stale"),
+            "另一个标签页较大的版本号不应使本标签页后续编辑永久过期",
+        )
+
+
 class RackRenderArgsTest(unittest.TestCase):
     def test_renders_whole_source_without_trim(self):
         args = processing._source_render_args(
