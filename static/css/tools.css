@@ -293,7 +293,7 @@ body.tools-page::-webkit-scrollbar-thumb:hover {
 }
 
 .tool-meta {
-  font: 11px/16px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font: 11px/16px var(--font-mono);
   color: #5f6e78;
   word-break: break-all;
 }
@@ -438,7 +438,7 @@ body.tools-page .tools-task .tools-log {
   margin: 0;
   padding: 8px 11px;
   overflow: auto;
-  font: 11px/16px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font: 11px/16px var(--font-mono);
   color: #8b99a4;
   white-space: pre-wrap;
   word-break: break-all;
@@ -562,7 +562,7 @@ body.tools-page .tools-task .tools-log {
 .catalog-model-id {
   display: block;
   margin-top: 1px;
-  font: 10px/15px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font: 10px/15px var(--font-mono);
   color: #5f6e78;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -768,7 +768,7 @@ body.tools-page .tools-task .tools-log {
 }
 
 .mm-summary code {
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   color: #9fb0bb;
 }
@@ -850,7 +850,7 @@ body.tools-page .tools-task .tools-log {
 }
 
 .mm-path {
-  font: 11.5px/16px ui-monospace, Consolas, monospace;
+  font: 11.5px/16px var(--font-mono);
   color: #c4d1db;
   white-space: nowrap;
   overflow: hidden;
@@ -1005,7 +1005,7 @@ body.tools-page .tools-task .tools-log {
 .mm-picker-path {
   flex: 1;
   min-width: 0;
-  font: 11px/15px ui-monospace, Consolas, monospace;
+  font: 11px/15px var(--font-mono);
   color: #9fb0bb;
   white-space: nowrap;
   overflow: hidden;

@@ -55,7 +55,7 @@ body {
 .brand .sub { color: #6b7883; }
 
 .ver {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   color: #5f6e78;
 }
 
@@ -240,14 +240,14 @@ body {
   margin: 0;
   padding: 8px 10px;
   overflow: auto;
-  font: 11px/16px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font: 11px/16px var(--font-mono);
   color: #9aa7b1;
   white-space: pre-wrap;
   word-break: break-all;
 }
 
 .value {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   color: #b7c4ce;
   text-align: right;
@@ -269,7 +269,7 @@ body {
   border: 1px solid #22303a;
   border-radius: 8px;
   color: #dbe6ee;
-  font: 13px/20px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font: 13px/20px var(--font-mono);
 }
 
 .path:focus {
@@ -287,7 +287,7 @@ body {
 }
 
 .kv span:last-child {
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   color: #b7c4ce;
 }
 
@@ -357,7 +357,7 @@ body {
 
 .discover-path {
   margin-top: 3px;
-  font: 11px/16px ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font: 11px/16px var(--font-mono);
   color: #6b7883;
   word-break: break-all;
 }

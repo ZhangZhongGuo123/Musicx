@@ -33,6 +33,7 @@ import {
   saveLyricsPreviewStyle,
 } from "./theme.js";
 
+const tr = (text, vars) => (typeof window !== "undefined" && window.MusicxI18n ? window.MusicxI18n.t(text, vars) : text);
 const MIN_TEXT_CONTRAST = 4.5;
 const MIN_PREVIEW_CONTRAST = 4.5;
 const SAMPLE_LYRICS = {
@@ -81,10 +82,10 @@ export function createAppearanceController(options = {}) {
       return (
         `<button type="button" class="theme-swatch${active ? " is-active" : ""}" `
         + `data-accent="${preset.accent}" role="radio" aria-checked="${active}" `
-        + `title="${preset.name} · ${preset.accent}" `
+        + `title="${tr(preset.name)} · ${preset.accent}" `
         + `style="--swatch:${preset.accent}">`
         + '<span class="theme-swatch-dot" aria-hidden="true"></span>'
-        + `<span class="theme-swatch-name">${preset.name}</span>`
+        + `<span class="theme-swatch-name">${tr(preset.name)}</span>`
         + "</button>"
       );
     }).join("");
@@ -101,10 +102,10 @@ export function createAppearanceController(options = {}) {
       return (
         `<button type="button" class="lp-preset${active ? " is-active" : ""}" `
         + `data-lp-preset="${preset.id}" aria-pressed="${active}" `
-        + `title="${preset.description}">`
+        + `title="${tr(preset.description)}">`
         + `<span class="lp-preset-chip" aria-hidden="true" style="--chip-bg:${resolved.background};`
         + `--chip-fg:${resolved.current};--chip-border:${border}">Aa</span>`
-        + `<span class="lp-preset-name">${preset.name}</span>`
+        + `<span class="lp-preset-name">${tr(preset.name)}</span>`
         + "</button>"
       );
     });
@@ -164,11 +165,11 @@ export function createAppearanceController(options = {}) {
       const preset = THEME_PRESETS.find((item) => item.accent === accent);
       // 自定义深色作文字强调时由 --accent-text 自动提亮；这里说明原因，避免用户以为颜色被改错
       const autoText = contrastRatio(accent, PANEL_BACKGROUND) < MIN_TEXT_CONTRAST
-        ? "；文字强调已自动提亮以保持可读"
+        ? tr("；文字强调已自动提亮以保持可读")
         : "";
       hint.textContent = preset
-        ? `当前：${preset.name}（${preset.accent}）${autoText}`
-        : `自定义主题色（${accent}）${autoText}`;
+        ? tr("当前：{name}（{hex}）{auto}", { name: tr(preset.name), hex: preset.accent, auto: autoText })
+        : tr("自定义主题色（{hex}）{auto}", { hex: accent, auto: autoText });
     }
   }
 
@@ -201,7 +202,7 @@ export function createAppearanceController(options = {}) {
       const minPercent = resolved.isLight ? Math.round(LIGHT_BACKGROUND_MIN_OPACITY * 100) : 20;
       opacity.min = String(minPercent);
       opacity.title = resolved.isLight
-        ? `浅色背景为保证文字可读，不透明度最低 ${minPercent}%`
+        ? tr("浅色背景为保证文字可读，不透明度最低 {min}%", { min: minPercent })
         : "";
       opacity.value = String(Math.round(lyricsStyle.opacity * 100));
     }

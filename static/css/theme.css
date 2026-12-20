@@ -4,7 +4,28 @@
    --accent-text 是“可读的文字强调色”：默认等于 --accent；theme.js 会在
    自定义主题色偏暗时自动提亮，保证深色底上的文字对比度。文字用 --accent-text，
    背景 / 边框 / 阴影继续用 --accent / --accent-rgb / --accent-line。 */
+/* 本地打包字体：离线可用。Inter 负责界面拉丁字母与数字，JetBrains Mono 负责
+   时间码、参数与小标签；中文回退到系统字体（微软雅黑 UI / 苹方 / Noto Sans SC）。 */
+@font-face {
+  font-family: "Inter";
+  src: url("/static/fonts/inter-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/static/fonts/jetbrains-mono-latin.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 800;
+  font-display: swap;
+}
 :root {
+  --font-ui: "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-display: "Inter", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, "Microsoft YaHei UI", "PingFang SC", monospace;
+
   color-scheme: dark;
   --accent: #22d3ee;
   --accent-text: var(--accent);

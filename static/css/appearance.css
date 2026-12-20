@@ -147,7 +147,7 @@
   border-radius: var(--radius);
   background: #0f1316;
   color: var(--text);
-  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   outline: none;
 }
@@ -326,7 +326,7 @@ input[type="color"]:disabled {
   flex: none;
   width: 36px;
   text-align: right;
-  font: 10px ui-monospace, "Cascadia Code", Consolas, monospace;
+  font: 10px var(--font-mono);
   color: var(--muted);
 }
 

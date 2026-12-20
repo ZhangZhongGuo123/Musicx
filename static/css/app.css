@@ -370,7 +370,7 @@ input {
   border-radius: var(--radius);
   background: var(--panel-2);
   color: var(--text);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   text-align: center;
   outline: none;
@@ -394,7 +394,7 @@ input {
   border-radius: var(--radius);
   background: var(--panel-2);
   color: var(--text);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 10.5px;
   outline: none;
 }
@@ -422,7 +422,7 @@ input {
   border-radius: var(--radius);
   background: var(--panel-2);
   color: var(--muted);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 9.5px;
   white-space: nowrap;
 }
@@ -589,7 +589,7 @@ input {
   display: flex;
   align-items: baseline;
   gap: 1px;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   line-height: 1.15;
 }
@@ -659,7 +659,7 @@ input {
   border-radius: 3px;
   background: transparent;
   color: var(--muted);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: 9px;
   line-height: 1;
@@ -929,7 +929,7 @@ main {
 }
 
 #assetCount {
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   letter-spacing: 0;
 }
 
@@ -981,7 +981,7 @@ main {
   border-radius: 4px;
   background: var(--panel-3);
   color: var(--muted);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 8px;
   font-weight: 600;
   letter-spacing: 0.3px;
@@ -1071,7 +1071,7 @@ main {
 
 .asset-dur {
   text-align: right;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   color: var(--muted-2);
   transition: opacity 0.1s ease;
@@ -1292,7 +1292,7 @@ main {
 
 .stem-gain {
   flex: none;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 9px;
   color: var(--muted-2);
 }
@@ -1402,7 +1402,7 @@ main {
 
 .engine-hint {
   margin-top: 3px;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 9.5px;
   color: var(--warn);
   user-select: all;
@@ -1582,7 +1582,7 @@ main {
 }
 
 .th-index {
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 9px;
   color: var(--muted-2);
 }
@@ -1675,7 +1675,7 @@ main {
   padding: 0 2px;
   border-radius: 2px;
   text-align: right;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 9px;
   color: var(--muted);
   cursor: text;
@@ -1931,7 +1931,7 @@ main {
   border: 1px solid var(--border);
   border-radius: 4px;
   background: var(--panel-2);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   color: var(--text);
 }
@@ -2136,7 +2136,7 @@ main {
 }
 
 .rack-slot {
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 9px;
   color: var(--fx-tint, var(--muted-2));
   opacity: 0.85;
@@ -2239,7 +2239,7 @@ main {
   border: 0;
   background: transparent;
   color: var(--text);
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 10.5px;
   text-align: right;
   outline: none;
@@ -3113,7 +3113,7 @@ a.sep-link {
 
 .sep-task-pct {
   color: var(--muted);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
 }
 
 .sep-log {
@@ -3508,7 +3508,7 @@ a.sep-link {
   width: 36px;
   flex: none;
   text-align: right;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   color: var(--muted);
 }
@@ -3621,7 +3621,7 @@ a.sep-link {
   width: 38px;
   flex: none;
   text-align: right;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   color: var(--muted);
 }
@@ -4342,7 +4342,7 @@ a.sep-link {
 
 .eq-band-count {
   color: var(--muted-2);
-  font: 10px ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font: 10px var(--font-mono);
 }
 
 .eq-dialog-actions button:disabled {
@@ -4558,7 +4558,7 @@ a.sep-link {
   background: #0f1316;
   color: var(--text);
   font-size: 11px;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   outline: none;
 }
 
@@ -4580,7 +4580,7 @@ a.sep-link {
   margin-top: 4px;
   font-size: 10px;
   color: var(--muted-2);
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
 }
 
 /* ---------------- 命令预览 ---------------- */
@@ -4631,7 +4631,7 @@ a.sep-link {
   border-radius: var(--radius);
   background: #0b0f11;
   color: #9fd6df;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -4667,7 +4667,7 @@ a.sep-link {
 
 .output-slot {
   margin-left: auto;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 10px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4815,7 +4815,7 @@ a.sep-link {
   display: flex;
   align-items: center;
   height: 26px;
-  font-family: ui-monospace, "Cascadia Code", "Consolas", monospace;
+  font-family: var(--font-mono);
   font-size: 11px;
   color: var(--muted);
 }
@@ -5356,7 +5356,7 @@ a.sep-link {
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent-text);
-  font-family: ui-monospace, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 8.5px;
   line-height: 15px;
   text-align: center;

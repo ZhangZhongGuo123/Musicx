@@ -39,7 +39,8 @@ const SCROLLBAR_MIN_THUMB = 28;
 
 const TRACK_COLORS = ["#22d3ee", "#60a5fa", "#a78bfa", "#fbbf24", "#34d399", "#fb7185"];
 const FONT_UI = "'Inter', 'Microsoft YaHei', sans-serif";
-const FONT_MONO = "10px ui-monospace, Consolas, monospace";
+const FONT_MONO = "10px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
+const tr = (text) => (window.MusicxI18n ? window.MusicxI18n.t(text) : text);
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -672,7 +673,7 @@ export class Timeline {
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(
-        "从左侧素材库拖入音频，或点击「上传」添加文件",
+        tr("从左侧素材库拖入音频，或点击「上传」添加文件"),
         width / 2,
         clamp(
           RULER_H + lyricsHeight + (trackCount * TRACK_H) / 2 - this.scrollY,
@@ -804,7 +805,7 @@ export class Timeline {
           ctx.stroke();
           if (showBeatLabels) {
             ctx.fillStyle = "#55616a";
-            ctx.font = "9px ui-monospace, Consolas, monospace";
+            ctx.font = "9px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
             ctx.fillText(`${bar + 1}.${beat + 1}`, beatX + 3, 24);
             ctx.font = FONT_MONO;
           }
@@ -923,7 +924,7 @@ export class Timeline {
         ctx.lineWidth = 1;
         ctx.stroke();
         // 字母贴在竖边一侧，叠在一起时也能从字母看出当前抓到的是哪一个
-        ctx.font = "bold 7px ui-monospace, Consolas, monospace";
+        ctx.font = "bold 7px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
         ctx.textBaseline = "middle";
         ctx.fillStyle = "#0a0d10";
         if (extendRight) {
@@ -1173,7 +1174,7 @@ export class Timeline {
         ctx.textAlign = "left";
         ctx.fillStyle = "#4d5a63";
         ctx.fillText(
-          "双击此处导入或添加歌词（支持 LRC / SRT / KRC / QRC / TXT）",
+          tr("双击此处导入或添加歌词（支持 LRC / SRT / KRC / QRC / TXT）"),
           10,
           top + LYRIC_LANE_H / 2,
         );
@@ -1696,14 +1697,14 @@ export class Timeline {
         ctx.fillStyle = "rgba(8, 12, 15, 0.58)";
         ctx.fillRect(x0, top, Math.max(2, width), height);
         if (width >= 72) {
-          ctx.font = "9px ui-monospace, Consolas, monospace";
+          ctx.font = "9px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
           ctx.textAlign = "center";
           ctx.textBaseline = "middle";
           ctx.fillStyle = entry && entry.failed
             ? "rgba(248, 113, 113, 0.82)"
             : accentRgba(0.78);
           ctx.fillText(
-            entry && entry.failed ? "频谱不可用" : "频谱生成中…",
+            entry && entry.failed ? tr("频谱不可用") : tr("频谱生成中…"),
             x0 + width / 2,
             top + height / 2,
           );
@@ -1726,7 +1727,7 @@ export class Timeline {
     );
     // FL 式频谱视图：在片段左侧标出频率刻度（横轴时间、纵轴频率）
     if (x1 - x0 >= 96 && height >= 40) {
-      ctx.font = "8px ui-monospace, Consolas, monospace";
+      ctx.font = "8px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillStyle = "rgba(8, 11, 13, 0.55)";

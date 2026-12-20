@@ -9,7 +9,10 @@
   <link rel="stylesheet" href="/static/css/setup.css">
   <link rel="stylesheet" href="/static/css/tools.css">
   <link rel="stylesheet" href="/static/css/ui-prefs.css">
+  <link rel="stylesheet" href="/static/css/polish.css">
   <script src="/static/js/theme-boot.js"></script>
+  <script src="/static/locales/index.js"></script>
+  <script src="/static/js/i18n.js"></script>
   <script type="module" src="/static/js/theme.js"></script>
 </head>
 <body class="tools-page">
@@ -19,7 +22,10 @@
       <span class="mark">MUSICX</span>
       <span class="sub">工具与模型</span>
     </div>
-    <a class="back" href="/">返回工作区</a>
+    <div class="top-end">
+      <select class="lang-select" data-i18n-lang-switcher title="界面语言" aria-label="界面语言"></select>
+      <a class="back" href="/">返回工作区</a>
+    </div>
   </div>
 
   <main class="tools-wrap">

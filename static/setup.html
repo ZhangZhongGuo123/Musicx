@@ -9,7 +9,10 @@
   <link rel="stylesheet" href="/static/css/setup.css">
   <link rel="stylesheet" href="/static/css/tools.css">
   <link rel="stylesheet" href="/static/css/ui-prefs.css">
+  <link rel="stylesheet" href="/static/css/polish.css">
   <script src="/static/js/theme-boot.js"></script>
+  <script src="/static/locales/index.js"></script>
+  <script src="/static/js/i18n.js"></script>
   <script type="module" src="/static/js/theme.js"></script>
   <!-- setup.css 把 body 锁成 overflow:hidden；这里在页面内覆盖，保证小视口下配置内容能滚到底 -->
   <style>
@@ -29,7 +32,10 @@
       <span class="mark">MUSICX</span>
       <span class="sub">首次配置</span>
     </div>
-    <div class="ver">v1.0</div>
+    <div class="top-end">
+      <select class="lang-select" data-i18n-lang-switcher title="界面语言" aria-label="界面语言"></select>
+      <div class="ver">v1.0</div>
+    </div>
   </div>
 
   <main class="setup-wrap">

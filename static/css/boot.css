@@ -69,7 +69,7 @@ body.boot-lock { overflow: hidden; }
 
 .boot-pct {
   flex: none;
-  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: 13px;
   color: var(--accent-text);
 }

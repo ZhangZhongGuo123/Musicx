@@ -3,6 +3,7 @@ import { TRACK_EQ_COLORS } from "./app-state.js";
 import { accentColor, accentRgba } from "./theme.js";
 
 
+const tr = (text) => (window.MusicxI18n ? window.MusicxI18n.t(text) : text);
 const PAD_X = 12;
 const PAD_Y = 12;
 // 响应曲线与控制点之间的最小 Q：Q 越小曲线越宽，避免除零与极端形状
@@ -490,18 +491,18 @@ export function createTrackEqController({
     }
 
     // 频谱图例 / 播放提示
-    ctx.font = "9px ui-monospace, Consolas, monospace";
+    ctx.font = "9px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     ctx.fillStyle = spectrumKey ? accentRgba(0.72) : "rgba(125, 138, 148, 0.58)";
     ctx.fillText(
-      spectrumKey ? "前级频谱 · FFT 8192 · 20 Hz–20 kHz" : "播放后显示前级实时频谱",
+      tr(spectrumKey ? "前级频谱 · FFT 8192 · 20 Hz–20 kHz" : "播放后显示前级实时频谱"),
       PAD_X + 2,
       PAD_Y + 2,
     );
 
     // 水平 dB 网格与右侧刻度
-    ctx.font = "9px ui-monospace, Consolas, monospace";
+    ctx.font = "9px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     [gainMax, gainMax / 2, -6, 0, 6, gainMin / 2, gainMin].forEach((db) => {
@@ -629,7 +630,7 @@ export function createTrackEqController({
           ? `${formatBandsGain(band.gain)} dB`
           : band.type;
         const text = `${formatFreq(band.freq)} Hz   ${value}   ${shape}`;
-        ctx.font = "10px ui-monospace, Consolas, monospace";
+        ctx.font = "10px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
         const boxWidth = ctx.measureText(text).width + 12;
         const boxX = Math.max(PAD_X, Math.min(width - PAD_X - boxWidth, x - boxWidth / 2));
         const boxY = Math.max(4, Math.min(height - 26, y - 34));
@@ -656,13 +657,13 @@ export function createTrackEqController({
       ctx.lineWidth = active ? 2 : 1.5;
       ctx.stroke();
       ctx.fillStyle = "#0b0e10";
-      ctx.font = "bold 10px ui-monospace, Consolas, monospace";
+      ctx.font = "bold 10px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText(String(index + 1), x, y + 0.5);
 
       // 频段频率常显在小圆点下方，和 Cubase 一样不用悬停也能读
-      ctx.font = "8px ui-monospace, Consolas, monospace";
+      ctx.font = "8px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
       ctx.textBaseline = "top";
       ctx.fillStyle = hexToRgba(color, band.enabled ? 0.9 : 0.55);
       ctx.fillText(formatFreq(band.freq), x, Math.min(height - PAD_Y - 10, y + (active ? 12 : 11)));
