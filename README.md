@@ -341,7 +341,7 @@ node tests/e2e/appearance_smoke.mjs
 
 Actions 版本升级到 `actions/checkout@v7`、`actions/setup-python@v7`、`actions/setup-node@v7`（均运行在 Node 24 runtime），消除了 Node 20 弃用警告；未引入任何第三方浏览器 action 或 npm 依赖。
 
-2026-12-20 首次推送后的 Actions 实跑（[run 50639277521](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50639277521)，提交 `fc9ee86`）：当时 Python 3.11、Python 3.12 与 Node 20 三个 job 全部通过。本轮外观 v2 的四路 CI（Python 3.11/3.12、Node 24、E2E、Lint）在推送后由 Actions 自动执行，结果以仓库 Actions 页面与对应提交记录为准。CI 的具体用例计数以 Actions 日志为准。
+2026-12-20 首次推送后的 Actions 实跑（[run 50639277521](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50639277521)，提交 `fc9ee86`）：当时 Python 3.11、Python 3.12 与 Node 20 三个 job 全部通过。本轮外观 v2 的四路 CI 实跑（[run 50644889010](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50644889010)，提交 `e2b5bfa`）：Python 3.11、Python 3.12、Node 24、E2E（headless Chrome strict）与 Lint（ruff 0.17.8）全部通过。CI 的具体用例计数以 Actions 日志为准。
 
 需要无交互启动时可运行 `.\.venv\Scripts\python.exe -m musicx.launcher --non-interactive`；可通过 `MUSICX_HOST`、`MUSICX_PORT` 和 `MUSICX_NO_BROWSER=1` 配置访问范围、端口与浏览器行为。
 
