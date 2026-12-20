@@ -51,7 +51,7 @@
 - Python 3.11 / 3.12（`ubuntu-latest`）：apt 安装 `ffmpeg`（运行 `ffmpeg -version` / `ffprobe -version` 检查）→ `pip install -r requirements.txt` → `python -m unittest discover -s tests -v`。
 - Node 20：`node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs`。
 
-首次推送后的 GitHub Actions 实跑（run `50638387992`）：**Node 20 通过**；Python 3.11 / 3.12 各失败 2 项，均为 `tests/test_pymss.py` 的 `/m` 模拟目录在 Linux 上 `mkdir` 无权限（`PermissionError: '/m'`），与业务代码无关。已把该测试改用临时目录（见第 5 节），并重新触发 CI。
+首次推送后的 GitHub Actions 实跑（run `50638387992`）：**Node 20 通过**；Python 3.11 / 3.12 各失败 2 项，均为 `tests/test_pymss.py` 的 `/m` 模拟目录在 Linux 上 `mkdir` 无权限（`PermissionError: '/m'`），与业务代码无关。已把该测试改用临时目录（见第 5 节）；修复提交 `fc9ee86` 的复跑（run `50639277521`）中，**Python 3.11、Python 3.12、Node 20 三个 job 全部通过**。
 
 ## 验证记录（本机 Windows + 空库克隆副本）
 

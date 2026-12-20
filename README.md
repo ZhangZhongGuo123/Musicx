@@ -308,7 +308,7 @@ node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
 - **Python 3.11 / 3.12**：安装 `ffmpeg` 与 `requirements.txt` 依赖后执行完整 `unittest`。ubuntu 上会执行 POSIX 文件权限断言；apt 安装的 FFmpeg 通常带 `libx264`，若某个 runner 的 FFmpeg 不含该编码器，对应视频用例会自动跳过，不会让流水线失败。
 - **Node 20**：执行 `node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs`（当前 63 项）。
 
-CI 的实际计数以 Actions 输出为准；首次推送后可在仓库 Actions 页查看 Linux 与 Node 20 的实跑结果。
+2026-12-20 首次推送后的 Actions 实跑（[run 50639277521](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50639277521)，提交 `fc9ee86`）：Python 3.11、Python 3.12 与 Node 20 三个 job 全部通过。CI 的具体用例计数以 Actions 日志为准。
 
 需要无交互启动时可运行 `.\.venv\Scripts\python.exe -m musicx.launcher --non-interactive`；可通过 `MUSICX_HOST`、`MUSICX_PORT` 和 `MUSICX_NO_BROWSER=1` 配置访问范围、端口与浏览器行为。
 
