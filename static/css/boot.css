@@ -71,7 +71,7 @@ body.boot-lock { overflow: hidden; }
   flex: none;
   font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
   font-size: 13px;
-  color: #22d3ee;
+  color: var(--accent);
 }
 
 .boot-skip {
@@ -87,7 +87,7 @@ body.boot-lock { overflow: hidden; }
 }
 
 .boot-skip:hover,
-.boot-skip:focus-visible { color: #22d3ee; outline: none; }
+.boot-skip:focus-visible { color: var(--accent); outline: none; }
 
 @media (max-width: 520px) {
   .boot-screen { padding: 24px 16px; }

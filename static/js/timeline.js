@@ -9,6 +9,7 @@
 // 4. 波形按“每像素样本数”选金字塔级别，渲染只读缓存，永不等待网络。
 
 import { AUDIO_SPEC } from "./audio-spec.js";
+import { accentColor, accentRgba } from "./theme.js";
 import { WaveStore } from "./waveform.js";
 
 export const RULER_H = 28;
@@ -57,7 +58,7 @@ function withAlpha(hex, alpha) {
     ? value.split("").map((char) => char + char).join("")
     : value.padEnd(6, "0").slice(0, 6);
   const num = parseInt(full, 16);
-  if (!Number.isFinite(num)) return `rgba(34, 211, 238, ${alpha})`;
+  if (!Number.isFinite(num)) return accentRgba(alpha);
   const r = (num >> 16) & 255;
   const g = (num >> 8) & 255;
   const b = num & 255;
@@ -864,9 +865,9 @@ export class Timeline {
         ctx.beginPath();
         ctx.rect(0, 0, width, height);
         ctx.clip();
-        ctx.fillStyle = state.loop ? "rgba(34, 211, 238, 0.18)" : "rgba(34, 211, 238, 0.1)";
+        ctx.fillStyle = state.loop ? accentRgba(0.18) : accentRgba(0.1);
         ctx.fillRect(loopX0, 0, Math.max(1, loopX1 - loopX0), height);
-        ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+        ctx.strokeStyle = accentRgba(0.85);
         ctx.lineWidth = 1;
         ctx.beginPath();
         ctx.moveTo(Math.round(loopX0) + 0.5, 0);
@@ -875,7 +876,7 @@ export class Timeline {
         ctx.lineTo(Math.round(loopX1) + 0.5, height);
         ctx.stroke();
         // 顶部横条
-        ctx.fillStyle = "rgba(34, 211, 238, 0.75)";
+        ctx.fillStyle = accentRgba(0.75);
         ctx.fillRect(loopX0, 0, Math.max(1, loopX1 - loopX0), 3);
         ctx.restore();
       }
@@ -994,17 +995,17 @@ export class Timeline {
       if (trackIndex >= 0 && trackIndex < (state.tracks || []).length) {
         const top = this.trackTopY(trackIndex);
         if (top < height && top + TRACK_H > RULER_H) {
-          ctx.fillStyle = "rgba(34, 211, 238, 0.07)";
+          ctx.fillStyle = accentRgba(0.07);
           ctx.fillRect(0, top, width, TRACK_H);
           const x = this.timeToX(start);
           const w = Math.max(4, duration * this.pxPerSec);
-          ctx.fillStyle = "rgba(34, 211, 238, 0.1)";
+          ctx.fillStyle = accentRgba(0.1);
           ctx.fillRect(x, top + 8, w, TRACK_H - 16);
-          ctx.strokeStyle = "rgba(34, 211, 238, 0.8)";
+          ctx.strokeStyle = accentRgba(0.8);
           ctx.setLineDash([5, 4]);
           ctx.strokeRect(x + 0.5, top + 8.5, w, TRACK_H - 16);
           ctx.setLineDash([]);
-          ctx.fillStyle = "#22d3ee";
+          ctx.fillStyle = accentColor();
           ctx.font = `600 14px ${FONT_UI}`;
           ctx.textBaseline = "middle";
           ctx.fillText("+", x + 6, top + TRACK_H / 2);
@@ -1019,16 +1020,16 @@ export class Timeline {
       const top = Math.min(y0, y1);
       const boxWidth = Math.abs(x1 - x0);
       const boxHeight = Math.abs(y1 - y0);
-      ctx.fillStyle = "rgba(34, 211, 238, 0.08)";
+      ctx.fillStyle = accentRgba(0.08);
       ctx.fillRect(left, top, boxWidth, boxHeight);
-      ctx.strokeStyle = "rgba(34, 211, 238, 0.75)";
+      ctx.strokeStyle = accentRgba(0.75);
       ctx.strokeRect(left + 0.5, top + 0.5, boxWidth, boxHeight);
     }
 
     // 采样点拖拽指示
     if (state.sampleDragHint) {
       const hint = state.sampleDragHint;
-      ctx.strokeStyle = "rgba(34, 211, 238, 0.85)";
+      ctx.strokeStyle = accentRgba(0.85);
       ctx.beginPath();
       ctx.arc(hint.x, hint.y, 4.5, 0, Math.PI * 2);
       ctx.stroke();
@@ -1043,10 +1044,10 @@ export class Timeline {
         const left = Math.max(0, loopX0);
         const right = Math.min(width, loopX1);
         if (right > left) {
-          ctx.fillStyle = state.loop ? "rgba(34, 211, 238, 0.055)" : "rgba(34, 211, 238, 0.025)";
+          ctx.fillStyle = state.loop ? accentRgba(0.055) : accentRgba(0.025);
           ctx.fillRect(left, RULER_H, right - left, Math.max(0, height - RULER_H));
         }
-        ctx.strokeStyle = "rgba(34, 211, 238, 0.4)";
+        ctx.strokeStyle = accentRgba(0.4);
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
         if (loopX0 >= 0 && loopX0 <= width) {
@@ -1067,12 +1068,12 @@ export class Timeline {
     if (playheadX >= -1 && playheadX <= width + 1) {
       // 竖线落在半像素上保证清晰；三角尖必须对齐同一条线，否则会差半个像素
       const lineX = Math.round(playheadX) + 0.5;
-      ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+      ctx.strokeStyle = accentRgba(0.9);
       ctx.beginPath();
       ctx.moveTo(lineX, 0);
       ctx.lineTo(lineX, height);
       ctx.stroke();
-      ctx.fillStyle = "#22d3ee";
+      ctx.fillStyle = accentColor();
       ctx.beginPath();
       ctx.moveTo(lineX - 5, 0);
       ctx.lineTo(lineX + 5, 0);
@@ -1353,7 +1354,7 @@ export class Timeline {
         }
       }
 
-      ctx.fillStyle = "#22d3ee";
+      ctx.fillStyle = accentColor();
       ctx.fillRect(x0, top + 4, 3, height - 8);
       ctx.fillRect(x1 - 3, top + 4, 3, height - 8);
 
@@ -1419,7 +1420,7 @@ export class Timeline {
     );
     const samplesPerPixel = rate / this.pxPerSec;
     const levelIndex = store.pickLevel(meta, samplesPerPixel);
-    const tint = trackColor || "#22d3ee";
+    const tint = trackColor || accentColor();
     const color = withAlpha(tint, selected ? 0.95 : 0.58);
     const peakColor = withAlpha(tint, selected ? 0.98 : 0.75);
 
@@ -1657,7 +1658,7 @@ export class Timeline {
           ctx.textBaseline = "middle";
           ctx.fillStyle = entry && entry.failed
             ? "rgba(248, 113, 113, 0.82)"
-            : "rgba(34, 211, 238, 0.78)";
+            : accentRgba(0.78);
           ctx.fillText(
             entry && entry.failed ? "频谱不可用" : "频谱生成中…",
             x0 + width / 2,

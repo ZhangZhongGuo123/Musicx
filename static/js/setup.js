@@ -1,6 +1,18 @@
 (function () {
   'use strict';
 
+  // 波形颜色跟随主题色：theme-boot.js 已在首屏把 --accent-rgb 写到 :root
+  var accentRgbCache = '';
+  function accentRgb() {
+    if (accentRgbCache) return accentRgbCache;
+    try {
+      accentRgbCache = getComputedStyle(document.documentElement).getPropertyValue('--accent-rgb').trim();
+    } catch (error) {
+      accentRgbCache = '';
+    }
+    return accentRgbCache || '34, 211, 238';
+  }
+
   // ---------------------------------------------------------------------
   // 波形背景：阻尼弹性弦
   // 每条波形是一串有质量、有阻尼的采样点，鼠标只施加柔和的压力，
@@ -102,7 +114,7 @@
           ctx.quadraticCurveTo(j * SP, ys[j], j * SP + SP / 2, (ys[j] + ys[j + 1]) / 2);
         }
         ctx.lineTo((N - 1) * SP, ys[N - 1]);
-        ctx.strokeStyle = 'rgba(34, 211, 238, ' + w.a + ')';
+        ctx.strokeStyle = 'rgba(' + accentRgb() + ', ' + w.a + ')';
         ctx.lineWidth = w.w;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';

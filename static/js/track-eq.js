@@ -1,5 +1,6 @@
 import { AUDIO_SPEC, clampValue, eqBandStages, trackEqBands } from "./audio-spec.js";
 import { TRACK_EQ_COLORS } from "./app-state.js";
+import { accentColor, accentRgba } from "./theme.js";
 
 
 const PAD_X = 12;
@@ -288,7 +289,7 @@ export function createTrackEqController({
       ? value.split("").map((char) => char + char).join("")
       : value.padEnd(6, "0").slice(0, 6);
     const num = parseInt(full, 16);
-    if (!Number.isFinite(num)) return `rgba(34, 211, 238, ${alpha})`;
+    if (!Number.isFinite(num)) return accentRgba(alpha);
     return `rgba(${(num >> 16) & 255}, ${(num >> 8) & 255}, ${num & 255}, ${alpha})`;
   };
 
@@ -471,9 +472,9 @@ export function createTrackEqController({
         ctx.lineTo(columns[columns.length - 1][0], bottom);
         ctx.closePath();
         const fill = ctx.createLinearGradient(0, top, 0, bottom);
-        fill.addColorStop(0, "rgba(34, 211, 238, 0.30)");
-        fill.addColorStop(0.55, "rgba(34, 211, 238, 0.12)");
-        fill.addColorStop(1, "rgba(34, 211, 238, 0.02)");
+        fill.addColorStop(0, accentRgba(0.30));
+        fill.addColorStop(0.55, accentRgba(0.12));
+        fill.addColorStop(1, accentRgba(0.02));
         ctx.fillStyle = fill;
         ctx.fill();
 
@@ -482,7 +483,7 @@ export function createTrackEqController({
           if (index === 0) ctx.moveTo(x, dbToY(db));
           else ctx.lineTo(x, dbToY(db));
         });
-        ctx.strokeStyle = "rgba(34, 211, 238, 0.66)";
+        ctx.strokeStyle = accentRgba(0.66);
         ctx.lineWidth = 1;
         ctx.stroke();
       }
@@ -492,7 +493,7 @@ export function createTrackEqController({
     ctx.font = "9px ui-monospace, Consolas, monospace";
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    ctx.fillStyle = spectrumKey ? "rgba(34, 211, 238, 0.72)" : "rgba(125, 138, 148, 0.58)";
+    ctx.fillStyle = spectrumKey ? accentRgba(0.72) : "rgba(125, 138, 148, 0.58)";
     ctx.fillText(
       spectrumKey ? "前级频谱 · FFT 8192 · 20 Hz–20 kHz" : "播放后显示前级实时频谱",
       PAD_X + 2,
@@ -577,9 +578,9 @@ export function createTrackEqController({
     ctx.lineTo(totalCurve[totalCurve.length - 1][0], zeroY);
     ctx.closePath();
     const fill = ctx.createLinearGradient(0, py(gainMax), 0, py(gainMin));
-    fill.addColorStop(0, "rgba(34, 211, 238, 0.22)");
-    fill.addColorStop(0.5, "rgba(34, 211, 238, 0.08)");
-    fill.addColorStop(1, "rgba(34, 211, 238, 0.22)");
+    fill.addColorStop(0, accentRgba(0.22));
+    fill.addColorStop(0.5, accentRgba(0.08));
+    fill.addColorStop(1, accentRgba(0.22));
     ctx.fillStyle = fill;
     ctx.fill();
 
@@ -600,7 +601,7 @@ export function createTrackEqController({
     totalCurve.forEach(([x, y], index) => (
       index === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y)
     ));
-    ctx.strokeStyle = "#22d3ee";
+    ctx.strokeStyle = accentColor();
     ctx.lineWidth = 2;
     ctx.stroke();
 
@@ -608,7 +609,7 @@ export function createTrackEqController({
     bands.forEach((band, index) => {
       const x = px(band.freq);
       const y = py(band.gain);
-      const color = TRACK_EQ_COLORS[index] || "#22d3ee";
+      const color = TRACK_EQ_COLORS[index] || accentColor();
       const active = dragBand === index || hoverBand === index;
 
       ctx.strokeStyle = hexToRgba(color, band.enabled ? (active ? 0.6 : 0.24) : 0.1);
@@ -707,7 +708,7 @@ export function createTrackEqController({
       return `
       <div class="teq-band" data-teq-band="${index}" data-kind="${band.type}">
         <div class="teq-band-head">
-          <span class="teq-index" style="--band-color:${TRACK_EQ_COLORS[index] || "#22d3ee"}">${index + 1}</span>
+          <span class="teq-index" style="--band-color:${TRACK_EQ_COLORS[index] || accentColor()}">${index + 1}</span>
           <button type="button" class="teq-enable" data-teq-enabled="${index}" aria-pressed="${band.enabled}" title="${band.enabled ? "旁通此频段" : "启用此频段"}">${band.enabled ? "●" : "○"}</button>
           <select data-teq-type="${index}" title="滤波类型">
             <option value="highpass" ${band.type === "highpass" ? "selected" : ""}>高通</option>

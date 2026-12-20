@@ -12,8 +12,8 @@
           '<svg viewBox="0 0 640 140" preserveAspectRatio="none" aria-hidden="true">' +
             '<defs><clipPath id="bootRevealClip"><rect id="bootRevealRect" x="0" y="0" width="0" height="140"></rect></clipPath></defs>' +
             '<g id="bootBarsDim" fill="#e6edf3" opacity="0.12"></g>' +
-            '<g id="bootBarsBright" fill="#22d3ee" opacity="0.9" clip-path="url(#bootRevealClip)"></g>' +
-            '<line id="bootPlayhead" x1="0" y1="10" x2="0" y2="130" stroke="#22d3ee" stroke-width="1.5" opacity="0.9"></line>' +
+            '<g id="bootBarsBright" style="fill: var(--accent, #22d3ee)" opacity="0.9" clip-path="url(#bootRevealClip)"></g>' +
+            '<line id="bootPlayhead" x1="0" y1="10" x2="0" y2="130" style="stroke: var(--accent, #22d3ee)" stroke-width="1.5" opacity="0.9"></line>' +
           '</svg>' +
         '</div>' +
         '<div class="boot-status"><span id="bootStatus">正在准备工作区</span><span id="bootPct" class="boot-pct">0%</span></div>' +

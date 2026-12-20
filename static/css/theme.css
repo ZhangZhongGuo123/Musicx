@@ -1,0 +1,13 @@
+/* Musicx 主题变量
+   默认青蓝；运行时由 theme-boot.js（首屏）与 theme.js（完整主题）覆盖。
+   所有强调色都从 --accent / --accent-rgb 派生，改主题色时无需改其它样式。 */
+:root {
+  color-scheme: dark;
+  --accent: #22d3ee;
+  --accent-rgb: 34, 211, 238;
+  --accent-bright: color-mix(in srgb, var(--accent) 65%, #ffffff);
+  --accent-hover: color-mix(in srgb, var(--accent) 82%, #ffffff);
+  --accent-ink: #07171a;
+  --accent-soft: rgba(var(--accent-rgb), 0.12);
+  --accent-line: rgba(var(--accent-rgb), 0.45);
+}

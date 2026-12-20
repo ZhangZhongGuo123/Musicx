@@ -1,4 +1,5 @@
 import { api, setApiProjectId } from "./api.js";
+import { createAppearanceController } from "./appearance.js";
 import {
   createAppState,
   FOLLOW_MODE_LABELS,
@@ -42,6 +43,7 @@ import {
 import { TaskRunner } from "./task-runner.js";
 import { Timeline, RULER_H, TRACK_H, LYRIC_LANE_H, MAX_TIMELINE_WIDTH, locatorTimesOf } from "./timeline.js";
 import { createTimelineMath, MIN_CLIP } from "./timeline-math.js";
+import { accentColor, accentRgba } from "./theme.js";
 import { createTrackEqController } from "./track-eq.js";
 import * as trackModel from "./track-model.js";
 import { renderTrackHeadersContent } from "./track-panel.js";
@@ -1607,7 +1609,7 @@ const FX_CATEGORY_ORDER = ["动态", "均衡与滤波", "修复", "音量", "空
 const FX_CATEGORY_COLORS = {
   音量: "#a78bfa",
   动态: "#fbbf24",
-  均衡与滤波: "#22d3ee",
+  均衡与滤波: "var(--accent)",
   修复: "#34d399",
   空间: "#60a5fa",
   "时间与音高": "#fb7185",
@@ -2408,14 +2410,14 @@ function drawFrequencyChart(canvas, data) {
     else ctx.lineTo(x, y);
   });
   const gradient = ctx.createLinearGradient(0, pad.t, 0, height - pad.b);
-  gradient.addColorStop(0, "rgba(34, 211, 238, 0.42)");
-  gradient.addColorStop(1, "rgba(34, 211, 238, 0.02)");
+  gradient.addColorStop(0, accentRgba(0.42));
+  gradient.addColorStop(1, accentRgba(0.02));
   ctx.lineTo(width - pad.r, height - pad.b);
   ctx.lineTo(pad.l, height - pad.b);
   ctx.closePath();
   ctx.fillStyle = gradient;
   ctx.fill();
-  ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+  ctx.strokeStyle = accentRgba(0.9);
   ctx.lineWidth = 1;
   ctx.stroke();
 
@@ -5744,10 +5746,15 @@ const TOOL_CURSORS = {
   glue: 'url("/static/assets/cursors/GlueCursor.svg") 8 7, pointer',
   eraser: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0e1113" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><g transform="rotate(45 12 12)"><rect x="5.5" y="3.75" width="13" height="16.5" rx="3.2" fill="#ffffff"/><path d="M5.6 16.1h12.8"/></g></svg>`, 6, 16, "crosshair"),
   audition: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M1.5 6.5h3.5L11 2v16l-6-4.5H1.5z" fill="#ffffff" stroke="#0e1113" stroke-width="1" stroke-linejoin="round"/><path d="M13.4 6.3a5.2 5.2 0 010 7.4" stroke="#ffffff" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M15.7 3.9a8.6 8.6 0 010 12.2" stroke="#ffffff" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>`, 3, 10, "pointer"),
-  zoom: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="#e6edf3" stroke-width="1.8"/><path d="M13 13l5 5" stroke="#e6edf3" stroke-width="2"/><path d="M6 8.5h5M8.5 6v5" stroke="#22d3ee" stroke-width="1.6"/></svg>`, 8, 8, "zoom-in"),
 };
 
+// 缩放光标里的“+”跟随主题色，换主题后需要重新生成 SVG
+function zoomCursor() {
+  return svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="#e6edf3" stroke-width="1.8"/><path d="M13 13l5 5" stroke="#e6edf3" stroke-width="2"/><path d="M6 8.5h5M8.5 6v5" stroke="${accentColor()}" stroke-width="1.6"/></svg>`, 8, 8, "zoom-in");
+}
+
 function toolCursor() {
+  if (state.tool === "zoom") return zoomCursor();
   return TOOL_CURSORS[state.tool] || "default";
 }
 
@@ -9071,6 +9078,19 @@ const trackEqController = createTrackEqController({
   player,
   setStatus,
 });
+
+const appearanceController = createAppearanceController({
+  onThemeChange: () => {
+    // 主题色同时作用于时间线画布（播放头/选区/循环区）、轨道 EQ 曲线与缩放光标
+    draw();
+    if (trackEqController && typeof trackEqController.draw === "function") {
+      trackEqController.draw();
+    }
+    if (state.tool === "zoom") canvas.style.cursor = toolCursor();
+  },
+  onShowLyricsPreview: () => setLyricsPreviewVisible(true),
+});
+$("btnAppearance").addEventListener("click", () => appearanceController.open());
 
 function openTrackEq(trackId) {
   return trackEqController.open(trackId);

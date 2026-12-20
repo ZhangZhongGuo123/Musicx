@@ -6,8 +6,11 @@
   <title>Musicx · 本地音频工作站</title>
   <link rel="icon" href="/static/assets/MusicxLogo.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/static/assets/MusicxLogo.svg">
+  <link rel="stylesheet" href="/static/css/theme.css">
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/boot.css">
+  <link rel="stylesheet" href="/static/css/appearance.css">
+  <script src="/static/js/theme-boot.js"></script>
 </head>
 <body>
   <div id="app">
@@ -88,6 +91,7 @@
           <button id="btnUndo" class="icon-btn" title="撤销（Ctrl+Z）"><i class="ui-icon icon-undo"></i></button>
           <button id="btnRedo" class="icon-btn" title="重做（Ctrl+Shift+Z）"><i class="ui-icon icon-redo"></i></button>
         </div>
+        <button id="btnAppearance" class="text-btn appearance-entry" title="外观：主题色与桌面歌词预览样式" aria-label="打开外观设置" aria-haspopup="dialog" aria-expanded="false">外观</button>
         <button id="btnTools" class="primary" title="工具与模型：安装运行环境、下载模型、管理模型目录">工具与模型</button>
         <button id="btnExport" class="primary" title="导出音频缩混（可选格式与歌词）"><i class="ui-icon icon-save"></i>导出</button>
       </div>
@@ -559,6 +563,108 @@
           <button id="btnBiliQrRefresh" class="chip" type="button">刷新二维码</button>
           <button id="btnBiliQrClose" class="chip" type="button">关闭</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="appearanceDialog" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="appearanceTitle">
+    <div class="modal-panel appearance-panel">
+      <div class="modal-head">
+        <span id="appearanceTitle">外观</span>
+        <button id="btnAppearanceClose" class="icon-btn" title="关闭" aria-label="关闭外观设置">×</button>
+      </div>
+      <div class="modal-body appearance-body">
+        <section class="appearance-section">
+          <div class="appearance-head">
+            <h4>主题色</h4>
+            <span class="appearance-hint">界面强调色、播放头、选区与画布元素一起换色；轨道自己的配色仍在轨道头单独设置</span>
+          </div>
+          <div id="themeSwatches" class="theme-swatches" role="radiogroup" aria-label="主题色预设"></div>
+          <div class="theme-custom-row">
+            <label class="theme-custom" for="themeColorInput">
+              <input id="themeColorInput" type="color" value="#22d3ee" aria-label="自定义主题色">
+              <span>自定义颜色</span>
+            </label>
+            <input id="themeHexInput" class="theme-hex" type="text" maxlength="7" spellcheck="false" autocomplete="off" placeholder="#22d3ee" aria-label="主题色十六进制值">
+            <span id="themeColorHint" class="appearance-hint" role="status" aria-live="polite"></span>
+          </div>
+        </section>
+
+        <section class="appearance-section">
+          <div class="appearance-head">
+            <h4>桌面歌词预览</h4>
+            <span class="appearance-hint">浮窗的样式、字号与配色；改动会即时应用，位置仍可按住标题栏拖动</span>
+          </div>
+          <div id="lpPresets" class="lp-presets" role="group" aria-label="歌词预览样式预设"></div>
+          <div class="lp-demo-wrap">
+            <div id="lyricsStyleDemo" class="lp-demo" aria-hidden="true">
+              <div class="lp-demo-head"><span>歌词预览 · 正在播放</span><span class="lp-demo-close">×</span></div>
+              <div class="lyrics-preview-current" id="lpDemoCurrent">夜空中最亮的星</div>
+              <div class="lyrics-preview-next" id="lpDemoNext">能否听清 那仰望的人</div>
+            </div>
+            <span class="lp-demo-caption">实时预览（与桌面浮窗使用同一套样式）</span>
+          </div>
+          <div class="lp-controls">
+            <div class="lp-control">
+              <span class="lp-control-label">当前句字号</span>
+              <input id="lpCurrentSize" type="range" min="14" max="40" step="1" aria-label="当前句字号">
+              <span class="lp-control-val" id="lpCurrentSizeVal">20px</span>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">下一句字号</span>
+              <input id="lpNextSize" type="range" min="10" max="28" step="1" aria-label="下一句字号">
+              <span class="lp-control-val" id="lpNextSizeVal">13px</span>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">背景不透明度</span>
+              <input id="lpOpacity" type="range" min="20" max="100" step="1" aria-label="背景不透明度">
+              <span class="lp-control-val" id="lpOpacityVal">94%</span>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">对齐</span>
+              <div class="lp-align-group" id="lpAlignGroup" role="group" aria-label="歌词对齐方式">
+                <button type="button" class="chip" data-lp-align="left" aria-pressed="false">左</button>
+                <button type="button" class="chip" data-lp-align="center" aria-pressed="false">中</button>
+                <button type="button" class="chip" data-lp-align="right" aria-pressed="false">右</button>
+              </div>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">当前句颜色</span>
+              <div class="lp-color-row">
+                <label class="lp-check-inline"><input id="lpCurrentAccent" type="checkbox"> 跟随主题色</label>
+                <input id="lpCurrentColor" type="color" value="#e6edf3" aria-label="当前句颜色">
+              </div>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">下一句颜色</span>
+              <div class="lp-color-row">
+                <input id="lpNextColor" type="color" value="#8b98a5" aria-label="下一句颜色">
+              </div>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">背景颜色</span>
+              <div class="lp-color-row">
+                <input id="lpBgColor" type="color" value="#0d1114" aria-label="背景颜色">
+              </div>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">文字</span>
+              <div class="lp-toggles">
+                <label class="lp-check-inline"><input id="lpBold" type="checkbox" checked> 加粗当前句</label>
+                <label class="lp-check-inline"><input id="lpShowNext" type="checkbox" checked> 显示下一句</label>
+              </div>
+            </div>
+          </div>
+          <div class="appearance-actions">
+            <button id="btnLyricsStyleShow" class="chip" type="button" title="关闭本面板并在桌面浮窗中查看效果">在桌面预览中查看</button>
+            <button id="btnLyricsStyleReset" class="chip" type="button">恢复默认歌词样式</button>
+          </div>
+        </section>
+      </div>
+      <div class="modal-foot appearance-foot">
+        <span class="appearance-foot-hint">设置只保存在本机浏览器</span>
+        <button id="btnAppearanceReset" class="chip" type="button">全部恢复默认</button>
+        <button id="btnAppearanceDone" class="primary" type="button">完成</button>
       </div>
     </div>
   </div>

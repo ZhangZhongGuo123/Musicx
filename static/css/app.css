@@ -9,9 +9,6 @@
   --text: #e6edf3;
   --muted: #8b98a5;
   --muted-2: #5f6b75;
-  --accent: #22d3ee;
-  --accent-soft: rgba(34, 211, 238, 0.12);
-  --accent-line: rgba(34, 211, 238, 0.45);
   --danger: #f87171;
   --warn: #fbbf24;
   --ok: #34d399;
@@ -51,11 +48,11 @@ input[type="number"]::-webkit-inner-spin-button {
 }
 
 input[type="number"]::-webkit-inner-spin-button:hover {
-  background-color: rgba(34, 211, 238, 0.16);
+  background-color: rgba(var(--accent-rgb), 0.16);
 }
 
 input[type="number"]::-webkit-inner-spin-button:active {
-  background-color: rgba(34, 211, 238, 0.28);
+  background-color: rgba(var(--accent-rgb), 0.28);
 }
 
 /* 顶栏 BPM 与机架参数输入保持紧凑，不显示步进箭头 */
@@ -485,13 +482,13 @@ input {
 .primary {
   border-color: transparent;
   background: var(--accent);
-  color: #06252a;
+  color: var(--accent-ink);
   font-weight: 600;
   padding: 0 14px;
 }
 
 .primary:hover {
-  background: #4ee0f4;
+  background: var(--accent-hover);
 }
 
 /* 顶栏文字按钮：歌词 / 歌词预览，用中文词代替图标，更接近 Cubase 的标签入口 */
@@ -732,7 +729,7 @@ input {
 .locator-r .locator-seg { color: #e8eef2; }
 
 .locator-readout.has-range {
-  border-color: rgba(34, 211, 238, 0.35);
+  border-color: rgba(var(--accent-rgb), 0.35);
 }
 
 /* ---------------- 主区域 ---------------- */
@@ -984,9 +981,9 @@ main {
 .asset-ext.ext-wav,
 .asset-ext.ext-aiff,
 .asset-ext.ext-aif {
-  color: #67e8f9;
-  border-color: rgba(34, 211, 238, 0.3);
-  background: rgba(34, 211, 238, 0.09);
+  color: var(--accent-bright);
+  border-color: rgba(var(--accent-rgb), 0.3);
+  background: rgba(var(--accent-rgb), 0.09);
 }
 
 .asset-ext.ext-flac {
@@ -1042,7 +1039,7 @@ main {
 .asset-name mark {
   padding: 0 1px;
   border-radius: 2px;
-  background: rgba(34, 211, 238, 0.22);
+  background: rgba(var(--accent-rgb), 0.22);
   color: inherit;
 }
 
@@ -1200,8 +1197,8 @@ main {
 }
 
 .asset-tag.asset-group-tag {
-  background: rgba(34, 211, 238, 0.12);
-  color: #67e8f9;
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent-bright);
 }
 
 .asset-stems {
@@ -1280,7 +1277,7 @@ main {
 .stem-name mark {
   padding: 0 1px;
   border-radius: 2px;
-  background: rgba(34, 211, 238, 0.22);
+  background: rgba(var(--accent-rgb), 0.22);
   color: inherit;
 }
 
@@ -1498,16 +1495,16 @@ main {
   flex-direction: column;
   justify-content: space-between;
   position: relative;
-  background: color-mix(in srgb, var(--track-color, #22d3ee) 10%, #151a1d);
+  background: color-mix(in srgb, var(--track-color, var(--accent)) 10%, #151a1d);
 }
 
 .track-header:hover {
-  background: color-mix(in srgb, var(--track-color, #22d3ee) 16%, #1a2024);
+  background: color-mix(in srgb, var(--track-color, var(--accent)) 16%, #1a2024);
 }
 
 .track-header.child {
   padding-left: 24px;
-  background: color-mix(in srgb, var(--track-color, #22d3ee) 6%, #14181b);
+  background: color-mix(in srgb, var(--track-color, var(--accent)) 6%, #14181b);
 }
 
 .track-header.child::after {
@@ -1537,16 +1534,16 @@ main {
 }
 
 .track-header.soloed {
-  background: color-mix(in srgb, var(--track-color, #22d3ee) 18%, #16202a);
+  background: color-mix(in srgb, var(--track-color, var(--accent)) 18%, #16202a);
 }
 
 .track-header.active {
-  background: rgba(34, 211, 238, 0.05);
+  background: rgba(var(--accent-rgb), 0.05);
 }
 
 /* 选中轨道（支持 Ctrl 加减选、Shift 连续选择）：整块提亮 + 左侧色条加粗 */
 .track-header.selected {
-  background: color-mix(in srgb, var(--track-color, #22d3ee) 24%, #1b2329);
+  background: color-mix(in srgb, var(--track-color, var(--accent)) 24%, #1b2329);
 }
 
 .track-header.selected::before {
@@ -1594,7 +1591,7 @@ main {
 }
 
 .th-color:hover {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55), 0 0 0 2px rgba(34, 211, 238, 0.25);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55), 0 0 0 2px rgba(var(--accent-rgb), 0.25);
 }
 
 .th-name {
@@ -1761,8 +1758,8 @@ main {
 }
 
 .tl-thumb:hover {
-  background: rgba(34, 211, 238, 0.62);
-  border-color: rgba(34, 211, 238, 0.5);
+  background: rgba(var(--accent-rgb), 0.62);
+  border-color: rgba(var(--accent-rgb), 0.5);
 }
 
 /* ---------------- 检查器 ---------------- */
@@ -2084,7 +2081,7 @@ main {
 
 /* 每类效果一个色标：一眼能看出这条链在干什么 */
 .rack-card[data-cat="动态"] { --fx-tint: #fbbf24; }
-.rack-card[data-cat="均衡与滤波"] { --fx-tint: #22d3ee; }
+.rack-card[data-cat="均衡与滤波"] { --fx-tint: var(--accent); }
 .rack-card[data-cat="修复"] { --fx-tint: #34d399; }
 .rack-card[data-cat="音量"] { --fx-tint: #a78bfa; }
 .rack-card[data-cat="空间"] { --fx-tint: #60a5fa; }
@@ -3224,8 +3221,8 @@ a.sep-link {
 }
 
 .ai-cat:hover {
-  border-color: rgba(34, 211, 238, 0.55);
-  background: rgba(34, 211, 238, 0.06);
+  border-color: rgba(var(--accent-rgb), 0.55);
+  background: rgba(var(--accent-rgb), 0.06);
 }
 
 .ai-cat-top {
@@ -3284,8 +3281,8 @@ a.sep-link {
 }
 
 .ai-model-row.active {
-  border-color: rgba(34, 211, 238, 0.65);
-  background: rgba(34, 211, 238, 0.07);
+  border-color: rgba(var(--accent-rgb), 0.65);
+  background: rgba(var(--accent-rgb), 0.07);
 }
 
 .ai-model-pick {
@@ -3382,14 +3379,14 @@ a.sep-link {
 .mixer-master {
   padding: 8px 9px;
   margin-bottom: 9px;
-  border: 1px solid rgba(34, 211, 238, 0.28);
+  border: 1px solid rgba(var(--accent-rgb), 0.28);
   border-radius: var(--radius);
-  background: linear-gradient(180deg, rgba(34, 211, 238, 0.06), rgba(17, 22, 25, 0.9));
+  background: linear-gradient(180deg, rgba(var(--accent-rgb), 0.06), rgba(17, 22, 25, 0.9));
 }
 
 .mixer-dot-master {
   background: var(--accent);
-  box-shadow: 0 0 0 3px rgba(34, 211, 238, 0.16);
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
 }
 
 .mixer-meter-master {
@@ -3479,9 +3476,9 @@ a.sep-link {
   height: 12px;
   margin-top: -4px;
   border-radius: 50%;
-  border: 1px solid #06252a;
+  border: 1px solid var(--accent-ink);
   background: var(--accent);
-  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.18);
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.18);
 }
 
 .mixer-fader::-moz-range-track {
@@ -3494,7 +3491,7 @@ a.sep-link {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  border: 1px solid #06252a;
+  border: 1px solid var(--accent-ink);
   background: var(--accent);
 }
 
@@ -3900,7 +3897,7 @@ a.sep-link {
 .inline-editing {
   outline: none;
   border-radius: 2px;
-  background: rgba(34, 211, 238, 0.08);
+  background: rgba(var(--accent-rgb), 0.08);
   box-shadow: inset 0 0 0 1px var(--accent-line);
   cursor: text;
 }
@@ -4022,10 +4019,11 @@ a.sep-link {
   min-width: 220px;
   max-width: min(560px, calc(100vw - 16px));
   padding: 8px 14px 12px;
-  border: 1px solid var(--accent-line);
+  border: 1px solid var(--lp-border-color, var(--accent-line));
   border-radius: 12px;
-  background: rgba(13, 17, 20, 0.94);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+  background: rgba(var(--lp-bg-rgb, 13, 17, 20), var(--lp-bg-alpha, 0.94));
+  box-shadow: var(--lp-shadow, 0 16px 40px rgba(0, 0, 0, 0.5));
+  text-align: var(--lp-align, left);
   cursor: move;
   user-select: none;
   /* 只让标题栏接收鼠标，避免挡住下面的下拉列表/输入框 */
@@ -4042,7 +4040,7 @@ a.sep-link {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 6px;
-  color: var(--muted);
+  color: var(--lp-head-color, var(--muted));
   font-size: 10px;
   letter-spacing: 0.14em;
   pointer-events: auto;
@@ -4055,7 +4053,7 @@ a.sep-link {
   border: none;
   border-radius: 4px;
   background: transparent;
-  color: var(--muted);
+  color: var(--lp-head-color, var(--muted));
   font-size: 13px;
   line-height: 1;
   cursor: pointer;
@@ -4067,19 +4065,20 @@ a.sep-link {
 }
 
 .lyrics-preview-current {
-  font-size: 20px;
-  font-weight: 600;
+  font-size: var(--lp-current-size, 20px);
+  font-weight: var(--lp-weight, 600);
   line-height: 1.45;
-  color: var(--text);
+  color: var(--lp-current-color, var(--text));
   word-break: break-word;
 }
 
 .lyrics-preview-next {
+  display: var(--lp-next-display, block);
   min-height: 1.2em;
   margin-top: 4px;
-  font-size: 13px;
+  font-size: var(--lp-next-size, 13px);
   line-height: 1.45;
-  color: var(--muted);
+  color: var(--lp-next-color, var(--muted));
   word-break: break-word;
 }
 
@@ -4395,8 +4394,8 @@ a.sep-link {
 }
 
 .teq-band:focus-within {
-  border-color: rgba(34, 211, 238, 0.25);
-  background: rgba(34, 211, 238, 0.04);
+  border-color: rgba(var(--accent-rgb), 0.25);
+  background: rgba(var(--accent-rgb), 0.04);
 }
 
 .teq-index {
@@ -5731,7 +5730,7 @@ select:not([multiple]) {
 }
 
 select:not([multiple]):hover {
-  border-color: rgba(34, 211, 238, 0.32);
+  border-color: rgba(var(--accent-rgb), 0.32);
   background-color: #121a1f;
 }
 
@@ -5782,8 +5781,8 @@ select:not([multiple]):disabled {
   width: 28px;
   height: 28px;
   border-radius: 50%;
-  background: rgba(34, 211, 238, 0.16);
-  border: 1px solid rgba(34, 211, 238, 0.4);
+  background: rgba(var(--accent-rgb), 0.16);
+  border: 1px solid rgba(var(--accent-rgb), 0.4);
 }
 
 .tool-radial-item {
@@ -5818,6 +5817,6 @@ select:not([multiple]):disabled {
 
 .tool-radial-item.active {
   border-color: var(--accent-line);
-  background: rgba(34, 211, 238, 0.16);
+  background: rgba(var(--accent-rgb), 0.16);
   color: var(--accent);
 }
