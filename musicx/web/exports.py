@@ -202,7 +202,6 @@ def api_export():
     fmt = str(data.get("format") or "wav").lower()
     if fmt not in runtime.EXPORT_FORMATS:
         return runtime.json_error("不支持的导出格式")
-    spec = runtime.EXPORT_FORMATS[fmt]
 
     try:
         sample_rate = int(

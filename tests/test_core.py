@@ -1,5 +1,8 @@
 """Musicx 核心纯逻辑与渲染链的回归测试。
 
+全新克隆没有 data/musicx.db 素材时，会在临时目录生成 8 秒 WAV 夹具并登记，
+因此不依赖真实素材库。
+
 运行：.venv\\Scripts\\python.exe -m unittest discover -s tests -v
 """
 
@@ -16,6 +19,7 @@ import uuid
 from pathlib import Path
 
 import app as musicx
+from tests import fixtures
 
 
 class PureLogicTest(unittest.TestCase):
@@ -107,6 +111,11 @@ class DatabaseTest(unittest.TestCase):
             "SELECT * FROM tracks WHERE project_id = ?", (self.project["id"],)
         )
         self.asset = musicx.query_one("SELECT * FROM assets LIMIT 1")
+        if self.asset is None:
+            # 全新克隆没有素材库：登记自动生成的 WAV 夹具，渲染链用例照常可跑
+            self.asset = fixtures.insert_fixture_asset(
+                musicx.DB_PATH, self.project["id"]
+            )
 
     def tearDown(self):
         musicx.DB_PATH = self._original_db

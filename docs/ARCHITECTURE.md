@@ -56,6 +56,10 @@ Musicx 仍以 `app.py` 作为应用装配入口、`static/js/app.js` 作为工�
 - `timeline-math.js`：时间码、小节/拍、采样点、吸附和项目时长计算
 - `track-eq.js`：轨道 EQ 响应曲线、指针映射和浮动均衡器交互控制器
 - `mixer-panel.js`：混音轨筛选、推子面板生成、精确音量编辑、静音/独奏、电平表和重置交互
+- `theme.js`：主题色预设与派生变量、桌面歌词预览样式归一化、localStorage 持久化和启动时应用；同时被 `app.js`、`timeline.js`、`track-eq.js` 与 Setup/工具页引用
+- `appearance.js`：顶栏“外观”弹窗的 DOM 控制、实时预览和重置
+
+外观相关静态资源按职责拆分为 `theme.css`（默认主题变量，必须最先加载）、`theme-boot.js`（首屏在绘制前写入已保存的主题色，避免闪烁）、`appearance.css`（弹窗样式）和 `theme.js`（完整主题逻辑）。`app.js` 仍负责通知画布重绘；`timeline.js`、`track-eq.js` 与 `setup.js` 通过 `theme.js` 的 helper 或 `--accent*` 变量取色，不各自维护主题状态。桌面歌词预览的样式变量以 `--lp-*` 写在浮窗和弹窗预览元素上，位置与可见性仍由原有的 `musicx.lyricsPreview` 记忆。
 
 `app.js` 继续保留 DOM 事件绑定和尚未迁出的面板。新增面板应把数据转换与 HTML 生成放到独立模块，通过参数接收 `state`、DOM 节点和小型格式化函数，避免模块反向引用 `app.js` 全局变量。
 

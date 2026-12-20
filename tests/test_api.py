@@ -1,7 +1,8 @@
 """接口层回归测试：使用 Flask test_client 走真实路由。
 
 每个用例都在 data/musicx.db 的临时副本上运行，并自建项目，
-不会改动真实工程与素材文件。
+不会改动真实工程与素材文件。全新克隆没有历史素材时，会自动生成一段
+8 秒测试 WAV（见 tests/fixtures.py），不依赖 data/ 里的任何演示素材。
 
 运行：.venv\\Scripts\\python.exe -m unittest discover -s tests -v
 """
@@ -18,6 +19,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import app as musicx
+from tests import fixtures
+
+# 真实媒体处理用例（上传探测、视频取音轨）需要 ffmpeg + ffprobe；缺失时跳过
+FFMPEG_READY = fixtures.ffmpeg_available()
 
 
 class ApiCase(unittest.TestCase):
@@ -43,31 +48,38 @@ class ApiCase(unittest.TestCase):
         )
         self.track = self.tracks[0]
         source_asset = musicx.query_one("SELECT * FROM assets WHERE duration >= 6 LIMIT 1")
-        self.assertIsNotNone(source_asset, "测试库需要至少一个 6 秒以上的素材")
-        # 复制一份素材到测试项目，项目归属校验要求轨道与素材属于同一项目
-        asset_id = uuid.uuid4().hex
-        musicx.execute(
-            "INSERT INTO assets(id, project_id, filename, path, play_path, duration, "
-            "sample_rate, channels, bitrate, codec, size, stem_role, origin, created_at) "
-            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                asset_id,
-                self.project["id"],
-                source_asset["filename"],
-                source_asset["path"],
-                source_asset["play_path"],
-                source_asset["duration"],
-                source_asset["sample_rate"],
-                source_asset["channels"],
-                source_asset["bitrate"],
-                source_asset["codec"],
-                source_asset["size"],
-                source_asset["stem_role"],
-                source_asset["origin"],
-                source_asset["created_at"],
-            ),
-        )
-        self.asset = musicx.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+        if source_asset is None or not Path(source_asset["path"]).is_file():
+            # 全新克隆没有素材库（或登记的素材文件已不存在）：用自动生成的夹具兜底。
+            # 夹具直接登记到当前测试项目，其他用例仍可在空素材库上自给自足。
+            self.asset = fixtures.insert_fixture_asset(
+                musicx.DB_PATH, self.project["id"]
+            )
+        else:
+            # 复制一份素材到测试项目，项目归属校验要求轨道与素材属于同一项目
+            asset_id = uuid.uuid4().hex
+            musicx.execute(
+                "INSERT INTO assets(id, project_id, filename, path, play_path, duration, "
+                "sample_rate, channels, bitrate, codec, size, stem_role, origin, created_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    asset_id,
+                    self.project["id"],
+                    source_asset["filename"],
+                    source_asset["path"],
+                    source_asset["play_path"],
+                    source_asset["duration"],
+                    source_asset["sample_rate"],
+                    source_asset["channels"],
+                    source_asset["bitrate"],
+                    source_asset["codec"],
+                    source_asset["size"],
+                    source_asset["stem_role"],
+                    source_asset["origin"],
+                    source_asset["created_at"],
+                ),
+            )
+            self.asset = musicx.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+        self.assertIsNotNone(self.asset, "测试项目需要至少一个可用的素材")
         self.client = musicx.app.test_client()
         self.client.environ_base["HTTP_ORIGIN"] = "http://localhost"
 
@@ -487,6 +499,7 @@ class HistoryApiTest(ApiCase):
 
 
 class AssetApiTest(ApiCase):
+    @unittest.skipUnless(FFMPEG_READY, "需要 ffmpeg 与 ffprobe")
     def test_upload_registers_asset(self):
         import io
         import wave
@@ -772,8 +785,13 @@ class AssetHistoryTest(ApiCase):
         self.assertIn("音量", response.get_json()["error"])
 
 
+@unittest.skipUnless(FFMPEG_READY, "需要 ffmpeg 与 ffprobe")
 class VideoImportTest(ApiCase):
-    """视频容器导入：只留音轨，画面不进 data/。"""
+    """视频容器导入：只留音轨，画面不进 data/。
+
+    真实媒体处理需要 ffmpeg / ffprobe；生成测试视频还需要带 libx264 的构建。
+    本机 FFmpeg 缺少 libx264 时，单个视频用例会在 _make_video 里 skip。
+    """
 
     def setUp(self):
         super().setUp()
@@ -811,9 +829,13 @@ class VideoImportTest(ApiCase):
                 "-c:a", codec,
             ]
         args.append(str(target))
-        result = subprocess.run(args, capture_output=True)
+        try:
+            result = subprocess.run(args, capture_output=True)
+        except OSError as exc:
+            self.skipTest(f"无法调用 FFmpeg 生成测试视频：{exc}")
         if result.returncode != 0:
-            self.skipTest(f"本机 FFmpeg 无法生成测试视频：{result.stderr[-200:]}")
+            detail = (result.stderr or b"").decode("utf-8", "replace")[-200:]
+            self.skipTest(f"本机 FFmpeg 无法生成测试视频：{detail}")
         return target
 
     def test_mp4_upload_extracts_audio_track(self):

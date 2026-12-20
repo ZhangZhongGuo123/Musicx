@@ -98,7 +98,7 @@ def configure_environment(
     )
     while True:
         open_browser = (
-            input_fn(f"启动后自动打开浏览器？[Y/n]: ").strip().casefold()
+            input_fn("启动后自动打开浏览器？[Y/n]: ").strip().casefold()
             or browser_default
         )
         if open_browser in {"y", "yes", "n", "no"}:

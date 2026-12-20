@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -167,6 +169,26 @@ class BilibiliAuthTest(unittest.TestCase):
         self.assertIn("SESSDATA=sess%2C1", saved["cookie"])
         self.assertIn("bili_jct=jct", saved["cookie"])
         self.assertNotIn("foo=bar", saved["cookie"])
+
+    @unittest.skipUnless(os.name == "posix", "文件权限收紧仅在 POSIX 上生效")
+    def test_saved_auth_file_is_private(self):
+        # 已存在的宽权限文件也要被收紧，不能只在新建时设 0600
+        self.auth_path.write_text("{}", encoding="utf-8")
+        os.chmod(self.auth_path, 0o644)
+
+        bilibili.save_auth("SESSDATA=secret; bili_jct=tok", "测试用户")
+
+        self.assertEqual(stat.S_IMODE(self.auth_path.stat().st_mode), 0o600)
+        self.assertIn("SESSDATA=secret", self.auth_path.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.name == "posix", "文件权限收紧仅在 POSIX 上生效")
+    def test_cookie_file_is_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = bilibili.write_cookie_file(
+                "SESSDATA=abc; bili_jct=xyz; DedeUserID=42", Path(d)
+            )
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertIn("SESSDATA\tabc", path.read_text(encoding="utf-8"))
 
     def test_qr_poll_waiting_and_expired(self):
         with patch.object(bilibili, "_http_json", return_value={"data": {"code": 86101}}):

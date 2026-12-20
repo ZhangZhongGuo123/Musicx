@@ -9,25 +9,26 @@ import types
 
 def _patch_torchaudio_backend() -> None:
     """DeepFilterNet 0.5.x 仍导入 torchaudio.backend.common，2.x 已移除。"""
-    try:
-        import torchaudio
-
-        from torchaudio.backend.common import AudioMetaData  # noqa: F401
-        return
-    except Exception:  # noqa: BLE001
-        pass
+    import importlib
 
     import torchaudio
+
+    backend_common = "torchaudio.backend.common"
+    try:
+        if hasattr(importlib.import_module(backend_common), "AudioMetaData"):
+            return
+    except Exception:  # noqa: BLE001
+        pass
 
     class AudioMetaData:  # noqa: D101
         pass
 
     backend = types.ModuleType("torchaudio.backend")
-    common = types.ModuleType("torchaudio.backend.common")
+    common = types.ModuleType(backend_common)
     common.AudioMetaData = AudioMetaData
     backend.common = common
     sys.modules["torchaudio.backend"] = backend
-    sys.modules["torchaudio.backend.common"] = common
+    sys.modules[backend_common] = common
     torchaudio.backend = backend
 
 

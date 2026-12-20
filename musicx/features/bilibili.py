@@ -222,6 +222,22 @@ def _read_auth_json(path: Path) -> dict:
     return {}
 
 
+def _write_private_text(path: Path, text: str) -> None:
+    """写入含 Cookie 的文件：POSIX 下创建即 0600，并收紧已存在文件的权限。
+
+    Windows 没有等价的 0600 语义（ACL 由用户目录继承），这里只按默认权限写入，
+    不调用 chmod，避免误导或引入平台差异。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = 0o600 if os.name == "posix" else 0o666
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    if os.name == "posix":
+        # 文件已存在时 O_CREAT 的 mode 不会改权限，这里再收紧一次。
+        os.chmod(path, 0o600)
+
+
 def load_auth() -> tuple[dict, str]:
     """返回 (auth 数据, 来源)。来源为 musicx / yutto-gui / 空。"""
     own = auth_file()
@@ -240,10 +256,9 @@ def load_auth() -> tuple[dict, str]:
 
 def save_auth(cookie: str, uname: str = "") -> None:
     path = auth_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    _write_private_text(
+        path,
         json.dumps({"cookie": cookie, "uname": uname, "saved_at": time.time()}, ensure_ascii=False),
-        encoding="utf-8",
     )
     _AUTH_CACHE.update(at=time.time(), info=None)
 
@@ -251,10 +266,9 @@ def save_auth(cookie: str, uname: str = "") -> None:
 def logout() -> None:
     # 记一个 tombstone：即使外部下载器里还有 Cookie，也按“已退出”处理
     path = auth_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
+    _write_private_text(
+        path,
         json.dumps({"cookie": "", "logged_out": True, "saved_at": time.time()}),
-        encoding="utf-8",
     )
     _AUTH_CACHE.update(at=0.0, info=None)
 
@@ -403,7 +417,7 @@ def write_cookie_file(cookie: str, directory: Path) -> Path:
         if not name:
             continue
         rows.append(f".bilibili.com\tTRUE\t/\tTRUE\t0\t{name}\t{value}")
-    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    _write_private_text(path, "\n".join(rows) + "\n")
     return path
 
 

@@ -226,10 +226,11 @@ class ToolStatusTest(unittest.TestCase):
         )
         with patch.object(tool_status.shutil, "disk_usage", return_value=disk):
             environment = tool_status.setup_environment()
+        # 期望值按当前平台的分隔符构造：Windows 为 C:\app，POSIX 为 C:/app
         self.assertEqual(environment["paths"], {
-            "base": "C:\\app",
-            "data": "C:\\app\\data",
-            "export": "C:\\app\\export",
+            "base": str(Path("C:/app")),
+            "data": str(Path("C:/app/data")),
+            "export": str(Path("C:/app/export")),
         })
         self.assertEqual(environment["disk"], {"free": 1234, "total": 5678})
         self.assertIn("python", environment)

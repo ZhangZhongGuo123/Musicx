@@ -11,7 +11,11 @@ from tests.test_api import ApiCase
 
 class BilibiliApiTest(ApiCase):
     def test_from_url_accepts_share_text_and_normalizes(self):
-        with patch.object(musicx, "_start_feature_task") as start:
+        with (
+            patch.object(musicx, "_start_feature_task") as start,
+            # 这里验证的是链接规整与任务派发，不要求本机真的装了 yt-dlp
+            patch.object(musicx.downloader, "status", return_value={"available": True}),
+        ):
             start.return_value = {"task_id": "t1"}
             res = self.client.post(
                 "/api/assets/from-url",
@@ -30,7 +34,12 @@ class BilibiliApiTest(ApiCase):
             ("https://b23.tv/AbCd123", "https://b23.tv/AbCd123"),
             ("ep395211", "https://www.bilibili.com/bangumi/play/ep395211"),
         ):
-            with patch.object(musicx, "_start_feature_task") as start:
+            with (
+                patch.object(musicx, "_start_feature_task") as start,
+                patch.object(
+                    musicx.downloader, "status", return_value={"available": True}
+                ),
+            ):
                 start.return_value = {"task_id": "t"}
                 res = self.client.post("/api/assets/from-url", json={"url": raw})
             self.assertEqual(res.status_code, 200, res.get_json())
