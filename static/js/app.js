@@ -1351,6 +1351,12 @@ function renderInspector() {
   `;
 
   box.querySelectorAll("input[data-field]").forEach((input) => {
+    if (input.dataset.field === "gain") {
+      input.addEventListener("input", () => {
+        clip.gain = Number(input.value);
+        player.updateClipGain(clip.id, clip.gain);
+      });
+    }
     input.addEventListener("change", async () => {
       const field = input.dataset.field;
       const patch = {};
@@ -1362,10 +1368,18 @@ function renderInspector() {
       try {
         await api.patchClip(clip.id, patch);
         await syncProject({ preserveView: true });
+        if (field === "gain") {
+          const updatedClip = findClip(clip.id);
+          if (updatedClip) player.updateClipGain(clip.id, updatedClip.gain);
+        }
         setStatus("片段已更新");
       } catch (error) {
         setStatus(`更新失败：${error.message}`, "error");
         await syncProject({ preserveView: true });
+        if (field === "gain") {
+          const updatedClip = findClip(clip.id);
+          if (updatedClip) player.updateClipGain(clip.id, updatedClip.gain);
+        }
       }
     });
   });
@@ -1722,10 +1736,9 @@ async function runRackApply(clipId = rackSession.clipId, steps = rackSteps()) {
     return;
   }
   applyRackResult(outcome.result);
-  // 播放中应用效果：必须用新素材从当前位置重新起播，
-  // 否则旧声音会一直播到下次手动操作，听起来像"效果没生效"。
+  // 效果机架在后端离线渲染；完成后切换到新素材，并从当前播放位置续播。
   if (player.playing) {
-    await resumePlayback(state.playhead);
+    await resumePlayback(player.currentTime());
   }
   if (outcome.sameClip) {
     if (!steps.length) setStatus("已回退到原声", "ok");

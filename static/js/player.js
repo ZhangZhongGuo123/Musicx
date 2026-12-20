@@ -20,6 +20,7 @@ export class Player {
     this.maxBufferEntries = 256;
     this.maxBufferBytes = 768 * 1024 * 1024;
     this.nodes = [];
+    this.clipGains = new Map();
     this.trackGains = new Map();
     this.trackEq = new Map();
     this.meters = new Map();
@@ -296,7 +297,9 @@ export class Player {
       source.playbackRate.value = rate;
 
       const gainNode = ctx.createGain();
-      const base = clip.gain ?? 1;
+      const clipGain = ctx.createGain();
+      clipGain.gain.value = Math.max(0, clip.gain ?? 1);
+      this.clipGains.set(clip.id, clipGain);
       // 素材时间 → AudioContext 时间要除以 rate；playbackRate 只负责音高，
       // 单独设它不会让 offset / duration 的意思保持一致
       const when = clip.start > from ? now + (clip.start - from) / rate : now;
@@ -331,7 +334,7 @@ export class Player {
         }
         return factor;
       };
-      const valueAt = (time) => base * envelopeAt(time) * fadeFactor(time);
+      const valueAt = (time) => envelopeAt(time) * fadeFactor(time);
 
       const marks = new Set([0, length, elapsed]);
       envelope.forEach((point) => marks.add(Math.min(length, Math.max(0, point.t))));
@@ -348,7 +351,8 @@ export class Player {
       });
 
       source.connect(gainNode);
-      gainNode.connect(this.trackGains.get(track.id));
+      gainNode.connect(clipGain);
+      clipGain.connect(this.trackGains.get(track.id));
       // 第三个参数是"素材里要播多长"，按素材秒给；实际耗时由 playbackRate 决定
       source.start(when, offset, playLength);
       this.nodes.push(source);
@@ -448,6 +452,16 @@ export class Player {
         this.updateTrackEq(track.id, trackEqBands(track), 0.02);
       }
     }
+  }
+
+  updateClipGain(clipId, value, timeConstant = 0.012) {
+    const node = this.clipGains.get(clipId);
+    if (!node || !this.ctx) return;
+    const target = Math.max(0, Number(value) || 0);
+    const now = this.ctx.currentTime;
+    node.gain.cancelScheduledValues(now);
+    if (timeConstant <= 0) node.gain.setValueAtTime(target, now);
+    else node.gain.setTargetAtTime(target, now, timeConstant);
   }
 
   // 轨道 EQ 即时生效：拖动频段 / 输入数值时直接改现有 BiquadFilterNode 的参数，
@@ -565,6 +579,13 @@ export class Player {
         // 忽略
       }
     }
+    for (const gain of this.clipGains.values()) {
+      try {
+        gain.disconnect();
+      } catch (error) {
+        // 忽略
+      }
+    }
     for (const bands of this.trackEq.values()) {
       for (const stages of bands) {
         for (const filter of stages) {
@@ -608,6 +629,7 @@ export class Player {
     this.masterGain = null;
     this.masterAnalyser = null;
     this.trackGains.clear();
+    this.clipGains.clear();
     this.trackEq.clear();
     this.meters.clear();
     this.spectrumMeters.clear();

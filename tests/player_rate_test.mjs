@@ -134,6 +134,25 @@ for (const rate of [1, 2, 0.5]) {
   assert(source.playbackRate.value === rate, `rate=${rate}：playbackRate 已设置`);
 }
 
+// 片段音量与轨道音量在播放期间直接改现有增益节点
+{
+  const player = new Player();
+  const ctx = new FakeContext();
+  player.ctx = ctx;
+  player.buffers.set("a1", { duration: 60 });
+  const state = makeState(1);
+  await player.play(0, state);
+  const clipGain = player.clipGains.get("c1");
+  const trackGain = player.trackGains.get("t1");
+  player.updateClipGain("c1", 0.4);
+  assert(clipGain.gain.value === 0.4, "播放中调低片段增益立即应用");
+  state.tracks[0].volume = 0.6;
+  player.applyMix(state);
+  assert(trackGain.gain.value === 0.6, "播放中调节轨道音量立即应用");
+  player.stop();
+  assert(player.clipGains.size === 0, "停止时清理片段增益节点引用");
+}
+
 // 3) 播放头读数按倍率走：墙上 1 秒，2x 应前进 2 秒素材
 {
   const player = new Player();
