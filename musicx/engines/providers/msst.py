@@ -13,7 +13,6 @@ MSST 不是一个安装包，而是一个训练/推理仓库：模型是"ckpt + 
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 from pathlib import Path

@@ -98,7 +98,6 @@ class LyricDurationTest(unittest.TestCase):
         self.assertAlmostEqual(parsed["lines"][1]["duration"], 1.0)
 
     def test_duration_survives_lane_roundtrip(self):
-        lines = [{"time": 1.0, "text": "a", "duration": 2.5, "end": 3.5}]
         lanes = lyrics.parse_lyric_lanes(
             '[{"id": "l1", "name": "原文", "kind": "original", "offset_ms": 0, '
             '"lines": [{"time": 1.0, "text": "a", "duration": 2.5, "end": 3.5}]}]'

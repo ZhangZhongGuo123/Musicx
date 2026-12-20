@@ -14,8 +14,6 @@
 
 from __future__ import annotations
 
-import time
-
 from musicx.core import status_cache
 from musicx.engines import base
 

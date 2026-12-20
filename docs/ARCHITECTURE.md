@@ -56,18 +56,21 @@ Musicx 仍以 `app.py` 作为应用装配入口、`static/js/app.js` 作为工�
 - `timeline-math.js`：时间码、小节/拍、采样点、吸附和项目时长计算
 - `track-eq.js`：轨道 EQ 响应曲线、指针映射和浮动均衡器交互控制器
 - `mixer-panel.js`：混音轨筛选、推子面板生成、精确音量编辑、静音/独奏、电平表和重置交互
-- `theme.js`：主题色预设与派生变量、桌面歌词预览样式归一化、localStorage 持久化和启动时应用；同时被 `app.js`、`timeline.js`、`track-eq.js` 与 Setup/工具页引用
-- `appearance.js`：顶栏“外观”弹窗的 DOM 控制、实时预览和重置
+- `theme.js`：主题色预设与派生变量（含 `--accent-text` 可读文字色）、桌面歌词预览样式归一化、界面偏好、轨道色板、外观方案与导入导出、localStorage 持久化和启动时应用；同时被 `app.js`、`timeline.js`、`track-eq.js` 与 Setup/工具页引用
+- `appearance.js`：顶栏“外观”弹窗的 DOM 控制、实时预览、方案/导入导出、焦点陷阱与方向键；浮窗位置/锁定/歌词轨等运行时状态由 `app.js` 通过回调承接
 
-外观相关静态资源按职责拆分为 `theme.css`（默认主题变量，必须最先加载）、`theme-boot.js`（首屏在绘制前写入已保存的主题色，避免闪烁）、`appearance.css`（弹窗样式）和 `theme.js`（完整主题逻辑）。`app.js` 仍负责通知画布重绘；`timeline.js`、`track-eq.js` 与 `setup.js` 通过 `theme.js` 的 helper 或 `--accent*` 变量取色，不各自维护主题状态。桌面歌词预览的样式变量以 `--lp-*` 写在浮窗和弹窗预览元素上，位置与可见性仍由原有的 `musicx.lyricsPreview` 记忆。
+外观相关静态资源按职责拆分为 `theme.css`（默认主题变量，必须最先加载）、`theme-boot.js`（首屏在绘制前写入已保存的主题色派生变量含 `--accent-text` 与界面偏好，避免闪烁；与 `theme.js` 共用同一套可读文字色算法并有对照测试）、`appearance.css`（弹窗与歌词浮窗 v2 样式）、`ui-prefs.css`（紧凑密度、减少动效、901–1100 窄屏“更多”入口，最后加载）和 `theme.js`（完整主题逻辑）。`app.js` 仍负责通知画布重绘、浮窗拖动/位置/锁定/边界夹取、轨道配色跟随与快捷键；`timeline.js`、`track-eq.js` 与 `setup.js` 通过 `theme.js` 的 helper 或 `--accent*` 变量取色，不各自维护主题状态。桌面歌词预览的样式变量以 `--lp-*` 写在浮窗和弹窗预览元素上；位置、可见性、锁定与预览歌词轨继续由原有的 `musicx.lyricsPreview` 记忆（新增字段向后兼容旧数据）。主题化范围、存储键与边界见 [APPEARANCE.md](APPEARANCE.md)。
 
 `app.js` 继续保留 DOM 事件绑定和尚未迁出的面板。新增面板应把数据转换与 HTML 生成放到独立模块，通过参数接收 `state`、DOM 节点和小型格式化函数，避免模块反向引用 `app.js` 全局变量。
 
-项目切换和机架响应都必须保留代次保护：旧请求可以完成，但不能覆盖较新的项目或效果参数。轨道模型、轨道头、时间换算、EQ 模型与混音面板不反向依赖 `app.js`，由 `tests/frontend_modules_test.mjs` 直接测试。相关行为也集中在该文件中覆盖。
+项目切换和机架响应都必须保留代次保护：旧请求可以完成，但不能覆盖较新的项目或效果参数。轨道模型、轨道头、时间换算、EQ 模型与混音面板不反向依赖 `app.js`，由 `tests/frontend_modules_test.mjs` 直接测试。相关行为（含主题/外观纯逻辑）集中在该文件中覆盖；外观弹窗的浏览器级回归由 `tests/e2e/appearance_smoke.mjs` 覆盖。
 
 ## 验证
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
+node tests/e2e/appearance_smoke.mjs
 ```
+
+CI 还包含 ruff lint；E2E 通过 Node 24 内置 WebSocket/fetch 直连 headless Chrome，不引入 npm 依赖；完整任务见 `.github/workflows/ci.yml`。

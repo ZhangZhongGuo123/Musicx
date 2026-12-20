@@ -222,7 +222,7 @@ input {
 .tool-btn.active {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* ---------------- SVG 资源图标 ----------------
@@ -334,7 +334,7 @@ input {
 .play-btn.playing {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* 节拍 / 拍号 */
@@ -475,7 +475,7 @@ input {
 .icon-btn.active,
 .icon-btn.on {
   border-color: var(--accent-line);
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 
@@ -515,7 +515,7 @@ input {
 }
 
 .text-btn.active {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent-line);
 }
 
@@ -617,11 +617,11 @@ input {
 
 .tc-seg:hover {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .timecode .tc-seg {
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 600;
 }
 
@@ -981,7 +981,7 @@ main {
 .asset-ext.ext-wav,
 .asset-ext.ext-aiff,
 .asset-ext.ext-aif {
-  color: var(--accent-bright);
+  color: var(--accent-text);
   border-color: rgba(var(--accent-rgb), 0.3);
   background: rgba(var(--accent-rgb), 0.09);
 }
@@ -1110,7 +1110,7 @@ main {
 .asset-act:hover {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .asset-act.danger:hover {
@@ -1173,7 +1173,7 @@ main {
 .asset-stem-expand:hover {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .asset-caret {
@@ -1193,12 +1193,12 @@ main {
 
 .asset-expand.open,
 .asset-stem-expand.open {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .asset-tag.asset-group-tag {
   background: rgba(var(--accent-rgb), 0.12);
-  color: var(--accent-bright);
+  color: var(--accent-text);
 }
 
 .asset-stems {
@@ -1241,7 +1241,7 @@ main {
 
 .asset-stem.selected {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .asset-stem:active {
@@ -1326,7 +1326,7 @@ main {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--panel-2);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 10px;
 }
 
@@ -1621,7 +1621,7 @@ main {
 .th-eq.active {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .th-controls {
@@ -1647,7 +1647,7 @@ main {
 
 .th-btn.on {
   border-color: var(--accent-line);
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 
@@ -1674,7 +1674,7 @@ main {
 
 .th-vol-val:hover {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .th-meta {
@@ -1786,7 +1786,7 @@ main {
 
 .tab-collapse:hover {
   background: var(--panel-2);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .tab {
@@ -1808,7 +1808,7 @@ main {
 }
 
 .tab.active {
-  color: var(--accent);
+  color: var(--accent-text);
   background: transparent;
   border-bottom-color: var(--accent);
 }
@@ -1976,7 +1976,7 @@ main {
 }
 
 .rack-status[data-state="rendering"] {
-  color: var(--accent);
+  color: var(--accent-text);
   animation: rackPulse 1s ease-in-out infinite;
 }
 
@@ -2012,7 +2012,7 @@ main {
 .rack-icon.accent {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* 预设（收藏的效果链）——一行小药丸，不占地方 */
@@ -2044,7 +2044,7 @@ main {
 }
 
 .rack-preset-load:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .rack-preset-del {
@@ -2556,7 +2556,7 @@ main {
   margin-bottom: 10px;
   border-radius: 9px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sep-empty-mark .ui-icon {
@@ -2645,7 +2645,7 @@ main {
 .sep-clip-go {
   flex: none;
   font-size: 9.5px;
-  color: var(--accent);
+  color: var(--accent-text);
   opacity: 0.75;
 }
 
@@ -2725,7 +2725,7 @@ a.sep-link {
 }
 
 .sep-link:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sep-link:disabled {
@@ -2785,7 +2785,7 @@ a.sep-link {
 }
 
 .sep-engine.active .sep-engine-name {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sep-engine-desc,
@@ -2819,7 +2819,7 @@ a.sep-link {
 }
 
 .sep-mode.active .sep-mode-title {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sep-model-list {
@@ -2857,7 +2857,7 @@ a.sep-link {
 .sep-model-loading {
   flex: none;
   font-size: 9.5px;
-  color: var(--accent);
+  color: var(--accent-text);
   animation: rackPulse 1s ease-in-out infinite;
 }
 
@@ -2934,7 +2934,7 @@ a.sep-link {
 }
 
 .model-card.active .model-name {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .model-meta {
@@ -2959,7 +2959,7 @@ a.sep-link {
 }
 
 .model-badge.reuse {
-  color: var(--accent);
+  color: var(--accent-text);
   background: var(--accent-soft);
 }
 
@@ -3038,7 +3038,7 @@ a.sep-link {
 
 .seg-btn.active {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   box-shadow: inset 0 0 0 1px var(--accent-line);
 }
 
@@ -3086,7 +3086,7 @@ a.sep-link {
 
 .sep-task-state.is-running,
 .sep-task-state.is-queued {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sep-task-state.is-done {
@@ -3333,7 +3333,7 @@ a.sep-link {
 }
 
 .ai-model-dl:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .ai-note {
@@ -3627,7 +3627,7 @@ a.sep-link {
 .mixer-value.editable:hover,
 .remix-val.editable:hover {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .vol-pct {
@@ -3890,7 +3890,7 @@ a.sep-link {
 }
 
 .track-manage-row.child .tm-type {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 /* 原位编辑：只用内阴影提示，不改变任何尺寸/边距 */
@@ -3936,7 +3936,7 @@ a.sep-link {
 }
 
 .track-manage-row button:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .track-manage-row button.danger:hover {
@@ -4119,12 +4119,12 @@ a.sep-link {
 }
 
 .lyric-seek:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent-line);
 }
 
 .lyric-set:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: var(--accent-line);
 }
 
@@ -4442,7 +4442,7 @@ a.sep-link {
   border: 1px solid var(--border);
   border-radius: 5px;
   background: var(--panel-2);
-  color: var(--accent);
+  color: var(--accent-text);
   cursor: pointer;
 }
 
@@ -4520,7 +4520,7 @@ a.sep-link {
   width: 34px;
   flex: none;
   text-align: right;
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
@@ -4666,7 +4666,7 @@ a.sep-link {
 }
 
 .output-slot a {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: none;
 }
 
@@ -4707,7 +4707,7 @@ a.sep-link {
   border: 2px dashed var(--accent-line);
   border-radius: 8px;
   background: rgba(14, 17, 19, 0.82);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 13px;
   letter-spacing: 1px;
   pointer-events: none;
@@ -4849,7 +4849,7 @@ a.sep-link {
 }
 
 .export-done a {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: none;
 }
 
@@ -5249,7 +5249,7 @@ a.sep-link {
   border: 1px solid var(--accent-line);
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 10.5px;
   cursor: pointer;
 }
@@ -5321,7 +5321,7 @@ a.sep-link {
 .th-collapse:hover {
   border-color: var(--accent-line);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .th-caret {
   width: 0;
@@ -5346,7 +5346,7 @@ a.sep-link {
   padding: 0 4px;
   border-radius: 999px;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   font-family: ui-monospace, Consolas, monospace;
   font-size: 8.5px;
   line-height: 15px;
@@ -5415,7 +5415,7 @@ a.sep-link {
 }
 #app.hide-left .library-rail:hover {
   background: var(--panel-2);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .library-rail-icon {
   display: inline-flex;
@@ -5456,7 +5456,7 @@ a.sep-link {
 }
 #app.hide-right .inspector-rail:hover {
   background: var(--panel-2);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 .inspector-rail-icon {
   display: inline-flex;
@@ -5513,7 +5513,7 @@ a.sep-link {
 }
 
 .link-hint.is-bili {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .link-hint.error {
@@ -5641,7 +5641,7 @@ a.sep-link {
   margin-top: 4px;
   font-size: 11px;
   letter-spacing: 0.04em;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .tempo-sig-field {
@@ -5671,7 +5671,7 @@ a.sep-link {
   display: flex;
   align-items: baseline;
   gap: 4px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .tempo-bpm b {
@@ -5818,5 +5818,5 @@ select:not([multiple]):disabled {
 .tool-radial-item.active {
   border-color: var(--accent-line);
   background: rgba(var(--accent-rgb), 0.16);
-  color: var(--accent);
+  color: var(--accent-text);
 }

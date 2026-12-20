@@ -38,7 +38,7 @@ Musicx 跑在自己的电脑上：网页只是操作界面，工程与素材存�
 - **AI 能力（可选）**：人声/伴奏与多轨分离、再平衡、AI 降噪、参考母带、歌词识别——按本机装了哪些引擎决定。
 - **歌词工作流**：多轨歌词（原文/翻译/音译），可导入 LRC、SRT、TXT、明文 KRC/QRC 与平台 JSON 歌词；每句都有开始时间、时长和结束时间，可导出或嵌入成品。
 - **混音与导出**：每轨最多 8 段的实时、非破坏性 EQ，支持高/低通、搁架、峰值、陷波和带通；轨道音量推子、静音/独奏、实时电平表、片段音量包络；导出 WAV、FLAC、MP3、M4A、OGG，可选嵌入歌词。
-- **外观**：顶栏“外观”入口提供 9 种主题色预设与自定义 `#RRGGBB`，以及桌面歌词预览浮窗的 5 种样式预设和字号、对齐、配色、背景不透明度等自定义；改动即时生效，设置只保存在本机浏览器。
+- **外观**：顶栏“外观”入口提供 9 种主题色预设与自定义 `#RRGGBB`；桌面歌词预览浮窗的 5 种样式预设、字号/宽度/配色/对齐/标题栏/位置/锁定/预览歌词轨等自定义；6 个一键方案与“我的方案”、导入导出；界面密度、减少动效与轨道配色跟随主题。改动即时生效，设置只保存在本机浏览器。
 - **本地数据**：工程索引存在 SQLite，素材和缓存都在本地磁盘。
 
 ## 快速开始
@@ -103,21 +103,34 @@ py -3.10 -m venv .venv
 
 ## 外观与歌词预览样式
 
-顶栏主行右侧、**工具与模型** 左侧的“外观”文字按钮（`#btnAppearance`）会打开“外观”弹窗。改动即时生效，设置只保存在本机浏览器（localStorage），不会写进 `data/`；换浏览器或清除站点数据后需要重新设置。
+顶栏主行右侧、**工具与模型** 左侧的“外观”文字按钮（`#btnAppearance`，快捷键 `Ctrl+,`）会打开“外观”弹窗；901–1100px 窄桌面下它收进顶栏“更多”菜单。改动即时生效，设置只保存在本机浏览器（localStorage），不会写进 `data/`；换浏览器或清除站点数据后需要重新设置。完整行为、存储结构与主题化范围见 [docs/APPEARANCE.md](docs/APPEARANCE.md)。
 
 ### 主题色
 
-- 内置 9 个预设：青蓝（默认）、蔚蓝、星紫、樱粉、玫红、落日橙、琥珀、薄荷、月白；也可以用取色器或直接输入 `#RRGGBB` 自定义。
-- 主题色会覆盖界面强调色，以及播放头、选区、循环区、EQ 曲线、频谱/分析图、启动动画和 Setup/工具页等元素；轨道自身的配色仍是独立的轨道头调色板，不会跟着主题变。
-- 自定义色建议选较亮的颜色：过深的颜色作文字强调时对比度会偏低，弹窗会给出提示；主按钮文字会自动选用深墨或白色，保证按钮本身可读。
+- 内置 9 个预设：青蓝（默认）、蔚蓝、星紫、樱粉、玫红、落日橙、琥珀、薄荷、月白；也可以用取色器或直接输入 `#RRGGBB` / `#RGB` 自定义。
+- 主题色会覆盖界面强调色，以及播放头、选区、循环区、EQ 曲线、频谱/分析图、启动动画和 Setup/工具页等元素；轨道自身的配色仍是独立的轨道头调色板（可用下面的“轨道配色跟随主题色”统一）。
+- 自定义的深色会自动把“文字强调色”提亮到与深色面板对比度 ≥ 4.5:1（按钮填充仍用你选的原色，按钮文字自动选深墨/白色），弹窗会提示“文字强调已自动提亮”；预设色本身保持原样。
 - 当前主题保存在 `musicx.theme`。
 
 ### 桌面歌词预览样式
 
-- 5 个预设：经典、极简、霓虹、高对比、墨纸；也可单独调整当前句/下一句字号、对齐（左/中/右）、当前句跟随主题色、当前句/下一句/背景颜色、背景不透明度、加粗当前句和显示下一句。
+- 5 个预设：经典、极简、霓虹、高对比、墨纸；也可单独调整当前句/下一句字号、**浮窗宽度（220–560px）**、对齐（左/中/右）、当前句跟随主题色、当前句/下一句/背景颜色、背景不透明度、加粗当前句、显示下一句、**显示标题栏**。
 - 弹窗内用与桌面浮窗相同的样式变量实时预览；点“在桌面预览中查看”可关闭面板，直接在浮窗里看效果。
-- “墨纸”等浅色底叠在深色界面上时，为保证标题和下一句可读，背景不透明度最低为 94%（深色底仍可低到 20%）。
-- 浮窗位置仍按住标题栏拖动，单独记忆（`musicx.lyricsPreview` 不变）；样式保存在 `musicx.lyricsPreviewStyle`。
+- **位置与锁定**：底部居中 / 左下 / 右下 / 顶部居中 / 居中快捷定位；“锁定位置”后不能拖动；隐藏标题栏后整个浮窗可拖动。字号/宽度/窗口变化会自动把浮窗夹回视口。位置、锁定与“预览歌词轨”（跟随当前轨 / 原文 / 翻译 / 音译 / 自定义轨）保存在 `musicx.lyricsPreview`（兼容旧数据）。
+- **内容与动效**：标题显示 `歌词预览 · 项目名 · 轨名`；当前/下一句切换带淡入位移动画；`减少动效` 或系统 `prefers-reduced-motion` 下关闭。
+- “墨纸”等浅色底叠在深色界面上时，为保证标题和下一句可读，背景不透明度最低为 94%（深色底仍可低到 20%）；当前句/下一句与背景对比度不足时会提示。
+- 样式保存在 `musicx.lyricsPreviewStyle`。
+
+### 方案与界面
+
+- **内置方案**：星夜霓虹、暖纸、经典工作室、极简黑白、高对比、薄荷清晨；一键应用主题色 + 歌词预览预设，不动界面密度/轨道配色。
+- **我的方案**：保存当前主题色、完整歌词样式、密度/减少动效与轨道跟随开关（最多 12 个，可应用/删除）；**导出/导入** `musicx-appearance.json`。
+- **界面密度**：舒适 / 紧凑（只压缩顶栏、按钮、侧栏、检查器等界面元素，不改轨道高度与画布）。
+- **减少动效**：关闭 CSS 动画/过渡；未设置过时跟随系统偏好。
+- **轨道配色跟随主题色**：开启后按当前主题色派生 6 色轨道调色板并写入轨道；只更新默认色或上次自动上色的轨道，自己改过颜色的轨道保持不变（同步前读取服务端颜色，页面外/其他标签页改过的自定义色也不会被覆盖）；切主题自动更新，关闭后保留当前颜色。深色自定义主题色作轨道首色时会自动用可读提亮版。
+- “全部恢复默认”重置主题色/歌词样式/密度/动效/轨道跟随，“我的方案”保留。
+- 相关存储键：`musicx.uiPrefs`（密度/动效）、`musicx.trackTheme`（轨道跟随）、`musicx.appearanceSchemes`（我的方案）。
+- 窄屏边界：901–1100px 顶栏入口收进“更多”，1024–1100 实测可完整放下；901–1000 以及 1101–约 1270 在**最长项目名**下顶栏仍可能需要横向滚动（常规项目名更宽松）；1272 起及 1280/1600 可完整放下。紧凑密度不改轨道高度/画布，已拖动保存的侧栏宽度优先于紧凑默认值。
 
 ## 编辑技巧
 
@@ -136,6 +149,9 @@ py -3.10 -m venv .venv
 | `Ctrl+C` / `X` / `V` / `D` | 复制 / 剪切 / 粘贴 / 原地复制 |
 | `Ctrl+A` | 全选 |
 | `Ctrl+G` | 打开“跳到时间” |
+| `Ctrl+,` | 打开外观设置 |
+| `Ctrl+Shift+L` | 显示 / 隐藏桌面歌词预览浮窗 |
+| `Esc` | 关闭当前弹窗（外观弹窗关闭后焦点回到“外观”按钮） |
 | `←` / `→`（选中歌词时） | 微调 0.05 秒，按住 `Shift` 为 0.5 秒 |
 | `Alt+↑` / `Alt+↓`（选中歌词时） | 换到上/下一条歌词轨 |
 | `Enter`（选中歌词时） | 跳到这句歌词 |
@@ -189,7 +205,7 @@ py -3.10 -m venv .venv
 - **设为播放头**：点 ⏱ 把这句的开始时间设成当前播放头位置。
 - **跳到这句**：点 ▶ 把播放头移到这句。
 
-桌面歌词预览浮窗（顶栏“预览”按钮）的字号、配色、对齐等样式在顶栏“外观”里调整，见[外观与歌词预览样式](#外观与歌词预览样式)；浮窗位置仍按住标题栏拖动并单独记忆。
+桌面歌词预览浮窗（顶栏“预览”按钮或 `Ctrl+Shift+L`）的字号、宽度、配色、对齐、标题栏、位置、锁定与预览歌词轨都在顶栏“外观”里调整，见[外观与歌词预览样式](#外观与歌词预览样式)；浮窗可按住标题栏拖动（隐藏标题栏后整窗可拖），位置单独记忆。
 
 ### 导出
 
@@ -293,26 +309,43 @@ Windows 防火墙弹提示时，只允许在可信的**专用网络**放行；�
 - **可选工具缺失会自动跳过**：需要 `ffmpeg` / `ffprobe` 的媒体处理用例（上传探测、视频取音轨、采样点流式读写）在缺少工具时跳过；生成测试视频还需要带 `libx264` 的 FFmpeg，本机 FFmpeg 没有该编码器时只跳过对应视频用例。链接导入用例不要求已安装 `yt-dlp`（测试会模拟工具状态，只校验缺少时的报错路径），纯解析与参数测试照常运行。
 - 当前 Windows 本机实测：Python 258 项，254 通过、4 跳过（2 个视频用例因本机 FFmpeg 无 `libx264`，2 个 Cookie 文件权限用例只在 POSIX 上运行）。
 
-前端模块和播放器的 Node 测试需要 Node 18+：
+前端模块和播放器的 Node 测试需要 Node 18+（CI 使用 Node 24；浏览器 E2E 依赖 Node 24 内置的 WebSocket）：
 
 ```powershell
 node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
 ```
 
-当前实测 **63 项全部通过**（本机用 Node v24 运行；CI 使用 Node 20）：35 项为既有模块/播放器测试，28 项为本次主题色与桌面歌词预览样式新增覆盖（含 `theme-boot.js` 首屏变量与对比度判定的一致性测试）。
+当前实测 **80 项全部通过**（本机 Node v24）：35 项为既有模块/播放器测试，45 项为主题色与桌面歌词预览/外观 v2 覆盖（v2 新增 17 项：可读文字色 `readableAccentText`、轨道调色板、UI 偏好、方案与导入导出校验、`theme-boot.js` 首屏变量/偏好一致性、`initTheme` 浏览器式环境等）。
+
+### 浏览器 E2E 与 lint
+
+外观弹窗、歌词浮窗与 1280/1024 窄屏布局由零 npm 依赖的 CDP 冒烟脚本覆盖（Node 24 + Python + Chrome；不引入 Playwright/Puppeteer）：
+
+```powershell
+# Chrome 自动探测，也可用 CHROME_PATH 指定；PYTHON 指向已装依赖的 Python
+node tests/e2e/appearance_smoke.mjs
+```
+
+- 脚本自动启动临时服务（临时 DB + 已完成 Setup 的默认项目，不触碰真实 `data/`）并驱动 headless Chrome；覆盖主题色与深色自定义文字的对比度、歌词样式/宽度/标题栏/位置/锁定/拖动/预览歌词轨、方案保存/应用/删除/导入/导出、重置、密度/减少动效、轨道配色跟随（含外部 PATCH 的自定义色保留）、快捷键、Esc/焦点、1280 与 1024 布局及“更多”菜单、控制台/网络错误。
+- 当前实测：**14 组、431 项断言全部通过**（Node 24.21 / Chrome 159 / 临时 Python 3.12，约 80 秒）。
+- lint 用 ruff（dev-only，CI 安装 `ruff==0.17.8`；仅 E9 + F 规则，`app.py` 的兼容重导出一律 per-file-ignore）：`ruff check .`。本机无法联网安装 ruff 时用仓库自带 `pyflakes 4.1` + `compileall` 做等价检查，最终以 CI 实跑为准。
 
 ### 持续集成
 
-`.github/workflows/ci.yml` 在 `ubuntu-latest` 上跑两路任务：
+`.github/workflows/ci.yml` 在 `ubuntu-latest` 上跑四路任务：
 
 - **Python 3.11 / 3.12**：安装 `ffmpeg` 与 `requirements.txt` 依赖后执行完整 `unittest`。ubuntu 上会执行 POSIX 文件权限断言；apt 安装的 FFmpeg 通常带 `libx264`，若某个 runner 的 FFmpeg 不含该编码器，对应视频用例会自动跳过，不会让流水线失败。
-- **Node 20**：执行 `node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs`（当前 63 项）。
+- **Node 24（前端单测）**：执行 `node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs`（当前 80 项）。
+- **E2E（headless Chrome / CDP）**：安装 Python 依赖后运行 `node tests/e2e/appearance_smoke.mjs`（strict，`MUSICX_E2E_ALLOW_PARTIAL=0`），Chrome/Chromium 由 runner 镜像提供并自动探测；失败即流水线失败。
+- **Lint（ruff）**：安装 `ruff==0.17.8` 后执行 `ruff check .`。
 
-2026-12-20 首次推送后的 Actions 实跑（[run 50639277521](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50639277521)，提交 `fc9ee86`）：Python 3.11、Python 3.12 与 Node 20 三个 job 全部通过。CI 的具体用例计数以 Actions 日志为准。
+Actions 版本升级到 `actions/checkout@v7`、`actions/setup-python@v7`、`actions/setup-node@v7`（均运行在 Node 24 runtime），消除了 Node 20 弃用警告；未引入任何第三方浏览器 action 或 npm 依赖。
+
+2026-12-20 首次推送后的 Actions 实跑（[run 50639277521](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50639277521)，提交 `fc9ee86`）：当时 Python 3.11、Python 3.12 与 Node 20 三个 job 全部通过。本轮外观 v2 的四路 CI（Python 3.11/3.12、Node 24、E2E、Lint）在推送后由 Actions 自动执行，结果以仓库 Actions 页面与对应提交记录为准。CI 的具体用例计数以 Actions 日志为准。
 
 需要无交互启动时可运行 `.\.venv\Scripts\python.exe -m musicx.launcher --non-interactive`；可通过 `MUSICX_HOST`、`MUSICX_PORT` 和 `MUSICX_NO_BROWSER=1` 配置访问范围、端口与浏览器行为。
 
-路由、前端状态和异步控制器的模块边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；本次测试夹具、跳过策略与 CI 的说明见 [docs/REVIEW-FIXES.md](docs/REVIEW-FIXES.md)。
+路由、前端状态和异步控制器的模块边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；测试夹具、跳过策略与首轮 CI 说明见 [docs/REVIEW-FIXES.md](docs/REVIEW-FIXES.md)；外观存储键、主题化范围与窄屏边界见 [docs/APPEARANCE.md](docs/APPEARANCE.md)；2026-12-18 审计遗留项状态见 [docs/AUDIT-2026-12-18.md](docs/AUDIT-2026-12-18.md)。
 
 ## 常见问题
 
@@ -344,7 +377,7 @@ node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
 
 ### 外观设置保存在哪里
 
-外观设置保存在当前浏览器的 localStorage（`musicx.theme`、`musicx.lyricsPreviewStyle`），不会写入 `data/`。换浏览器、换设备或清除站点数据后需要重新选择；桌面歌词浮窗的位置另存于 `musicx.lyricsPreview`。
+外观设置保存在当前浏览器的 localStorage：`musicx.theme`（主题色）、`musicx.lyricsPreviewStyle`（歌词样式）、`musicx.lyricsPreview`（浮窗位置/可见性/锁定/预览歌词轨）、`musicx.uiPrefs`（密度/减少动效）、`musicx.trackTheme`（轨道跟随）、`musicx.appearanceSchemes`（我的方案），不会写入 `data/`。换浏览器、换设备或清除站点数据后需要重新选择；“全部恢复默认”不会删除“我的方案”。
 
 ## 许可证
 

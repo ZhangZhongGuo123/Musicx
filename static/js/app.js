@@ -43,7 +43,14 @@ import {
 import { TaskRunner } from "./task-runner.js";
 import { Timeline, RULER_H, TRACK_H, LYRIC_LANE_H, MAX_TIMELINE_WIDTH, locatorTimesOf } from "./timeline.js";
 import { createTimelineMath, MIN_CLIP } from "./timeline-math.js";
-import { accentColor, accentRgba } from "./theme.js";
+import {
+  accentColor,
+  accentRgba,
+  loadTrackTheme,
+  readableAccentText,
+  saveTrackTheme,
+  themeTrackPalette,
+} from "./theme.js";
 import { createTrackEqController } from "./track-eq.js";
 import * as trackModel from "./track-model.js";
 import { renderTrackHeadersContent } from "./track-panel.js";
@@ -1063,6 +1070,13 @@ function applyProject(data, options = {}) {
   updateTimecode();
   updatePlayButton();
   draw();
+
+  // 工程/项目切换后，如果开启了“轨道配色跟随主题”，把自动色轨道同步到当前主题
+  if (loadTrackTheme().enabled && state.tracks.length) {
+    setTimeout(() => {
+      syncTrackTheme().catch(() => {});
+    }, 0);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -5761,9 +5775,10 @@ const TOOL_CURSORS = {
   audition: svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M1.5 6.5h3.5L11 2v16l-6-4.5H1.5z" fill="#ffffff" stroke="#0e1113" stroke-width="1" stroke-linejoin="round"/><path d="M13.4 6.3a5.2 5.2 0 010 7.4" stroke="#ffffff" stroke-width="1.6" fill="none" stroke-linecap="round"/><path d="M15.7 3.9a8.6 8.6 0 010 12.2" stroke="#ffffff" stroke-width="1.4" fill="none" stroke-linecap="round"/></svg>`, 3, 10, "pointer"),
 };
 
-// 缩放光标里的“+”跟随主题色，换主题后需要重新生成 SVG
+// 缩放光标里的“+”跟随主题色（深色自定义色自动用可读版本），换主题后需要重新生成 SVG
 function zoomCursor() {
-  return svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="#e6edf3" stroke-width="1.8"/><path d="M13 13l5 5" stroke="#e6edf3" stroke-width="2"/><path d="M6 8.5h5M8.5 6v5" stroke="${accentColor()}" stroke-width="1.6"/></svg>`, 8, 8, "zoom-in");
+  const stroke = readableAccentText(accentColor());
+  return svgCursor(`<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><circle cx="8.5" cy="8.5" r="5.5" fill="none" stroke="#e6edf3" stroke-width="1.8"/><path d="M13 13l5 5" stroke="#e6edf3" stroke-width="2"/><path d="M6 8.5h5M8.5 6v5" stroke="${stroke}" stroke-width="1.6"/></svg>`, 8, 8, "zoom-in");
 }
 
 function toolCursor() {
@@ -7028,6 +7043,138 @@ async function setTrackColor(track, color) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 轨道配色跟随主题：只更新“默认色 / 上次自动上色”的轨道，自定义颜色保持不变。
+// 调色板由当前主题色派生（themeTrackPalette），记在 musicx.trackTheme 里，
+// 下次换主题时据此识别哪些轨道仍是自动色。
+// ---------------------------------------------------------------------------
+
+const CLASSIC_TRACK_PALETTE = TRACK_COLORS.map((color) => String(color).toLowerCase());
+
+function refreshTrackColorViews() {
+  renderTrackHeaders();
+  draw();
+  const mixerBox = $("mixer");
+  if (mixerBox && !mixerBox.classList.contains("hidden")) renderMixer();
+}
+
+let trackThemeSyncBusy = false;
+let trackThemeSyncPending = false;
+let trackThemePendingAnnounce = false;
+
+async function syncTrackTheme({ announce = false } = {}) {
+  // 防止主题快速切换/工程加载时并发叠加 PATCH，也避免失败回滚触发递归。
+  // 正在同步时若又来了新的主题切换，结束后补跑一次，避免停在旧主题的色板。
+  if (trackThemeSyncBusy) {
+    trackThemeSyncPending = true;
+    trackThemePendingAnnounce = trackThemePendingAnnounce || announce;
+    return [];
+  }
+  const prefs = loadTrackTheme();
+  if (!prefs.enabled) return [];
+  trackThemeSyncBusy = true;
+  const changes = [];
+  try {
+    const palette = themeTrackPalette(accentColor());
+    const managed = new Set([
+      ...CLASSIC_TRACK_PALETTE,
+      ...prefs.palette.map((color) => String(color).toLowerCase()),
+    ]);
+    // 先取服务端当前轨道颜色：页面外/其他标签页 PATCH 过的自定义色不能被本地旧 state 覆盖。
+    // 读不到服务端状态时宁可本次不更新，也不拿可能过期的本地 state 去覆盖自定义色。
+    let serverTracks = null;
+    try {
+      const snapshot = await api.getProject();
+      if (snapshot && Array.isArray(snapshot.tracks)) {
+        // 轨道 id 是服务端生成的字符串/UUID，不能转 Number（否则 Map 查不到）
+        serverTracks = new Map(snapshot.tracks.map((track) => [String(track.id), track]));
+      }
+    } catch (error) {
+      serverTracks = null;
+    }
+    if (!serverTracks) {
+      setStatus("轨道配色跟随主题失败：无法读取当前轨道，请稍后重试", "error");
+      return [];
+    }
+    // 读取期间用户可能已取消跟随：此时不应用任何颜色，也不写回 enabled:true
+    if (!loadTrackTheme().enabled) return [];
+    let localUpdated = false;
+    state.tracks.forEach((track, index) => {
+      const serverTrack = serverTracks.get(String(track.id)) || null;
+      const serverColor = serverTrack ? String(serverTrack.color || "").toLowerCase() : null;
+      if (serverTrack && serverColor !== String(track.color || "").toLowerCase()) {
+        // 以服务端颜色为准修正本地显示；下面也据此判断是否属于“自动色”
+        track.color = serverTrack.color || "";
+        localUpdated = true;
+      }
+      const current = serverTrack ? serverColor : String(track.color || "").toLowerCase();
+      if (!current || managed.has(current)) {
+        const next = palette[index % palette.length];
+        if (current !== next) changes.push({ track, color: next, previous: current });
+      }
+    });
+    if (!changes.length) {
+      if (localUpdated) refreshTrackColorViews();
+      if (loadTrackTheme().enabled) saveTrackTheme({ enabled: true, palette });
+      return [];
+    }
+    // 先乐观更新本地状态，再逐个 PATCH；失败时恢复本地颜色，不重新触发工程加载
+    changes.forEach(({ track, color }) => {
+      track.color = color;
+    });
+    refreshTrackColorViews();
+    await Promise.all(changes.map(({ track, color }) => api.patchTrack(track.id, { color })));
+    // PATCH 期间用户取消了“跟随”：不要把 storage 写回 enabled:true，回滚本地颜色并保留取消状态
+    if (!loadTrackTheme().enabled) {
+      changes.forEach(({ track, previous }) => {
+        track.color = previous;
+      });
+      refreshTrackColorViews();
+      return [];
+    }
+    // 全部 PATCH 成功且仍处于开启状态后才记录新色板；失败时保留旧色板以便下次重试
+    saveTrackTheme({ enabled: true, palette });
+    if (announce) setStatus(`已按当前主题色更新 ${changes.length} 条轨道`);
+    return changes;
+  } catch (error) {
+    changes.forEach(({ track, previous }) => {
+      track.color = previous;
+    });
+    refreshTrackColorViews();
+    setStatus(`轨道配色跟随主题失败：${error.message}`, "error");
+    return [];
+  } finally {
+    trackThemeSyncBusy = false;
+    if (trackThemeSyncPending) {
+      const pendingAnnounce = trackThemePendingAnnounce;
+      trackThemeSyncPending = false;
+      trackThemePendingAnnounce = false;
+      setTimeout(() => {
+        syncTrackTheme({ announce: pendingAnnounce }).catch(() => {});
+      }, 0);
+    }
+  }
+}
+
+async function setTrackThemeEnabled(enabled) {
+  const prefs = loadTrackTheme();
+  const next = Boolean(enabled);
+  const wasEnabled = prefs.enabled;
+  saveTrackTheme({ enabled: next, palette: prefs.palette });
+  if (next) {
+    // 已开启且已有色板时不重复同步（主题切换/导入由 onThemeChange 处理）；首次开启或缺色板则补同步
+    if (!wasEnabled || !prefs.palette.length) {
+      await syncTrackTheme({ announce: !wasEnabled });
+    }
+  } else {
+    // 取消时丢弃排队中的补跑；飞行中的 sync 会在写回前重读 enabled 并放弃
+    trackThemeSyncPending = false;
+    trackThemePendingAnnounce = false;
+    // 本来就没开启时（恢复默认/导入 false）只写回状态，不提示“已停止跟随”
+    if (wasEnabled) setStatus("已停止轨道配色跟随主题（当前颜色保留）");
+  }
+}
+
 // 轨道管理菜单：时间线空白处与轨道头右键共用
 function trackContextItems(track, index) {
   const descendantCount = trackDescendantCount(track.id);
@@ -7665,7 +7812,7 @@ if (libraryRail) {
 // 右侧面板（检查器 / 混音等）折叠：和素材库一样收成一条竖边栏
 const RIGHT_PANEL_HIDDEN_KEY = "musicx.rightPanelHidden";
 
-function setInspectorVisible(visible) {
+function setInspectorVisible(visible, { persist = true } = {}) {
   const appEl = $("app");
   if (!appEl) return;
   appEl.classList.toggle("hide-right", !visible);
@@ -7674,10 +7821,12 @@ function setInspectorVisible(visible) {
     toggle.classList.toggle("active", visible);
     toggle.title = visible ? "收起右侧面板" : "展开右侧面板";
   }
-  try {
-    localStorage.setItem(RIGHT_PANEL_HIDDEN_KEY, visible ? "0" : "1");
-  } catch (error) {
-    // 隐私模式下忽略存储失败
+  if (persist) {
+    try {
+      localStorage.setItem(RIGHT_PANEL_HIDDEN_KEY, visible ? "0" : "1");
+    } catch (error) {
+      // 隐私模式下忽略存储失败
+    }
   }
   if (!visible) {
     stopMixerMeters();
@@ -7694,22 +7843,50 @@ function setInspectorVisible(visible) {
 
 (function initRightPanelCollapse() {
   let hidden = false;
+  let userTouched = false;
   try {
-    hidden = localStorage.getItem(RIGHT_PANEL_HIDDEN_KEY) === "1";
+    const saved = localStorage.getItem(RIGHT_PANEL_HIDDEN_KEY);
+    // 只认明确保存过的 "0"/"1"；非法旧值不应被当成用户已手动设置
+    hidden = saved === "1";
+    userTouched = saved === "0" || saved === "1";
   } catch (error) {
     hidden = false;
+    userTouched = false;
   }
+  // 901–1100px 窄桌面：未显式设置过面板偏好时默认收起检查器，把空间让给时间线；
+  // 用户一旦手动展开/收起，就以用户选择为准，不再自动切换。
+  const isNarrowDesktop = () => window.matchMedia("(max-width: 1100px) and (min-width: 901px)").matches;
+  if (!userTouched && isNarrowDesktop()) hidden = true;
   const toggle = $("btnToggleInspector");
   if (toggle) {
     toggle.addEventListener("click", () => {
+      userTouched = true;
       setInspectorVisible($("app").classList.contains("hide-right"));
     });
   }
   const rail = $("inspectorRail");
-  if (rail) rail.addEventListener("click", () => setInspectorVisible(true));
+  if (rail) {
+    rail.addEventListener("click", () => {
+      userTouched = true;
+      setInspectorVisible(true);
+    });
+  }
   const collapse = $("btnInspectorCollapse");
-  if (collapse) collapse.addEventListener("click", () => setInspectorVisible(false));
-  setInspectorVisible(!hidden);
+  if (collapse) {
+    collapse.addEventListener("click", () => {
+      userTouched = true;
+      setInspectorVisible(false);
+    });
+  }
+  setInspectorVisible(!hidden, { persist: false });
+  window.addEventListener("resize", () => {
+    if (userTouched) return;
+    const narrow = isNarrowDesktop();
+    const appEl = $("app");
+    if (appEl && appEl.classList.contains("hide-right") !== narrow) {
+      setInspectorVisible(!narrow, { persist: false });
+    }
+  });
 })();
 
 // 素材面板宽度：默认展开，可拖动右边缘调整，可收起
@@ -8891,8 +9068,10 @@ async function renameLyricLane(index) {
 // ---------------------------------------------------------------------------
 
 const LYRICS_PREVIEW_KEY = "musicx.lyricsPreview";
+const LYRICS_PREVIEW_LANE_KINDS = ["active", "original", "translation", "transliteration", "custom"];
 let lyricsPreviewDrag = null;
 let lyricsPreviewRendered = { title: null, current: null, next: null };
+let lyricsPreviewLaneKind = "active";
 
 function lyricLineTime(lane, line) {
   const globalOffset = Number((state.lyrics && state.lyrics.offset_ms) || 0) / 1000;
@@ -8903,7 +9082,21 @@ function lyricLineTime(lane, line) {
 function lyricsPreviewLane() {
   const lanes = (state.lyrics && state.lyrics.lanes) || [];
   if (!lanes.length) return null;
+  // “预览歌词轨”：active 跟随当前激活轨；否则找第一条对应类型，没有就回退当前轨
+  if (lyricsPreviewLaneKind && lyricsPreviewLaneKind !== "active") {
+    const matched = lanes.find((lane) => lane && lane.kind === lyricsPreviewLaneKind);
+    if (matched) return matched;
+  }
   return lanes[clamp(state.activeLyricLane, 0, lanes.length - 1)] || lanes[0];
+}
+
+function setLyricsPreviewText(element, text) {
+  if (!element || element.textContent === text) return;
+  element.textContent = text;
+  element.classList.remove("lp-swap");
+  // 强制重排以重启动画；“减少动效”由 ui-prefs.css 统一关闭
+  void element.offsetWidth;
+  element.classList.add("lp-swap");
 }
 
 function updateLyricsPreview() {
@@ -8914,7 +9107,8 @@ function updateLyricsPreview() {
   const nextEl = $("lyricsPreviewNext");
   if (!currentEl || !nextEl) return;
   const lane = lyricsPreviewLane();
-  const title = `歌词预览${lane && lane.name ? ` · ${lane.name}` : ""}`;
+  const projectName = state.project && state.project.name ? String(state.project.name).trim() : "";
+  const title = `歌词预览${projectName ? ` · ${projectName}` : ""}${lane && lane.name ? ` · ${lane.name}` : ""}`;
   if (title !== lyricsPreviewRendered.title) {
     if (titleEl) titleEl.textContent = title;
     lyricsPreviewRendered.title = title;
@@ -8937,11 +9131,11 @@ function updateLyricsPreview() {
   const currentText = current ? (String(current.text || "").trim() || "♪") : "♪";
   const nextText = next ? String(next.text || "").trim() : "";
   if (currentText !== lyricsPreviewRendered.current) {
-    currentEl.textContent = currentText;
+    setLyricsPreviewText(currentEl, currentText);
     lyricsPreviewRendered.current = currentText;
   }
   if (nextText !== lyricsPreviewRendered.next) {
-    nextEl.textContent = nextText;
+    setLyricsPreviewText(nextEl, nextText);
     lyricsPreviewRendered.next = nextText;
   }
 }
@@ -8954,9 +9148,30 @@ function saveLyricsPreviewState() {
       x: parseFloat(box.style.left),
       y: parseFloat(box.style.top),
       visible: !box.classList.contains("hidden"),
+      locked: box.dataset.locked === "true",
+      laneKind: lyricsPreviewLaneKind,
     }));
   } catch (error) {
     // 隐私模式下忽略存储失败
+  }
+}
+
+// 字号/宽度/标题栏/窗口尺寸变化后把浮窗收回视口，避免跑出屏幕
+function clampLyricsPreviewPosition() {
+  const box = $("lyricsPreview");
+  if (!box || box.classList.contains("hidden")) return;
+  if (!box.style.left || !box.style.top) return;
+  const x0 = parseFloat(box.style.left);
+  const y0 = parseFloat(box.style.top);
+  if (!Number.isFinite(x0) || !Number.isFinite(y0)) return;
+  const width = box.offsetWidth || box.getBoundingClientRect().width || 0;
+  const height = box.offsetHeight || box.getBoundingClientRect().height || 0;
+  const x = clamp(x0, 8, Math.max(8, window.innerWidth - width - 8));
+  const y = clamp(y0, 8, Math.max(8, window.innerHeight - height - 8));
+  if (Math.round(x) !== Math.round(x0) || Math.round(y) !== Math.round(y0)) {
+    box.style.left = `${Math.round(x)}px`;
+    box.style.top = `${Math.round(y)}px`;
+    saveLyricsPreviewState();
   }
 }
 
@@ -8974,15 +9189,80 @@ function setLyricsPreviewVisible(visible) {
     }
     lyricsPreviewRendered = { title: null, current: null, next: null };
     updateLyricsPreview();
+    clampLyricsPreviewPosition();
   }
+  saveLyricsPreviewState();
+}
+
+function setLyricsPreviewLocked(locked) {
+  const box = $("lyricsPreview");
+  if (!box) return;
+  box.dataset.locked = locked ? "true" : "false";
+  if (locked && lyricsPreviewDrag) {
+    lyricsPreviewDrag = null;
+    box.classList.remove("dragging");
+  }
+  saveLyricsPreviewState();
+}
+
+function setLyricsPreviewLaneKind(kind) {
+  const box = $("lyricsPreview");
+  lyricsPreviewLaneKind = LYRICS_PREVIEW_LANE_KINDS.includes(kind) ? kind : "active";
+  if (box) box.dataset.laneKind = lyricsPreviewLaneKind;
+  lyricsPreviewRendered = { title: null, current: null, next: null };
+  updateLyricsPreview();
+  saveLyricsPreviewState();
+}
+
+// 位置快捷定位：底部居中 / 左下 / 右下 / 顶部居中 / 居中；同时把浮窗显示出来
+function moveLyricsPreviewTo(position) {
+  const box = $("lyricsPreview");
+  if (!box) return;
+  if (box.classList.contains("hidden")) {
+    box.classList.remove("hidden");
+    lyricsPreviewRendered = { title: null, current: null, next: null };
+    updateLyricsPreview();
+  }
+  const rect = box.getBoundingClientRect();
+  const width = rect.width || box.offsetWidth || 360;
+  const height = rect.height || box.offsetHeight || 80;
+  const gap = 12;
+  const bottomY = window.innerHeight - height - 72;
+  const topY = 96;
+  let x = (window.innerWidth - width) / 2;
+  let y = bottomY;
+  switch (position) {
+    case "bottom-left":
+      x = gap;
+      y = bottomY;
+      break;
+    case "bottom-right":
+      x = window.innerWidth - width - gap;
+      y = bottomY;
+      break;
+    case "top-center":
+      x = (window.innerWidth - width) / 2;
+      y = topY;
+      break;
+    case "center":
+      x = (window.innerWidth - width) / 2;
+      y = (window.innerHeight - height) / 2;
+      break;
+    case "bottom-center":
+    default:
+      x = (window.innerWidth - width) / 2;
+      y = bottomY;
+      break;
+  }
+  box.style.left = `${Math.round(clamp(x, 8, Math.max(8, window.innerWidth - width - 8)))}px`;
+  box.style.top = `${Math.round(clamp(y, 8, Math.max(8, window.innerHeight - height - 8)))}px`;
   saveLyricsPreviewState();
 }
 
 (function initLyricsPreview() {
   const box = $("lyricsPreview");
-  const handle = $("lyricsPreviewHandle");
   const close = $("btnLyricsPreviewClose");
-  if (!box || !handle) return;
+  if (!box) return;
   let saved = null;
   try {
     saved = JSON.parse(localStorage.getItem(LYRICS_PREVIEW_KEY) || "null");
@@ -8993,20 +9273,28 @@ function setLyricsPreviewVisible(visible) {
     box.style.left = `${saved.x}px`;
     box.style.top = `${saved.y}px`;
   }
+  box.dataset.locked = saved && saved.locked ? "true" : "false";
+  lyricsPreviewLaneKind = saved && LYRICS_PREVIEW_LANE_KINDS.includes(saved.laneKind)
+    ? saved.laneKind
+    : "active";
+  box.dataset.laneKind = lyricsPreviewLaneKind;
   const clampPosition = (x, y) => ({
     x: clamp(x, 8, Math.max(8, window.innerWidth - box.offsetWidth - 8)),
     y: clamp(y, 8, Math.max(8, window.innerHeight - box.offsetHeight - 8)),
   });
-  // 和 EQ 面板一致：按住标题栏拖动
-  handle.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || event.target.closest("button")) return;
+  // 拖动：普通样式按住标题栏；隐藏标题栏（.lp-headless）后整个浮窗都能拖。
+  // 监听挂在浮窗根节点上，两种模式共用一套逻辑；按钮与锁定时不触发。
+  box.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    if (event.target.closest("button")) return;
+    if (box.dataset.locked === "true") return;
     event.preventDefault();
     const rect = box.getBoundingClientRect();
     lyricsPreviewDrag = { dx: event.clientX - rect.left, dy: event.clientY - rect.top };
-    handle.setPointerCapture(event.pointerId);
+    box.setPointerCapture(event.pointerId);
     box.classList.add("dragging");
   });
-  handle.addEventListener("pointermove", (event) => {
+  box.addEventListener("pointermove", (event) => {
     if (!lyricsPreviewDrag) return;
     const point = clampPosition(
       event.clientX - lyricsPreviewDrag.dx,
@@ -9020,14 +9308,14 @@ function setLyricsPreviewVisible(visible) {
     lyricsPreviewDrag = null;
     box.classList.remove("dragging");
     try {
-      handle.releasePointerCapture(event.pointerId);
+      box.releasePointerCapture(event.pointerId);
     } catch (error) {
       // 指针可能已经释放
     }
     saveLyricsPreviewState();
   };
-  handle.addEventListener("pointerup", endDrag);
-  handle.addEventListener("pointercancel", endDrag);
+  box.addEventListener("pointerup", endDrag);
+  box.addEventListener("pointercancel", endDrag);
   // 兜底：指针在窗口外释放时也要结束拖动，避免指针状态卡住影响下拉框
   window.addEventListener("pointerup", () => {
     if (!lyricsPreviewDrag) return;
@@ -9035,6 +9323,7 @@ function setLyricsPreviewVisible(visible) {
     box.classList.remove("dragging");
     saveLyricsPreviewState();
   });
+  window.addEventListener("resize", () => clampLyricsPreviewPosition());
   if (close) close.addEventListener("click", () => setLyricsPreviewVisible(false));
   if (saved && saved.visible) setLyricsPreviewVisible(true);
 })();
@@ -9100,10 +9389,45 @@ const appearanceController = createAppearanceController({
       trackEqController.draw();
     }
     if (state.tool === "zoom") canvas.style.cursor = toolCursor();
+    // 已开启“轨道配色跟随主题”时，换主题同步更新自动上色的轨道
+    if (loadTrackTheme().enabled) syncTrackTheme().catch(() => {});
   },
   onShowLyricsPreview: () => setLyricsPreviewVisible(true),
+  onPreviewLayout: () => clampLyricsPreviewPosition(),
+  onPreviewPosition: (position) => moveLyricsPreviewTo(position),
+  onPreviewLock: (locked) => setLyricsPreviewLocked(locked),
+  onPreviewLane: (kind) => setLyricsPreviewLaneKind(kind),
+  onUiPrefsChange: () => {
+    // 紧凑模式改变了顶栏/侧栏尺寸，重新测量时间线与画布；减少动效本身不触发重排
+    requestAnimationFrame(() => {
+      timeline.resize();
+      timeline.layout();
+      draw();
+      if (trackEqController && typeof trackEqController.draw === "function") {
+        trackEqController.draw();
+      }
+      clampLyricsPreviewPosition();
+    });
+  },
+  onTrackThemeToggle: (enabled) => {
+    setTrackThemeEnabled(enabled).catch(() => {});
+  },
 });
 $("btnAppearance").addEventListener("click", () => appearanceController.open());
+
+// 窄屏“更多”菜单（901–1100px）：把外观、工具与模型、导出收进同一个菜单
+const moreButton = $("btnMore");
+if (moreButton) {
+  moreButton.addEventListener("click", (event) => {
+    event.stopPropagation();
+    const rect = event.currentTarget.getBoundingClientRect();
+    showContextMenu(rect.left, rect.bottom + 4, [
+      { label: "外观设置…", action: () => appearanceController.open() },
+      { label: "工具与模型", action: () => window.open("/tools", "_blank", "noopener") },
+      { label: "导出音频缩混…", action: openExportDialog },
+    ]);
+  });
+}
 
 function openTrackEq(trackId) {
   return trackEqController.open(trackId);
@@ -9772,6 +10096,19 @@ $("btnRedo").addEventListener("click", redoEdit);
 // 键盘快捷键
 // ---------------------------------------------------------------------------
 
+// Esc 统一关闭普通弹窗：外观与输入弹窗各自处理（它们会 preventDefault），
+// 这里负责导出/项目/歌词/轨道/链接/登录等既有弹窗；带输入框的弹窗若自身已处理则跳过。
+window.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || event.defaultPrevented) return;
+  const modals = [...document.querySelectorAll(".modal:not(.hidden)")].filter(
+    (modal) => modal.id !== "appearanceDialog" && modal.id !== "promptDialog",
+  );
+  const top = modals[modals.length - 1];
+  if (!top) return;
+  event.preventDefault();
+  top.classList.add("hidden");
+});
+
 window.addEventListener("keydown", (event) => {
   if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) {
     return;
@@ -9846,6 +10183,18 @@ window.addEventListener("keydown", (event) => {
   }
   if (event.ctrlKey || event.metaKey) {
     const combo = event.key.toLowerCase();
+    // Ctrl+, 打开外观设置；Ctrl+Shift+L 切换桌面歌词浮窗
+    if (combo === ",") {
+      event.preventDefault();
+      appearanceController.open();
+      return;
+    }
+    if (event.shiftKey && combo === "l") {
+      event.preventDefault();
+      const previewBox = $("lyricsPreview");
+      if (previewBox) setLyricsPreviewVisible(previewBox.classList.contains("hidden"));
+      return;
+    }
     if (combo === "z") {
       event.preventDefault();
       if (event.shiftKey) redoEdit();

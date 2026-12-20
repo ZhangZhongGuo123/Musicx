@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/static/css/app.css">
   <link rel="stylesheet" href="/static/css/boot.css">
   <link rel="stylesheet" href="/static/css/appearance.css">
+  <link rel="stylesheet" href="/static/css/ui-prefs.css">
   <script src="/static/js/theme-boot.js"></script>
 </head>
 <body>
@@ -91,9 +92,10 @@
           <button id="btnUndo" class="icon-btn" title="撤销（Ctrl+Z）"><i class="ui-icon icon-undo"></i></button>
           <button id="btnRedo" class="icon-btn" title="重做（Ctrl+Shift+Z）"><i class="ui-icon icon-redo"></i></button>
         </div>
-        <button id="btnAppearance" class="text-btn appearance-entry" title="外观：主题色与桌面歌词预览样式" aria-label="打开外观设置" aria-haspopup="dialog" aria-expanded="false">外观</button>
+        <button id="btnAppearance" class="text-btn appearance-entry" title="外观：主题色与桌面歌词预览样式（Ctrl+,）" aria-label="打开外观设置" aria-haspopup="dialog" aria-expanded="false">外观</button>
         <button id="btnTools" class="primary" title="工具与模型：安装运行环境、下载模型、管理模型目录">工具与模型</button>
         <button id="btnExport" class="primary" title="导出音频缩混（可选格式与歌词）"><i class="ui-icon icon-save"></i>导出</button>
+        <button id="btnMore" class="icon-btn" title="更多：外观、工具与模型、导出" aria-label="更多操作" aria-haspopup="menu"><i class="ui-icon icon-more"></i></button>
       </div>
 
       <div class="tb-tools">
@@ -126,7 +128,7 @@
             <span class="glyph">词</span>
             <i class="ui-icon icon-pencil text-btn-badge"></i>
           </button>
-          <button id="btnLyricsWindow" class="text-btn glyph-btn" title="桌面歌词预览" aria-label="显示桌面歌词预览">预览</button>
+          <button id="btnLyricsWindow" class="text-btn glyph-btn" title="桌面歌词预览（Ctrl+Shift+L）" aria-label="显示或隐藏桌面歌词预览">预览</button>
           <button id="btnAddTrack" class="icon-btn" title="添加音频轨 / 歌词轨，或管理轨道"><i class="ui-icon icon-track-add"></i></button>
           <button id="btnDelete" class="icon-btn danger" title="删除选中的片段与歌词（Delete）"><i class="ui-icon icon-trash"></i></button>
         </div>
@@ -593,7 +595,7 @@
         <section class="appearance-section">
           <div class="appearance-head">
             <h4>桌面歌词预览</h4>
-            <span class="appearance-hint">浮窗的样式、字号与配色；改动会即时应用，位置仍可按住标题栏拖动</span>
+            <span class="appearance-hint">浮窗的样式、字号、配色与位置；改动会即时应用，隐藏标题栏后整个浮窗都可拖动</span>
           </div>
           <div id="lpPresets" class="lp-presets" role="group" aria-label="歌词预览样式预设"></div>
           <div class="lp-demo-wrap">
@@ -603,6 +605,7 @@
               <div class="lyrics-preview-next" id="lpDemoNext">能否听清 那仰望的人</div>
             </div>
             <span class="lp-demo-caption">实时预览（与桌面浮窗使用同一套样式）</span>
+            <span id="lpReadabilityHint" class="appearance-hint lp-warning hidden" role="status" aria-live="polite"></span>
           </div>
           <div class="lp-controls">
             <div class="lp-control">
@@ -614,6 +617,11 @@
               <span class="lp-control-label">下一句字号</span>
               <input id="lpNextSize" type="range" min="10" max="28" step="1" aria-label="下一句字号">
               <span class="lp-control-val" id="lpNextSizeVal">13px</span>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">浮窗宽度</span>
+              <input id="lpWidth" type="range" min="220" max="560" step="10" aria-label="浮窗宽度">
+              <span class="lp-control-val" id="lpWidthVal">360px</span>
             </div>
             <div class="lp-control">
               <span class="lp-control-label">背景不透明度</span>
@@ -652,7 +660,37 @@
               <div class="lp-toggles">
                 <label class="lp-check-inline"><input id="lpBold" type="checkbox" checked> 加粗当前句</label>
                 <label class="lp-check-inline"><input id="lpShowNext" type="checkbox" checked> 显示下一句</label>
+                <label class="lp-check-inline"><input id="lpShowTitle" type="checkbox" checked> 显示标题栏</label>
               </div>
+            </div>
+          </div>
+          <div class="lp-behavior">
+            <div class="lp-control lp-behavior-wide">
+              <span class="lp-control-label">浮窗位置</span>
+              <div class="lp-align-group lp-position-group" id="lpPositionGroup" role="group" aria-label="浮窗位置快捷定位">
+                <button type="button" class="chip" data-lp-position="bottom-center">底部居中</button>
+                <button type="button" class="chip" data-lp-position="bottom-left">左下</button>
+                <button type="button" class="chip" data-lp-position="bottom-right">右下</button>
+                <button type="button" class="chip" data-lp-position="top-center">顶部居中</button>
+                <button type="button" class="chip" data-lp-position="center">居中</button>
+              </div>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">浮窗状态</span>
+              <div class="lp-toggles">
+                <label class="lp-check-inline" title="锁定后不能在页面里拖动浮窗"><input id="lpLock" type="checkbox"> 锁定位置</label>
+                <span class="appearance-hint">位置/锁定在浮窗显示时生效</span>
+              </div>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">预览歌词轨</span>
+              <select id="lpLaneKind" class="lp-select" aria-label="预览歌词轨">
+                <option value="active">跟随当前歌词轨</option>
+                <option value="original">原文</option>
+                <option value="translation">翻译</option>
+                <option value="transliteration">音译</option>
+                <option value="custom">自定义轨</option>
+              </select>
             </div>
           </div>
           <div class="appearance-actions">
@@ -660,10 +698,53 @@
             <button id="btnLyricsStyleReset" class="chip" type="button">恢复默认歌词样式</button>
           </div>
         </section>
+
+        <section class="appearance-section">
+          <div class="appearance-head">
+            <h4>方案与界面</h4>
+            <span class="appearance-hint">一键组合主题色与歌词预览；我的方案、密度与轨道配色都只保存在本机浏览器</span>
+          </div>
+          <div class="appearance-subhead">
+            <span>内置方案</span>
+            <span class="appearance-hint">只改主题色与歌词预览，不动界面密度和轨道配色</span>
+          </div>
+          <div id="schemeList" class="scheme-list" role="group" aria-label="内置外观方案"></div>
+          <div class="appearance-subhead">
+            <span>我的方案</span>
+            <span class="appearance-hint">最多 12 个</span>
+          </div>
+          <div id="savedSchemes" class="scheme-list scheme-list-saved" aria-label="已保存的外观方案"></div>
+          <div class="scheme-save-row">
+            <input id="schemeNameInput" class="theme-hex scheme-name" type="text" maxlength="24" spellcheck="false" autocomplete="off" placeholder="方案名称（如：我的夜间模式）" aria-label="方案名称">
+            <button id="btnSchemeSave" class="chip" type="button">保存当前为方案</button>
+            <button id="btnAppearanceExport" class="chip" type="button" title="把当前外观导出为 JSON 文件">导出外观</button>
+            <button id="btnAppearanceImport" class="chip" type="button" title="从 JSON 文件导入外观">导入外观</button>
+            <input id="appearanceImportFile" type="file" accept="application/json,.json" hidden>
+          </div>
+          <span id="appearanceSchemeHint" class="appearance-hint" role="status" aria-live="polite"></span>
+          <div class="lp-controls appearance-prefs">
+            <div class="lp-control">
+              <span class="lp-control-label">界面密度</span>
+              <div class="lp-align-group" id="uiDensityGroup" role="group" aria-label="界面密度">
+                <button type="button" class="chip" data-density="comfortable" aria-pressed="false">舒适</button>
+                <button type="button" class="chip" data-density="compact" aria-pressed="false">紧凑</button>
+              </div>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">动效</span>
+              <label class="lp-check-inline"><input id="uiReduceMotion" type="checkbox"> 减少动效</label>
+            </div>
+            <div class="lp-control">
+              <span class="lp-control-label">轨道配色</span>
+              <label class="lp-check-inline"><input id="trackFollow" type="checkbox"> 跟随主题色</label>
+            </div>
+          </div>
+          <p class="appearance-hint appearance-note">“轨道配色跟随主题色”只更新默认色或上次自动上色的轨道；自己改过颜色的轨道保持不变。界面密度只压缩顶栏、侧栏与按钮等界面元素，不改轨道高度和画布。</p>
+        </section>
       </div>
       <div class="modal-foot appearance-foot">
-        <span class="appearance-foot-hint">设置只保存在本机浏览器</span>
-        <button id="btnAppearanceReset" class="chip" type="button">全部恢复默认</button>
+        <span class="appearance-foot-hint">设置只保存在本机浏览器；改动即时生效</span>
+        <button id="btnAppearanceReset" class="chip" type="button" title="重置主题色、歌词样式、界面密度与轨道配色；“我的方案”保留">全部恢复默认</button>
         <button id="btnAppearanceDone" class="primary" type="button">完成</button>
       </div>
     </div>

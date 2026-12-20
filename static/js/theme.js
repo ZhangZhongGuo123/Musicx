@@ -6,6 +6,10 @@
 
 export const THEME_STORAGE_KEY = "musicx.theme";
 export const LYRICS_PREVIEW_STYLE_KEY = "musicx.lyricsPreviewStyle";
+export const UI_PREFS_STORAGE_KEY = "musicx.uiPrefs";
+export const TRACK_THEME_STORAGE_KEY = "musicx.trackTheme";
+export const APPEARANCE_SCHEMES_STORAGE_KEY = "musicx.appearanceSchemes";
+export const APPEARANCE_EXPORT_VERSION = 1;
 export const DEFAULT_ACCENT = "#22d3ee";
 export const DEFAULT_LYRICS_PRESET = "classic";
 
@@ -13,6 +17,8 @@ export const DEFAULT_LYRICS_PRESET = "classic";
 const UI_TEXT = "#e6edf3";
 const UI_MUTED = "#8b98a5";
 const UI_DARK_BG = "#0d1114";
+// 深色界面的主面板底色（app.css --panel），用于判断强调色作为文字时的可读性
+export const PANEL_BACKGROUND = "#14181b";
 // 强调色上的文字颜色候选：深墨或白色，取对比度更高者
 const INK_DARK = "#07171a";
 const INK_LIGHT = "#ffffff";
@@ -46,12 +52,14 @@ export const LYRICS_PREVIEW_PRESETS = [
       nextColor: "auto",
       background: UI_DARK_BG,
       opacity: 0.94,
+      width: 360,
+      showTitle: true,
     },
   },
   {
     id: "minimal",
     name: "极简",
-    description: "半透明、小字号、只显示当前句",
+    description: "半透明、小字号、只显示当前句；隐藏标题栏后整个浮窗可拖动",
     style: {
       currentSize: 18,
       nextSize: 12,
@@ -62,6 +70,8 @@ export const LYRICS_PREVIEW_PRESETS = [
       nextColor: "auto",
       background: UI_DARK_BG,
       opacity: 0.72,
+      width: 320,
+      showTitle: false,
     },
   },
   {
@@ -78,6 +88,8 @@ export const LYRICS_PREVIEW_PRESETS = [
       nextColor: "auto",
       background: "#070b0e",
       opacity: 0.92,
+      width: 420,
+      showTitle: true,
     },
   },
   {
@@ -94,6 +106,8 @@ export const LYRICS_PREVIEW_PRESETS = [
       nextColor: "#d7dee6",
       background: "#000000",
       opacity: 0.96,
+      width: 420,
+      showTitle: true,
     },
   },
   {
@@ -110,6 +124,8 @@ export const LYRICS_PREVIEW_PRESETS = [
       nextColor: "#6b6259",
       background: "#f5efe6",
       opacity: 0.97,
+      width: 380,
+      showTitle: true,
     },
   },
 ];
@@ -120,6 +136,7 @@ export const LYRICS_PREVIEW_LIMITS = {
   currentSize: { min: 14, max: 40, step: 1, fallback: 20 },
   nextSize: { min: 10, max: 28, step: 1, fallback: 13 },
   opacity: { min: 0.2, max: 1, step: 0.01, fallback: 0.94 },
+  width: { min: 220, max: 560, step: 10, fallback: 360 },
 };
 
 // 浅色背景（如“墨纸”）叠在深色应用上时，过低不透明度会让标题/下一句失去对比度；
@@ -138,7 +155,70 @@ export const DEFAULT_LYRICS_PREVIEW_STYLE = Object.freeze({
   nextColor: "auto",
   background: UI_DARK_BG,
   opacity: 0.94,
+  width: 360,
+  showTitle: true,
 });
+
+// 界面偏好：密度（只压缩顶栏/侧栏等 chrome，不动画布几何）与减少动效
+export const UI_DENSITIES = ["comfortable", "compact"];
+export const DEFAULT_UI_PREFS = Object.freeze({
+  density: "comfortable",
+  reduceMotion: false,
+});
+
+// 轨道色跟随主题：记录开关与上一次自动应用的调色板，只更新仍属于
+// “默认色 / 上次自动色”的轨道，用户自定义颜色不会被覆盖。
+export const DEFAULT_TRACK_THEME = Object.freeze({
+  enabled: false,
+  palette: [],
+});
+export const MAX_SAVED_SCHEMES = 12;
+
+// 一键外观方案：主题色 + 歌词预览预设（内置方案不动界面密度与轨道配色）
+export const APPEARANCE_SCHEMES = [
+  {
+    id: "midnight",
+    name: "星夜霓虹",
+    description: "星紫主题 + 霓虹歌词浮窗",
+    accent: "#a78bfa",
+    lyricsPreset: "neon",
+  },
+  {
+    id: "warm-paper",
+    name: "暖纸",
+    description: "落日橙主题 + 墨纸歌词浮窗",
+    accent: "#fb923c",
+    lyricsPreset: "paper",
+  },
+  {
+    id: "studio",
+    name: "经典工作室",
+    description: "青蓝主题 + 经典歌词浮窗",
+    accent: "#22d3ee",
+    lyricsPreset: "classic",
+  },
+  {
+    id: "mono",
+    name: "极简黑白",
+    description: "月白主题 + 极简歌词浮窗",
+    accent: "#cbd5e1",
+    lyricsPreset: "minimal",
+  },
+  {
+    id: "high-contrast",
+    name: "高对比",
+    description: "琥珀主题 + 高对比歌词浮窗",
+    accent: "#fbbf24",
+    lyricsPreset: "contrast",
+  },
+  {
+    id: "mint",
+    name: "薄荷清晨",
+    description: "薄荷主题 + 经典歌词浮窗",
+    accent: "#34d399",
+    lyricsPreset: "classic",
+  },
+];
 
 // ---------------------------------------------------------------------------
 // 颜色工具
@@ -233,6 +313,19 @@ export function isLightBackground(hex) {
   return relativeLuminance(hex) > 0.45;
 }
 
+// 强调色作为“文字颜色”时的可读版本：预设本身已足够亮；自定义的深色会在
+// 深色面板上自动向白色混合，直到与 --panel 的对比度达到 minContrast。
+export function readableAccentText(hex, background = PANEL_BACKGROUND, minContrast = 4.5) {
+  const normalized = normalizeHex(hex, DEFAULT_ACCENT);
+  const surface = normalizeHex(background, PANEL_BACKGROUND);
+  if (contrastRatio(normalized, surface) >= minContrast) return normalized;
+  for (let step = 1; step <= 10; step += 1) {
+    const candidate = mixHex(normalized, "#ffffff", step * 0.08);
+    if (contrastRatio(candidate, surface) >= minContrast) return candidate;
+  }
+  return "#ffffff";
+}
+
 // ---------------------------------------------------------------------------
 // 主题色
 // ---------------------------------------------------------------------------
@@ -249,6 +342,7 @@ export function themeFromAccent(accent) {
   const bright = mixHex(hex, "#ffffff", 0.35);
   const hover = mixHex(hex, "#ffffff", 0.18);
   const ink = contrastInk(hex);
+  const text = readableAccentText(hex);
   const preset = presetForAccent(hex);
   const soft = `rgba(${rgbCss}, 0.12)`;
   const line = `rgba(${rgbCss}, 0.45)`;
@@ -258,6 +352,7 @@ export function themeFromAccent(accent) {
     "--accent-bright": bright,
     "--accent-hover": hover,
     "--accent-ink": ink,
+    "--accent-text": text,
     "--accent-soft": soft,
     "--accent-line": line,
   };
@@ -270,6 +365,7 @@ export function themeFromAccent(accent) {
     bright,
     hover,
     ink,
+    text,
     soft,
     line,
     vars,
@@ -318,6 +414,237 @@ export function saveThemePreference(accent, storage) {
   const normalized = normalizeHex(accent, DEFAULT_ACCENT);
   writeJson(THEME_STORAGE_KEY, { accent: normalized }, storage);
   return normalized;
+}
+
+// ---------------------------------------------------------------------------
+// 界面偏好（密度 / 减少动效）
+// ---------------------------------------------------------------------------
+
+export function normalizeUiPrefs(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  return {
+    density: UI_DENSITIES.includes(source.density) ? source.density : "comfortable",
+    reduceMotion: typeof source.reduceMotion === "boolean" ? source.reduceMotion : false,
+  };
+}
+
+function systemPrefersReducedMotion() {
+  try {
+    if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+      return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    }
+  } catch (error) {
+    // 无媒体查询环境时按未开启处理
+  }
+  return false;
+}
+
+export function loadUiPrefs(storage) {
+  const saved = readJson(UI_PREFS_STORAGE_KEY, storage);
+  if (!saved || typeof saved !== "object" || Array.isArray(saved) || Object.keys(saved).length === 0) {
+    // 未保存过时跟随系统“减少动态效果”偏好
+    return normalizeUiPrefs({ reduceMotion: systemPrefersReducedMotion() });
+  }
+  const normalized = normalizeUiPrefs(saved);
+  // 旧数据只写了 density 时，reduceMotion 也跟随系统，与 theme-boot.js 的首屏判断保持一致
+  if (typeof saved.reduceMotion !== "boolean") {
+    normalized.reduceMotion = systemPrefersReducedMotion();
+  }
+  return normalized;
+}
+
+export function saveUiPrefs(prefs, storage) {
+  const normalized = normalizeUiPrefs(prefs);
+  writeJson(UI_PREFS_STORAGE_KEY, normalized, storage);
+  return normalized;
+}
+
+export function applyUiPrefs(prefs, options = {}) {
+  const normalized = normalizeUiPrefs(prefs);
+  const documentRef = "document" in options
+    ? options.document
+    : (typeof document !== "undefined" ? document : null);
+  const root = "root" in options
+    ? options.root
+    : (documentRef ? documentRef.documentElement : null);
+  if (root && typeof root.setAttribute === "function") {
+    root.setAttribute("data-density", normalized.density);
+    root.setAttribute("data-motion", normalized.reduceMotion ? "reduce" : "auto");
+  }
+  if (options.persist !== false) saveUiPrefs(normalized, options.storage);
+  return normalized;
+}
+
+// ---------------------------------------------------------------------------
+// 轨道色跟随主题
+// ---------------------------------------------------------------------------
+
+// 从主题强调色派生 6 色轨道调色板：预设色时第 1 色就是主题色，其余按内置主题预设的
+// 顺序取后面的颜色（循环取满 6 个）。这样既和主题同一套色彩语言，又不会生成刺眼的荧光色；
+// 自定义色不在预设中时，第 1 色用“可读版主题色”（深色自定义色在深色画布上作波形/色条
+// 会几乎看不见，参考 --accent-text 的提亮算法），后面接预设色。
+export function themeTrackPalette(accent) {
+  const base = normalizeHex(accent, DEFAULT_ACCENT);
+  const presetIndex = THEME_PRESETS.findIndex((preset) => preset.accent === base);
+  const ordered = [];
+  if (presetIndex >= 0) {
+    for (let step = 0; step < THEME_PRESETS.length; step += 1) {
+      ordered.push(THEME_PRESETS[(presetIndex + step) % THEME_PRESETS.length].accent);
+    }
+  } else {
+    const first = readableAccentText(base);
+    ordered.push(first);
+    THEME_PRESETS.forEach((preset) => {
+      if (preset.accent !== base && preset.accent !== first) ordered.push(preset.accent);
+    });
+  }
+  return ordered.slice(0, 6);
+}
+
+export function normalizeTrackTheme(raw) {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  const palette = Array.isArray(source.palette)
+    ? source.palette.map((color) => normalizeHex(color)).filter(Boolean).slice(0, 8)
+    : [];
+  return { enabled: source.enabled === true, palette };
+}
+
+export function loadTrackTheme(storage) {
+  return normalizeTrackTheme(readJson(TRACK_THEME_STORAGE_KEY, storage));
+}
+
+export function saveTrackTheme(prefs, storage) {
+  const normalized = normalizeTrackTheme(prefs);
+  writeJson(TRACK_THEME_STORAGE_KEY, normalized, storage);
+  return normalized;
+}
+
+// ---------------------------------------------------------------------------
+// 外观方案与导入导出
+// ---------------------------------------------------------------------------
+
+export function appearanceSchemeFromBuiltin(id) {
+  const scheme = APPEARANCE_SCHEMES.find((item) => item.id === id);
+  if (!scheme) return null;
+  return {
+    id: scheme.id,
+    name: scheme.name,
+    builtin: true,
+    accent: scheme.accent,
+    lyricsPreviewStyle: lyricsPreviewPresetStyle(scheme.lyricsPreset),
+    // 内置方案只负责“主题色 + 歌词预设”，不改变用户当前的界面密度与轨道配色
+    uiPrefs: null,
+    trackFollow: null,
+  };
+}
+
+let autoSchemeCounter = 0;
+
+// 自动/重复方案 id 去重：按 id 应用/删除时不能误伤同名项
+function dedupeSchemeIds(schemes) {
+  const seen = new Set();
+  return schemes.map((scheme) => {
+    let id = scheme.id;
+    let suffix = 1;
+    while (seen.has(id)) {
+      id = `${scheme.id}-${suffix}`;
+      suffix += 1;
+    }
+    seen.add(id);
+    return id === scheme.id ? scheme : { ...scheme, id };
+  });
+}
+
+export function normalizeAppearanceScheme(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const name = typeof raw.name === "string" ? raw.name.trim().slice(0, 24) : "";
+  if (!name) return null;
+  autoSchemeCounter += 1;
+  return {
+    id: typeof raw.id === "string" && raw.id.trim()
+      ? raw.id.trim().slice(0, 40)
+      : `scheme-${Date.now().toString(36)}${autoSchemeCounter.toString(36)}`,
+    name,
+    accent: normalizeHex(raw.accent, DEFAULT_ACCENT),
+    lyricsPreviewStyle: normalizeLyricsPreviewStyle(raw.lyricsPreviewStyle || DEFAULT_LYRICS_PREVIEW_STYLE),
+    uiPrefs: normalizeUiPrefs(raw.uiPrefs),
+    trackFollow: raw.trackFollow === true,
+  };
+}
+
+export function loadAppearanceSchemes(storage) {
+  const saved = readJson(APPEARANCE_SCHEMES_STORAGE_KEY, storage);
+  if (!Array.isArray(saved)) return [];
+  return dedupeSchemeIds(
+    saved
+      .map(normalizeAppearanceScheme)
+      .filter(Boolean)
+      .slice(0, MAX_SAVED_SCHEMES),
+  );
+}
+
+export function saveAppearanceSchemes(schemes, storage) {
+  const normalized = dedupeSchemeIds(
+    (Array.isArray(schemes) ? schemes : [])
+      .map(normalizeAppearanceScheme)
+      .filter(Boolean)
+      .slice(0, MAX_SAVED_SCHEMES),
+  );
+  writeJson(APPEARANCE_SCHEMES_STORAGE_KEY, normalized, storage);
+  return normalized;
+}
+
+export function buildAppearanceExport(input = {}) {
+  const source = input && typeof input === "object" ? input : {};
+  const {
+    accent,
+    lyricsPreviewStyle,
+    uiPrefs,
+    trackFollow,
+  } = source;
+  return {
+    app: "Musicx",
+    version: APPEARANCE_EXPORT_VERSION,
+    accent: normalizeHex(accent, DEFAULT_ACCENT),
+    lyricsPreviewStyle: normalizeLyricsPreviewStyle(lyricsPreviewStyle || DEFAULT_LYRICS_PREVIEW_STYLE),
+    uiPrefs: normalizeUiPrefs(uiPrefs),
+    trackFollow: trackFollow === true,
+  };
+}
+
+export function parseAppearanceExport(text) {
+  let data;
+  try {
+    data = typeof text === "string" ? JSON.parse(text) : text;
+  } catch (error) {
+    throw new Error("不是有效的 JSON 文件");
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error("外观文件内容无效");
+  }
+  if (data.app !== "Musicx") {
+    throw new Error("这不是 Musicx 的外观文件");
+  }
+  if (data.version !== undefined && data.version !== null) {
+    if (!Number.isInteger(data.version) || data.version < 1 || data.version > APPEARANCE_EXPORT_VERSION) {
+      throw new Error(`不支持的外观文件版本：${data.version}`);
+    }
+  }
+  if (
+    data.lyricsPreviewStyle !== undefined
+    && data.lyricsPreviewStyle !== null
+    && (typeof data.lyricsPreviewStyle !== "object" || Array.isArray(data.lyricsPreviewStyle))
+  ) {
+    throw new Error("外观文件中的歌词样式格式无效");
+  }
+  const accent = normalizeHex(data.accent);
+  if (!accent) throw new Error("外观文件缺少有效的主题色");
+  return buildAppearanceExport({
+    accent,
+    lyricsPreviewStyle: data.lyricsPreviewStyle || DEFAULT_LYRICS_PREVIEW_STYLE,
+    uiPrefs: data.uiPrefs,
+    trackFollow: data.trackFollow,
+  });
 }
 
 // 模块内缓存当前主题，供 canvas 绘制函数同步读取（避免每帧 getComputedStyle）
@@ -410,6 +737,8 @@ export function normalizeLyricsPreviewStyle(raw) {
   if (isLightBackground(background)) {
     opacity = Math.max(opacity, LIGHT_BACKGROUND_MIN_OPACITY);
   }
+  const rawWidth = clampNumber(source.width, bounds.width.min, bounds.width.max, bounds.width.fallback);
+  const width = Math.min(bounds.width.max, Math.max(bounds.width.min, Math.round(rawWidth / bounds.width.step) * bounds.width.step));
   return {
     preset,
     currentSize: Math.round(clampNumber(source.currentSize, bounds.currentSize.min, bounds.currentSize.max, bounds.currentSize.fallback)),
@@ -421,6 +750,8 @@ export function normalizeLyricsPreviewStyle(raw) {
     nextColor,
     background,
     opacity: Math.round(opacity * 100) / 100,
+    width,
+    showTitle: typeof source.showTitle === "boolean" ? source.showTitle : true,
   };
 }
 
@@ -483,6 +814,9 @@ export function resolveLyricsPreviewStyle(style, accent) {
     borderColor,
     shadow,
     headColor: light ? LIGHT_PREVIEW_HEAD_COLOR : UI_MUTED,
+    // 供设置面板提示“文字与当前背景对比度偏低”；按纯背景色近似（未计背景透明度）
+    currentContrast: contrastRatio(current, background),
+    nextContrast: contrastRatio(next, background),
   };
 }
 
@@ -502,6 +836,7 @@ export function lyricsPreviewCssVars(style, accent) {
     "--lp-align": resolved.align,
     "--lp-weight": String(resolved.weight),
     "--lp-next-display": resolved.showNext ? "block" : "none",
+    "--lp-width": `${resolved.width}px`,
   };
 }
 
@@ -519,10 +854,16 @@ export function applyLyricsPreviewStyle(style, options = {}) {
       : []
   );
   elements.forEach((element) => {
-    if (!element || !element.style || typeof element.style.setProperty !== "function") return;
-    Object.entries(vars).forEach(([name, value]) => {
-      element.style.setProperty(name, value);
-    });
+    if (!element) return;
+    if (element.style && typeof element.style.setProperty === "function") {
+      Object.entries(vars).forEach(([name, value]) => {
+        element.style.setProperty(name, value);
+      });
+    }
+    if (element.classList && typeof element.classList.toggle === "function") {
+      // 隐藏标题栏时用 lp-headless：浮窗整体可拖动，关闭按钮与标题隐藏
+      element.classList.toggle("lp-headless", !normalized.showTitle);
+    }
   });
   if (options.persist !== false) saveLyricsPreviewStyle(normalized, options.storage);
   return normalized;
@@ -536,6 +877,7 @@ export function initTheme() {
   if (typeof document === "undefined") return null;
   const accent = loadThemePreference().accent;
   const theme = applyTheme(accent, { persist: false });
+  applyUiPrefs(loadUiPrefs(), { persist: false });
   applyLyricsPreviewStyle(loadLyricsPreviewStyle(), { accent: theme.accent, persist: false });
   return theme;
 }

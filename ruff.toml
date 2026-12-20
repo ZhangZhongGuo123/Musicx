@@ -1,0 +1,36 @@
+# Musicx lint configuration (ruff).
+#
+# Scope is deliberately narrow: syntax errors (E9) and real Python errors
+# (F: undefined names, unused imports/variables, redefinitions, ...). Formatting,
+# import sorting and style rules are intentionally left out so the lint job only
+# fails on things that are actually broken or dead.
+#
+# Run locally (ruff is a dev-only tool, not a runtime dependency):
+#   ruff check .            # or: python -m ruff check .
+# CI runs the same command in the `lint` job of .github/workflows/ci.yml.
+
+target-version = "py311"
+line-length = 120
+
+exclude = [
+  ".git",
+  ".venv",
+  ".venv-demucs",
+  ".venv-tools",
+  ".uv-cache",
+  "__pycache__",
+  "data",
+  "temp",
+]
+
+[lint]
+select = ["E9", "F"]
+
+[lint.per-file-ignores]
+# app.py keeps the historical single-file API surface importable for tests and
+# plugins: it re-exports ~140 helpers, workers and constants from the
+# musicx/* modules (the compatibility contract is covered by the Python test
+# suite). Those imports are unused inside app.py by design, so F401
+# (unused-import) and F811 (redefinition) are ignored for this file only.
+# Every other module is linted normally.
+"app.py" = ["F401", "F811"]

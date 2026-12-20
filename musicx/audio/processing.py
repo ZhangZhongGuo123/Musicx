@@ -15,7 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
-from musicx.core import db, media, tasks
+from musicx.core import db, media
 from musicx.core.media import safe_file_stem, serialize_asset, serialize_clip
 from musicx.audio.render import format_command
 from musicx.core.tasks import _set_task, _task_cancelled

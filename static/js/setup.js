@@ -28,7 +28,9 @@
     var mx = null, my = null, tmx = 0, tmy = 0;
     var prevX = null, prevY = null;
     var pulse = 0, energy = 0, hovering = false;
-    var reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    // 系统“减少动态效果”或外观里的“减少动效”任一生效时，都不播放背景波形动画
+    var reduce = (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      || document.documentElement.getAttribute('data-motion') === 'reduce';
     var waves = [];
     var last = 0;
     var raf = 0;

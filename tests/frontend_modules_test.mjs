@@ -69,21 +69,34 @@ import {
 } from "../static/js/track-model.js";
 import { renderTrackHeadersContent } from "../static/js/track-panel.js";
 import {
+  APPEARANCE_EXPORT_VERSION,
+  APPEARANCE_SCHEMES,
+  APPEARANCE_SCHEMES_STORAGE_KEY,
   DEFAULT_ACCENT,
   DEFAULT_LYRICS_PREVIEW_STYLE,
+  DEFAULT_TRACK_THEME,
+  DEFAULT_UI_PREFS,
   LIGHT_BACKGROUND_MIN_OPACITY,
   LIGHT_PREVIEW_HEAD_COLOR,
   LYRICS_PREVIEW_ALIGNS,
   LYRICS_PREVIEW_LIMITS,
   LYRICS_PREVIEW_PRESETS,
   LYRICS_PREVIEW_STYLE_KEY,
+  MAX_SAVED_SCHEMES,
+  PANEL_BACKGROUND,
   THEME_PRESETS,
   THEME_STORAGE_KEY,
+  TRACK_THEME_STORAGE_KEY,
+  UI_DENSITIES,
+  UI_PREFS_STORAGE_KEY,
   accentColor,
   accentRgbCss,
   accentRgba,
+  appearanceSchemeFromBuiltin,
   applyLyricsPreviewStyle,
   applyTheme,
+  applyUiPrefs,
+  buildAppearanceExport,
   contrastInk,
   contrastRatio,
   currentThemeValue,
@@ -92,20 +105,32 @@ import {
   isLightBackground,
   isLightColor,
   isValidHex,
+  loadAppearanceSchemes,
   loadLyricsPreviewStyle,
   loadThemePreference,
+  loadTrackTheme,
+  loadUiPrefs,
   lyricsPreviewCssVars,
   lyricsPreviewPresetStyle,
   mixHex,
+  normalizeAppearanceScheme,
   normalizeHex,
   normalizeLyricsPreviewStyle,
+  normalizeTrackTheme,
+  normalizeUiPrefs,
+  parseAppearanceExport,
   presetForAccent,
+  readableAccentText,
   relativeLuminance,
   resolveLyricsPreviewStyle,
   rgbToHex,
+  saveAppearanceSchemes,
   saveLyricsPreviewStyle,
   saveThemePreference,
+  saveTrackTheme,
+  saveUiPrefs,
   themeFromAccent,
+  themeTrackPalette,
 } from "../static/js/theme.js";
 
 function deferred() {
@@ -1164,35 +1189,93 @@ function createFakeStyleTarget() {
   };
 }
 
+// 带 classList 的假元素：验证 applyLyricsPreviewStyle 的 lp-headless 切换
+function createFakeClassListTarget() {
+  const target = createFakeStyleTarget();
+  target.classListCalls = [];
+  target.classList = {
+    toggle(name, force) {
+      target.classListCalls.push([name, force]);
+    },
+  };
+  return target;
+}
+
+// 带 setAttribute 的假根节点：验证 applyUiPrefs 写入 data-density / data-motion
+function createFakeAttributeTarget() {
+  const attrs = {};
+  return {
+    attrs,
+    setAttribute(name, value) {
+      attrs[name] = value;
+    },
+  };
+}
+
+// 临时替换全局 window（loadUiPrefs 用 matchMedia 跟随系统“减少动效”），保证用例结束恢复
+function withFakeWindow(windowValue, run) {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, "window");
+  const previous = globalThis.window;
+  if (windowValue === undefined) delete globalThis.window;
+  else globalThis.window = windowValue;
+  try {
+    return run();
+  } finally {
+    if (hadWindow) globalThis.window = previous;
+    else delete globalThis.window;
+  }
+}
+
 const BOOT_SCRIPT_PATH = new URL("../static/js/theme-boot.js", import.meta.url);
 const BOOT_SCRIPT_SOURCE = readFileSync(BOOT_SCRIPT_PATH, "utf8");
 
 // 在 node:vm 沙箱里执行 classic 版 theme-boot.js：
-// 它只依赖全局 localStorage 与 document.documentElement.style.setProperty
-function runThemeBoot(storedValue, options = {}) {
+// 它只依赖全局 localStorage、window.matchMedia 与 document.documentElement；
+// 同时收集 root.style 上写入的 CSS 变量与 root.setAttribute 写入的 data-* 属性。
+function runThemeBootWithAttrs(themeRaw, options = {}) {
   const vars = {};
-  const sandbox = {
-    window: {},
-    document: {
-      documentElement: {
-        style: {
-          setProperty(name, value) {
-            vars[name] = value;
-          },
-        },
+  const attrs = {};
+  const root = {
+    style: {
+      setProperty(name, value) {
+        vars[name] = value;
       },
     },
   };
+  if (!options.noSetAttribute) {
+    root.setAttribute = (name, value) => {
+      attrs[name] = value;
+    };
+  }
+  const sandbox = {
+    window: options.matchMedia === undefined
+      ? {}
+      : {
+        matchMedia(query) {
+          if (options.matchMedia === "throw") throw new Error("matchMedia unavailable");
+          return { matches: Boolean(options.matchMedia), media: query };
+        },
+      },
+    document: { documentElement: root },
+  };
   if (!options.omitStorage) {
+    const themeValue = themeRaw === undefined ? null : themeRaw;
+    const uiValue = options.uiPrefs === undefined ? null : options.uiPrefs;
     sandbox.localStorage = {
-      getItem() {
+      getItem(key) {
         if (options.throwOnGet) throw new Error("storage denied");
-        return storedValue;
+        if (key === "musicx.theme") return themeValue;
+        if (key === "musicx.uiPrefs") return uiValue;
+        return null;
       },
     };
   }
   vm.runInNewContext(BOOT_SCRIPT_SOURCE, sandbox);
-  return vars;
+  return { vars, attrs };
+}
+
+function runThemeBoot(themeRaw, options = {}) {
+  return runThemeBootWithAttrs(themeRaw, options).vars;
 }
 
 test("normalizeHex 把 3/6 位十六进制规范化为小写 #rrggbb", () => {
@@ -1321,7 +1404,7 @@ test("contrastInk：青蓝/琥珀/浅色用深墨，深蓝等深色用白色，�
   assert.equal(contrastInk(null), "#07171a");
 });
 
-test("themeFromAccent：预设色派生 7 个 CSS 变量与元数据", () => {
+test("themeFromAccent：预设色派生 8 个 CSS 变量与元数据", () => {
   const theme = themeFromAccent("#A78BFA");
   assert.equal(theme.accent, "#a78bfa");
   assert.equal(theme.presetId, "violet");
@@ -1331,6 +1414,8 @@ test("themeFromAccent：预设色派生 7 个 CSS 变量与元数据", () => {
   assert.equal(theme.bright, "#c6b4fc");
   assert.equal(theme.hover, "#b7a0fb");
   assert.equal(theme.ink, "#07171a");
+  // 预设色本身已足够亮，文字强调色等于主题色
+  assert.equal(theme.text, "#a78bfa");
   assert.equal(theme.soft, "rgba(167, 139, 250, 0.12)");
   assert.equal(theme.line, "rgba(167, 139, 250, 0.45)");
   assert.deepEqual(Object.keys(theme.vars), [
@@ -1339,15 +1424,18 @@ test("themeFromAccent：预设色派生 7 个 CSS 变量与元数据", () => {
     "--accent-bright",
     "--accent-hover",
     "--accent-ink",
+    "--accent-text",
     "--accent-soft",
     "--accent-line",
   ]);
+  assert.equal(Object.keys(theme.vars).length, 8);
   assert.deepEqual(theme.vars, {
     "--accent": "#a78bfa",
     "--accent-rgb": "167, 139, 250",
     "--accent-bright": "#c6b4fc",
     "--accent-hover": "#b7a0fb",
     "--accent-ink": "#07171a",
+    "--accent-text": "#a78bfa",
     "--accent-soft": "rgba(167, 139, 250, 0.12)",
     "--accent-line": "rgba(167, 139, 250, 0.45)",
   });
@@ -1358,9 +1446,10 @@ test("themeFromAccent：预设色派生 7 个 CSS 变量与元数据", () => {
   assert.equal(cyan.soft, "rgba(34, 211, 238, 0.12)");
   assert.equal(cyan.line, "rgba(34, 211, 238, 0.45)");
   assert.equal(cyan.ink, "#07171a");
+  assert.equal(cyan.text, "#22d3ee");
 });
 
-test("themeFromAccent：自定义色返回 custom，深色用白墨，非法值回落默认青蓝", () => {
+test("themeFromAccent：自定义色返回 custom，深色自动提亮文字色，非法值回落默认青蓝", () => {
   const custom = themeFromAccent("#123456");
   assert.equal(custom.accent, "#123456");
   assert.equal(custom.presetId, "custom");
@@ -1368,14 +1457,26 @@ test("themeFromAccent：自定义色返回 custom，深色用白墨，非法值�
   assert.equal(custom.rgbCss, "18, 52, 86");
   assert.equal(custom.ink, "#ffffff");
   assert.equal(custom.vars["--accent-ink"], "#ffffff");
+  // 自定义深色直接作文字看不清：--accent-text / text 自动提亮到与 --panel 对比度 ≥ 4.5
+  assert.equal(custom.text, "#71859a");
+  assert.equal(custom.vars["--accent-text"], "#71859a");
+  assert.ok(contrastRatio(custom.text, PANEL_BACKGROUND) >= 4.5);
   assert.equal(custom.soft, "rgba(18, 52, 86, 0.12)");
   assert.equal(custom.line, "rgba(18, 52, 86, 0.45)");
+
+  const deepBlue = themeFromAccent("#1D4ED8");
+  assert.equal(deepBlue.accent, "#1d4ed8");
+  assert.equal(deepBlue.ink, "#ffffff");
+  assert.equal(deepBlue.text, "#6587e4"); // 与 --panel #14181b 的对比度约 5.22
+  assert.equal(deepBlue.vars["--accent-text"], "#6587e4");
+  assert.ok(contrastRatio(deepBlue.text, PANEL_BACKGROUND) >= 4.5);
 
   const shorthand = themeFromAccent("#ABC");
   assert.equal(shorthand.accent, "#aabbcc");
   assert.equal(shorthand.presetId, "custom");
   assert.equal(shorthand.rgbCss, "170, 187, 204");
   assert.equal(shorthand.ink, "#07171a");
+  assert.equal(shorthand.text, "#aabbcc"); // 本身对比度已达标，不改写
 
   for (const bad of ["red", "#12", null, undefined, 123, ""]) {
     const fallback = themeFromAccent(bad);
@@ -1384,6 +1485,8 @@ test("themeFromAccent：自定义色返回 custom，深色用白墨，非法值�
     assert.equal(fallback.presetName, "青蓝");
     assert.equal(fallback.rgbCss, "34, 211, 238");
     assert.equal(fallback.ink, "#07171a");
+    assert.equal(fallback.text, DEFAULT_ACCENT);
+    assert.equal(fallback.vars["--accent-text"], DEFAULT_ACCENT);
   }
 });
 
@@ -1411,15 +1514,15 @@ test("presetForAccent 与 THEME_PRESETS 一致：9 个预设、id/accent 唯一�
   assert.equal(presetForAccent("").id, "cyan");
 });
 
-test("lyricsPreviewPresetStyle 返回五个预设的完整归一化样式", () => {
+test("lyricsPreviewPresetStyle 返回五个预设的完整归一化样式（含宽度/标题栏）", () => {
   assert.equal(LYRICS_PREVIEW_PRESETS.length, 5);
   assert.deepEqual(LYRICS_PREVIEW_PRESETS.map((preset) => preset.id), ["classic", "minimal", "neon", "contrast", "paper"]);
   const expected = {
-    classic: { currentSize: 20, nextSize: 13, align: "left", bold: true, showNext: true, currentColor: "auto", nextColor: "auto", background: "#0d1114", opacity: 0.94 },
-    minimal: { currentSize: 18, nextSize: 12, align: "left", bold: false, showNext: false, currentColor: "auto", nextColor: "auto", background: "#0d1114", opacity: 0.72 },
-    neon: { currentSize: 22, nextSize: 14, align: "center", bold: true, showNext: true, currentColor: "accent", nextColor: "auto", background: "#070b0e", opacity: 0.92 },
-    contrast: { currentSize: 26, nextSize: 15, align: "center", bold: true, showNext: true, currentColor: "#ffffff", nextColor: "#d7dee6", background: "#000000", opacity: 0.96 },
-    paper: { currentSize: 20, nextSize: 13, align: "left", bold: true, showNext: true, currentColor: "#1f1c18", nextColor: "#6b6259", background: "#f5efe6", opacity: 0.97 },
+    classic: { currentSize: 20, nextSize: 13, align: "left", bold: true, showNext: true, currentColor: "auto", nextColor: "auto", background: "#0d1114", opacity: 0.94, width: 360, showTitle: true },
+    minimal: { currentSize: 18, nextSize: 12, align: "left", bold: false, showNext: false, currentColor: "auto", nextColor: "auto", background: "#0d1114", opacity: 0.72, width: 320, showTitle: false },
+    neon: { currentSize: 22, nextSize: 14, align: "center", bold: true, showNext: true, currentColor: "accent", nextColor: "auto", background: "#070b0e", opacity: 0.92, width: 420, showTitle: true },
+    contrast: { currentSize: 26, nextSize: 15, align: "center", bold: true, showNext: true, currentColor: "#ffffff", nextColor: "#d7dee6", background: "#000000", opacity: 0.96, width: 420, showTitle: true },
+    paper: { currentSize: 20, nextSize: 13, align: "left", bold: true, showNext: true, currentColor: "#1f1c18", nextColor: "#6b6259", background: "#f5efe6", opacity: 0.97, width: 380, showTitle: true },
   };
   for (const [id, values] of Object.entries(expected)) {
     assert.deepEqual(lyricsPreviewPresetStyle(id), { preset: id, ...values }, `预设 ${id}`);
@@ -1428,15 +1531,21 @@ test("lyricsPreviewPresetStyle 返回五个预设的完整归一化样式", () =
   assert.deepEqual(lyricsPreviewPresetStyle("unknown"), { preset: "classic", ...expected.classic });
   assert.deepEqual(lyricsPreviewPresetStyle(null), { preset: "classic", ...expected.classic });
   assert.deepEqual(lyricsPreviewPresetStyle(), { preset: "classic", ...expected.classic });
+  // “极简”预设隐藏标题栏；其余预设显示
+  assert.equal(lyricsPreviewPresetStyle("minimal").showTitle, false);
+  assert.equal(lyricsPreviewPresetStyle("classic").showTitle, true);
   assert.equal(DEFAULT_LYRICS_PREVIEW_STYLE.preset, "classic");
+  assert.equal(DEFAULT_LYRICS_PREVIEW_STYLE.width, 360);
+  assert.equal(DEFAULT_LYRICS_PREVIEW_STYLE.showTitle, true);
   assert.equal(LYRICS_PREVIEW_ALIGNS.length, 3);
   assert.deepEqual(LYRICS_PREVIEW_ALIGNS, ["left", "center", "right"]);
   assert.deepEqual(LYRICS_PREVIEW_LIMITS.currentSize, { min: 14, max: 40, step: 1, fallback: 20 });
   assert.deepEqual(LYRICS_PREVIEW_LIMITS.nextSize, { min: 10, max: 28, step: 1, fallback: 13 });
   assert.deepEqual(LYRICS_PREVIEW_LIMITS.opacity, { min: 0.2, max: 1, step: 0.01, fallback: 0.94 });
+  assert.deepEqual(LYRICS_PREVIEW_LIMITS.width, { min: 220, max: 560, step: 10, fallback: 360 });
 });
 
-test("normalizeLyricsPreviewStyle 裁剪字号/透明度范围并处理非法颜色与对齐", () => {
+test("normalizeLyricsPreviewStyle 裁剪字号/透明度/宽度并处理非法颜色与对齐", () => {
   const tooSmall = normalizeLyricsPreviewStyle({
     currentSize: 3,
     nextSize: 99,
@@ -1460,6 +1569,8 @@ test("normalizeLyricsPreviewStyle 裁剪字号/透明度范围并处理非法颜
     nextColor: "auto",
     background: "#0d1114",
     opacity: 0.2,
+    width: 360,
+    showTitle: true,
   });
 
   const tooBig = normalizeLyricsPreviewStyle({
@@ -1471,6 +1582,8 @@ test("normalizeLyricsPreviewStyle 裁剪字号/透明度范围并处理非法颜
     nextColor: "#AABBCC",
     background: "#F5EFE6",
     preset: "paper",
+    width: 999,
+    showTitle: false,
   });
   assert.deepEqual(tooBig, {
     preset: "paper",
@@ -1483,9 +1596,11 @@ test("normalizeLyricsPreviewStyle 裁剪字号/透明度范围并处理非法颜
     nextColor: "#aabbcc",
     background: "#f5efe6",
     opacity: 1,
+    width: 560,
+    showTitle: false,
   });
 
-  // 数字字符串与四舍五入
+  // 数字字符串与四舍五入（宽度 355 → 360）
   assert.deepEqual(normalizeLyricsPreviewStyle({
     currentSize: "25.6",
     nextSize: "13.4",
@@ -1497,6 +1612,8 @@ test("normalizeLyricsPreviewStyle 裁剪字号/透明度范围并处理非法颜
     bold: false,
     showNext: false,
     preset: "custom",
+    width: "355",
+    showTitle: "no",
   }), {
     preset: "custom",
     currentSize: 26,
@@ -1508,9 +1625,11 @@ test("normalizeLyricsPreviewStyle 裁剪字号/透明度范围并处理非法颜
     nextColor: "auto",
     background: "#123456",
     opacity: 0.57,
+    width: 360,
+    showTitle: true,
   });
 
-  // 缺省值：字号 20/13、透明度 0.94、背景 #0d1114
+  // 缺省值：字号 20/13、透明度 0.94、背景 #0d1114、宽度 360、显示标题栏
   const empty = normalizeLyricsPreviewStyle(null);
   assert.deepEqual(empty, {
     preset: "custom",
@@ -1523,6 +1642,8 @@ test("normalizeLyricsPreviewStyle 裁剪字号/透明度范围并处理非法颜
     nextColor: "auto",
     background: "#0d1114",
     opacity: 0.94,
+    width: 360,
+    showTitle: true,
   });
   assert.deepEqual(normalizeLyricsPreviewStyle(undefined), empty);
   assert.deepEqual(normalizeLyricsPreviewStyle("classic"), empty);
@@ -1689,7 +1810,7 @@ test("数值边界：null/空串回落缺省值，空对象存储回落经典样
   assert.equal(legacy.currentSize, 24);
 });
 
-test("lyricsPreviewCssVars 生成浮窗所需的全部 CSS 变量（px / rgba / display / text-align）", () => {
+test("lyricsPreviewCssVars 生成浮窗所需的全部 CSS 变量（px / rgba / display / text-align / width）", () => {
   const accent = "#a78bfa";
 
   const paperVars = lyricsPreviewCssVars(lyricsPreviewPresetStyle("paper"), accent);
@@ -1706,7 +1827,9 @@ test("lyricsPreviewCssVars 生成浮窗所需的全部 CSS 变量（px / rgba / 
     "--lp-align": "left",
     "--lp-weight": "600",
     "--lp-next-display": "block",
+    "--lp-width": "380px",
   });
+  assert.equal(Object.keys(paperVars).length, 13);
 
   const classicVars = lyricsPreviewCssVars(lyricsPreviewPresetStyle("classic"), accent);
   assert.equal(classicVars["--lp-current-size"], "20px");
@@ -1721,6 +1844,7 @@ test("lyricsPreviewCssVars 生成浮窗所需的全部 CSS 变量（px / rgba / 
   assert.equal(classicVars["--lp-align"], "left");
   assert.equal(classicVars["--lp-weight"], "600");
   assert.equal(classicVars["--lp-next-display"], "block");
+  assert.equal(classicVars["--lp-width"], "360px");
 
   const minimalVars = lyricsPreviewCssVars(lyricsPreviewPresetStyle("minimal"), accent);
   assert.equal(minimalVars["--lp-current-size"], "18px");
@@ -1728,11 +1852,13 @@ test("lyricsPreviewCssVars 生成浮窗所需的全部 CSS 变量（px / rgba / 
   assert.equal(minimalVars["--lp-weight"], "500");
   assert.equal(minimalVars["--lp-next-display"], "none");
   assert.equal(minimalVars["--lp-bg-alpha"], "0.72");
+  assert.equal(minimalVars["--lp-width"], "320px");
 
   const neonVars = lyricsPreviewCssVars(lyricsPreviewPresetStyle("neon"), accent);
   assert.equal(neonVars["--lp-current-color"], accent);
   assert.equal(neonVars["--lp-align"], "center");
   assert.equal(neonVars["--lp-shadow"], "0 16px 40px rgba(0, 0, 0, 0.55), 0 0 32px rgba(var(--accent-rgb), 0.22)");
+  assert.equal(neonVars["--lp-width"], "420px");
 
   const customVars = lyricsPreviewCssVars({
     currentColor: "#ff0000",
@@ -1743,6 +1869,7 @@ test("lyricsPreviewCssVars 生成浮窗所需的全部 CSS 变量（px / rgba / 
     bold: false,
     align: "right",
     showNext: false,
+    width: 500,
   }, accent);
   assert.equal(customVars["--lp-current-size"], "30px");
   assert.equal(customVars["--lp-next-size"], "18px");
@@ -1752,13 +1879,14 @@ test("lyricsPreviewCssVars 生成浮窗所需的全部 CSS 变量（px / rgba / 
   assert.equal(customVars["--lp-align"], "right");
   assert.equal(customVars["--lp-weight"], "500");
   assert.equal(customVars["--lp-next-display"], "none");
+  assert.equal(customVars["--lp-width"], "500px");
 });
 
-test("applyLyricsPreviewStyle 把变量写入假元素，支持 elements 选项且无 document 不崩溃", () => {
+test("applyLyricsPreviewStyle 写入变量与 lp-headless，支持 elements 选项且无 document 不崩溃", () => {
   const accent = "#a78bfa";
-  const elementA = createFakeStyleTarget();
-  const elementB = createFakeStyleTarget();
-  const sentinel = createFakeStyleTarget();
+  const elementA = createFakeClassListTarget();
+  const elementB = createFakeClassListTarget();
+  const sentinel = createFakeClassListTarget();
   const fakeDoc = {
     documentElement: createFakeStyleTarget(),
     getElementById() {
@@ -1776,11 +1904,26 @@ test("applyLyricsPreviewStyle 把变量写入假元素，支持 elements 选项�
   const expectedVars = lyricsPreviewCssVars(style, accent);
   assert.deepEqual(elementA.vars, expectedVars);
   assert.deepEqual(elementB.vars, expectedVars);
+  assert.equal(expectedVars["--lp-width"], "320px");
+  // “极简”预设 showTitle=false → 两个元素都切到 lp-headless
+  assert.deepEqual(elementA.classListCalls, [["lp-headless", true]]);
+  assert.deepEqual(elementB.classListCalls, [["lp-headless", true]]);
   // 传了 elements 时不应再去写 document.getElementById 的节点
   assert.deepEqual(sentinel.vars, {});
+  assert.deepEqual(sentinel.classListCalls, []);
   assert.deepEqual(fakeDoc.documentElement.vars, {});
 
-  // 非法/空元素直接跳过，不抛错
+  // showTitle=true → 移除 lp-headless
+  const elementTitled = createFakeClassListTarget();
+  applyLyricsPreviewStyle(lyricsPreviewPresetStyle("classic"), {
+    accent,
+    elements: [elementTitled],
+    persist: false,
+  });
+  assert.deepEqual(elementTitled.classListCalls, [["lp-headless", false]]);
+  assert.equal(elementTitled.vars["--lp-width"], "360px");
+
+  // 非法/空元素直接跳过；只有 style 没有 classList 的假元素也不崩溃（跳过 class 切换）
   const elementC = createFakeStyleTarget();
   assert.doesNotThrow(() => applyLyricsPreviewStyle(style, {
     accent,
@@ -1788,12 +1931,13 @@ test("applyLyricsPreviewStyle 把变量写入假元素，支持 elements 选项�
     elements: [null, undefined, {}, { style: {} }, elementC],
   }));
   assert.deepEqual(elementC.vars, expectedVars);
+  assert.equal("classList" in elementC, false);
 
   // 不传 document、不传 elements：Node 无 DOM 环境下也不崩溃
   assert.doesNotThrow(() => applyLyricsPreviewStyle(lyricsPreviewPresetStyle("classic"), { accent, persist: false }));
   assert.doesNotThrow(() => applyLyricsPreviewStyle(lyricsPreviewPresetStyle("classic"), { accent }));
 
-  // 默认持久化：写回归一化后的完整样式
+  // 默认持久化：写回归一化后的完整样式（12 键，含 width/showTitle）
   const store = createFakeStorage();
   const persisted = applyLyricsPreviewStyle({
     preset: "neon",
@@ -1804,6 +1948,8 @@ test("applyLyricsPreviewStyle 把变量写入假元素，支持 elements 选项�
     currentColor: "red",
     nextColor: "red",
     background: "oops",
+    width: 999,
+    showTitle: false,
   }, { accent, elements: [], storage: store });
   assert.equal(store.data.has(LYRICS_PREVIEW_STYLE_KEY), true);
   assert.deepEqual(JSON.parse(store.data.get(LYRICS_PREVIEW_STYLE_KEY)), {
@@ -1817,10 +1963,15 @@ test("applyLyricsPreviewStyle 把变量写入假元素，支持 elements 选项�
     nextColor: "auto",
     background: "#0d1114",
     opacity: 0.2,
+    width: 560,
+    showTitle: false,
   });
   assert.equal(persisted.currentSize, 40);
   assert.equal(persisted.align, "left");
   assert.equal(persisted.opacity, 0.2);
+  assert.equal(persisted.width, 560);
+  assert.equal(persisted.showTitle, false);
+  assert.equal(Object.keys(persisted).length, 12);
 
   // persist: false 不写存储
   const quietStore = createFakeStorage();
@@ -1869,7 +2020,7 @@ test("loadThemePreference / saveThemePreference：读写 musicx.theme，损坏�
 
 test("loadLyricsPreviewStyle / saveLyricsPreviewStyle：读写完整样式并归一化非法值", () => {
   assert.equal(LYRICS_PREVIEW_STYLE_KEY, "musicx.lyricsPreviewStyle");
-  // 空存储 → 默认经典样式
+  // 空存储 → 默认经典样式（12 键）
   assert.deepEqual(loadLyricsPreviewStyle(createFakeStorage()), { ...DEFAULT_LYRICS_PREVIEW_STYLE });
   assert.equal(loadLyricsPreviewStyle(createFakeStorage()).preset, "classic");
   // 损坏 JSON / 存储异常 → 默认
@@ -1892,6 +2043,8 @@ test("loadLyricsPreviewStyle / saveLyricsPreviewStyle：读写完整样式并归
       nextColor: "#00FF00",
       background: "#101010",
       opacity: 0.5,
+      width: 500,
+      showTitle: false,
     }),
   }));
   assert.deepEqual(loaded, {
@@ -1905,9 +2058,11 @@ test("loadLyricsPreviewStyle / saveLyricsPreviewStyle：读写完整样式并归
     nextColor: "#00ff00",
     background: "#101010",
     opacity: 0.5,
+    width: 500,
+    showTitle: false,
   });
 
-  // 合法 JSON 但字段全非法：逐项回落（preset 非法 → custom，范围裁剪）
+  // 合法 JSON 但字段全非法：逐项回落（preset 非法 → custom，范围裁剪，宽度取上限并归一化）
   const invalid = loadLyricsPreviewStyle(createFakeStorage({
     [LYRICS_PREVIEW_STYLE_KEY]: JSON.stringify({
       preset: "weird",
@@ -1920,6 +2075,8 @@ test("loadLyricsPreviewStyle / saveLyricsPreviewStyle：读写完整样式并归
       nextColor: "#12",
       background: "oops",
       opacity: 99,
+      width: 999,
+      showTitle: "yes",
     }),
   }));
   assert.deepEqual(invalid, {
@@ -1933,6 +2090,8 @@ test("loadLyricsPreviewStyle / saveLyricsPreviewStyle：读写完整样式并归
     nextColor: "auto",
     background: "#0d1114",
     opacity: 1,
+    width: 560,
+    showTitle: true,
   });
 
   const store = createFakeStorage();
@@ -1945,6 +2104,8 @@ test("loadLyricsPreviewStyle / saveLyricsPreviewStyle：读写完整样式并归
     currentColor: "red",
     nextColor: "red",
     background: "oops",
+    width: 999,
+    showTitle: false,
   }, store);
   assert.equal(saved.preset, "neon");
   assert.equal(saved.currentSize, 40);
@@ -1954,26 +2115,30 @@ test("loadLyricsPreviewStyle / saveLyricsPreviewStyle：读写完整样式并归
   assert.equal(saved.currentColor, "auto");
   assert.equal(saved.nextColor, "auto");
   assert.equal(saved.background, "#0d1114");
+  assert.equal(saved.width, 560);
+  assert.equal(saved.showTitle, false);
   const rawSaved = JSON.parse(store.data.get(LYRICS_PREVIEW_STYLE_KEY));
   assert.deepEqual(rawSaved, saved);
-  assert.equal(Object.keys(rawSaved).length, 10);
+  assert.equal(Object.keys(rawSaved).length, 12);
   assert.doesNotThrow(() => saveLyricsPreviewStyle(lyricsPreviewPresetStyle("paper"), { setItem() { throw new Error("quota exceeded"); } }));
 });
 
-test("applyTheme：写入全部 CSS 变量、按 persist 决定是否持久化，并返回主题", () => {
+test("applyTheme：写入全部 8 个 CSS 变量、按 persist 决定是否持久化，并返回主题", () => {
   const root = createFakeStyleTarget();
   const store = createFakeStorage();
   const theme = applyTheme("#A78BFA", { root, storage: store });
   assert.deepEqual(theme, themeFromAccent("#a78bfa"));
   assert.equal(theme.accent, "#a78bfa");
   assert.equal(theme.presetId, "violet");
+  assert.equal(theme.text, "#a78bfa");
   assert.deepEqual(root.vars, theme.vars);
-  assert.equal(Object.keys(root.vars).length, 7);
+  assert.equal(Object.keys(root.vars).length, 8);
   assert.equal(root.vars["--accent"], "#a78bfa");
   assert.equal(root.vars["--accent-rgb"], "167, 139, 250");
   assert.equal(root.vars["--accent-bright"], "#c6b4fc");
   assert.equal(root.vars["--accent-hover"], "#b7a0fb");
   assert.equal(root.vars["--accent-ink"], "#07171a");
+  assert.equal(root.vars["--accent-text"], "#a78bfa");
   assert.equal(root.vars["--accent-soft"], "rgba(167, 139, 250, 0.12)");
   assert.equal(root.vars["--accent-line"], "rgba(167, 139, 250, 0.45)");
   assert.equal(store.data.get(THEME_STORAGE_KEY), JSON.stringify({ accent: "#a78bfa" }));
@@ -1985,14 +2150,16 @@ test("applyTheme：写入全部 CSS 变量、按 persist 决定是否持久化�
   assert.equal(accentRgba(0.5), "rgba(167, 139, 250, 0.5)");
   assert.equal(accentRgba(), "rgba(167, 139, 250, 1)");
 
-  // persist: false 只改根变量与缓存，不写存储
+  // persist: false 只改根变量与缓存，不写存储；自定义深色会一并写入提亮后的 --accent-text
   const quietRoot = createFakeStyleTarget();
   const quietStore = createFakeStorage();
   const deep = applyTheme("#123456", { root: quietRoot, storage: quietStore, persist: false });
   assert.equal(deep.accent, "#123456");
   assert.equal(deep.ink, "#ffffff");
+  assert.equal(deep.text, "#71859a");
   assert.equal(quietRoot.vars["--accent"], "#123456");
   assert.equal(quietRoot.vars["--accent-ink"], "#ffffff");
+  assert.equal(quietRoot.vars["--accent-text"], "#71859a");
   assert.equal(quietStore.data.size, 0);
   assert.equal(accentColor(), "#123456");
 
@@ -2001,6 +2168,7 @@ test("applyTheme：写入全部 CSS 变量、按 persist 决定是否持久化�
   assert.equal(fallback.accent, DEFAULT_ACCENT);
   assert.equal(fallback.presetId, "cyan");
   assert.equal(fallback.ink, "#07171a");
+  assert.equal(fallback.text, DEFAULT_ACCENT);
   assert.equal(accentColor(), DEFAULT_ACCENT);
   assert.doesNotThrow(() => applyTheme("#a78bfa", { root: { style: null }, storage: createFakeStorage(), persist: false }));
   assert.doesNotThrow(() => applyTheme("#a78bfa", {
@@ -2024,9 +2192,11 @@ test("applyTheme 支持自定义 document 选项，写入其 documentElement 而
   });
   assert.equal(theme.accent, "#34d399");
   assert.equal(theme.presetId, "mint");
-  assert.equal(Object.keys(root.vars).length, 7);
+  assert.equal(theme.text, "#34d399");
+  assert.equal(Object.keys(root.vars).length, 8);
   assert.equal(root.vars["--accent"], "#34d399");
   assert.equal(root.vars["--accent-rgb"], "52, 211, 153");
+  assert.equal(root.vars["--accent-text"], "#34d399");
   assert.equal(accentColor(), "#34d399");
 
   // 收尾恢复默认缓存，避免影响后续测试
@@ -2041,20 +2211,30 @@ test("initTheme 在 Node 无 document 环境下安全返回 null", () => {
   assert.equal(initTheme(), null);
 });
 
-test("theme-boot.js：首屏读取 musicx.theme 并在绘制前写入 accent/rgb/ink", () => {
+test("theme-boot.js：首屏读取 musicx.theme 并在绘制前写入 accent/rgb/ink/text", () => {
   const vars = runThemeBoot(JSON.stringify({ accent: "#A78BFA" }));
   assert.deepEqual(vars, {
     "--accent": "#a78bfa",
     "--accent-rgb": "167, 139, 250",
     "--accent-ink": "#07171a",
+    "--accent-text": "#a78bfa",
   });
-  assert.deepEqual(Object.keys(vars).sort(), ["--accent", "--accent-ink", "--accent-rgb"]);
+  assert.deepEqual(Object.keys(vars).sort(), ["--accent", "--accent-ink", "--accent-rgb", "--accent-text"]);
 
   // 3 位简写同样规范化
   assert.deepEqual(runThemeBoot(JSON.stringify({ accent: "#ABC" })), {
     "--accent": "#aabbcc",
     "--accent-rgb": "170, 187, 204",
     "--accent-ink": "#07171a",
+    "--accent-text": "#aabbcc",
+  });
+
+  // 深色自定义色：首屏就把文字强调色提亮，避免先闪一下深色文字
+  assert.deepEqual(runThemeBoot(JSON.stringify({ accent: "#123456" })), {
+    "--accent": "#123456",
+    "--accent-rgb": "18, 52, 86",
+    "--accent-ink": "#ffffff",
+    "--accent-text": "#71859a",
   });
 
   // 脚本执行本身不抛错
@@ -2068,6 +2248,7 @@ test("theme-boot.js：无存储/坏 JSON/非法色值/存储异常时回落默�
     "--accent": "#22d3ee",
     "--accent-rgb": "34, 211, 238",
     "--accent-ink": "#07171a",
+    "--accent-text": "#22d3ee",
   };
   for (const stored of [
     null,
@@ -2089,7 +2270,7 @@ test("theme-boot.js：无存储/坏 JSON/非法色值/存储异常时回落默�
   assert.deepEqual(runThemeBoot(null, { omitStorage: true }), defaults);
 });
 
-test("theme-boot.js：深色用白墨、亮色用深墨，与 theme.js 的 contrastInk 一致", () => {
+test("theme-boot.js：深色用白墨、亮色用深墨，文字强调色与 theme.js 一致", () => {
   // 青蓝 / 琥珀 / 月白 → 深墨；深蓝 → 白色
   assert.equal(runThemeBoot(JSON.stringify({ accent: "#22d3ee" }))["--accent-ink"], "#07171a");
   assert.equal(runThemeBoot(JSON.stringify({ accent: "#fbbf24" }))["--accent-ink"], "#07171a");
@@ -2097,16 +2278,28 @@ test("theme-boot.js：深色用白墨、亮色用深墨，与 theme.js 的 contr
   assert.equal(runThemeBoot(JSON.stringify({ accent: "#1d4ed8" }))["--accent-ink"], "#ffffff");
   assert.equal(runThemeBoot(JSON.stringify({ accent: "#1e40af" }))["--accent-ink"], "#ffffff");
   assert.equal(runThemeBoot(JSON.stringify({ accent: "#000000" }))["--accent-ink"], "#ffffff");
+  // 文字强调色：预设色原样；深色自定义提亮到与 --panel 对比度 ≥ 4.5
+  assert.equal(runThemeBoot(JSON.stringify({ accent: "#22d3ee" }))["--accent-text"], "#22d3ee");
+  assert.equal(runThemeBoot(JSON.stringify({ accent: "#a78bfa" }))["--accent-text"], "#a78bfa");
+  assert.equal(runThemeBoot(JSON.stringify({ accent: "#1d4ed8" }))["--accent-text"], "#6587e4");
+  assert.equal(runThemeBoot(JSON.stringify({ accent: "#123456" }))["--accent-text"], "#71859a");
+  assert.equal(runThemeBoot(JSON.stringify({ accent: "#000000" }))["--accent-text"], "#8f8f8f");
   for (const accent of ["#22d3ee", "#a78bfa", "#fbbf24", "#cbd5e1", "#1d4ed8", "#7c3aed", "#000000", "#ffffff", "#123456"]) {
+    const vars = runThemeBoot(JSON.stringify({ accent }));
     assert.equal(
-      runThemeBoot(JSON.stringify({ accent }))["--accent-ink"],
+      vars["--accent-ink"],
       contrastInk(accent),
       `${accent} 的墨色判定应与 theme.js 一致`,
+    );
+    assert.equal(
+      vars["--accent-text"],
+      readableAccentText(accent),
+      `${accent} 的文字强调色应与 theme.js 的 readableAccentText 一致`,
     );
   }
 });
 
-test("theme-boot.js：在多种颜色上与 themeFromAccent 派生的 accent/rgb/ink 完全一致", () => {
+test("theme-boot.js：在多种颜色上与 themeFromAccent 派生的 accent/rgb/ink/text 完全一致", () => {
   const accents = [
     ...THEME_PRESETS.map((preset) => preset.accent),
     "#1d4ed8",
@@ -2116,6 +2309,7 @@ test("theme-boot.js：在多种颜色上与 themeFromAccent 派生的 accent/rgb
     "#000000",
     "#ffffff",
     "#123456",
+    "#0f1418",
   ];
   for (const accent of accents) {
     const vars = runThemeBoot(JSON.stringify({ accent }));
@@ -2123,5 +2317,753 @@ test("theme-boot.js：在多种颜色上与 themeFromAccent 派生的 accent/rgb
     assert.equal(vars["--accent"], theme.accent, `${accent} 的 --accent`);
     assert.equal(vars["--accent-rgb"], theme.rgbCss, `${accent} 的 --accent-rgb`);
     assert.equal(vars["--accent-ink"], theme.ink, `${accent} 的 --accent-ink`);
+    assert.equal(vars["--accent-text"], theme.text, `${accent} 的 --accent-text`);
   }
+});
+
+test("theme-boot.js：--accent-text 与 theme.js 的 readableAccentText 一致（预设色 + 深色自定义）", () => {
+  // 全部预设：文字强调色保持主题色本身
+  for (const preset of THEME_PRESETS) {
+    const bootVars = runThemeBoot(JSON.stringify({ accent: preset.accent }));
+    assert.equal(bootVars["--accent-text"], preset.accent, `${preset.id} 预设色应原样`);
+    assert.equal(bootVars["--accent-text"], themeFromAccent(preset.accent).text, `${preset.id} 应与 theme.js 一致`);
+    assert.equal(bootVars["--accent-text"], readableAccentText(preset.accent), `${preset.id} 应与 readableAccentText 一致`);
+  }
+  // 深色自定义：两边都提亮到与 --panel 对比度 ≥ 4.5，且结果逐字符相同
+  const darkAccents = ["#1d4ed8", "#1e40af", "#0f172a", "#7c3aed", "#000000", "#123456", "#0f1418"];
+  for (const accent of darkAccents) {
+    const bootVars = runThemeBoot(JSON.stringify({ accent }));
+    const theme = themeFromAccent(accent);
+    assert.equal(bootVars["--accent-text"], readableAccentText(accent), `${accent} 应与 readableAccentText 一致`);
+    assert.equal(bootVars["--accent-text"], theme.text, `${accent} 应与 themeFromAccent().text 一致`);
+    assert.ok(contrastRatio(bootVars["--accent-text"], PANEL_BACKGROUND) >= 4.5, `${accent} 首屏文字色应达标`);
+    assert.ok(contrastRatio(accent, PANEL_BACKGROUND) < 4.5, `${accent} 原始色应低于 4.5 才需要提亮`);
+  }
+  // 对比度已达标的自定义色不被改写
+  for (const accent of ["#aabbcc", "#cbd5e1", "#fbbf24", "#22d3ee", "#ffffff"]) {
+    assert.equal(runThemeBoot(JSON.stringify({ accent }))["--accent-text"], accent, `${accent} 不应被改写`);
+  }
+});
+
+test("readableAccentText：预设色原样返回，自定义深色自动提亮到与面板对比度 ≥ 4.5", () => {
+  assert.equal(PANEL_BACKGROUND, "#14181b");
+  // 预设色本身已足够亮，原样返回，且与 themeFromAccent 的 text 一致
+  for (const preset of THEME_PRESETS) {
+    assert.equal(readableAccentText(preset.accent), preset.accent, `${preset.id} 不应被改写`);
+    assert.equal(themeFromAccent(preset.accent).text, preset.accent, `${preset.id} 的 text`);
+    assert.ok(contrastRatio(preset.accent, PANEL_BACKGROUND) >= 4.5, `${preset.id} 与 --panel 对比度应 ≥ 4.5`);
+  }
+  // 深色自定义色：按 8% 步长向白色混合，直到对比度达标
+  assert.equal(readableAccentText("#1d4ed8"), "#6587e4");
+  assert.equal(readableAccentText("#123456"), "#71859a");
+  assert.equal(readableAccentText("#0f172a"), "#828690");
+  assert.equal(readableAccentText("#000000"), "#8f8f8f");
+  assert.equal(readableAccentText("#7c3aed"), "#9b69f1");
+  for (const accent of ["#1d4ed8", "#123456", "#0f172a", "#000000", "#7c3aed", "#0f1418", "#1e40af"]) {
+    const text = readableAccentText(accent);
+    assert.ok(contrastRatio(text, PANEL_BACKGROUND) >= 4.5, `${accent} → ${text} 应达到 4.5`);
+  }
+  // 已达标的自定义色不改写；大小写不敏感
+  assert.equal(readableAccentText("#cbd5e1"), "#cbd5e1");
+  assert.equal(readableAccentText("#A78BFA"), "#a78bfa");
+  // 自定义背景与更高 minContrast
+  assert.equal(readableAccentText("#a78bfa", "#000000"), "#a78bfa");
+  assert.equal(readableAccentText("#123456", "#000000"), "#71859a");
+  assert.equal(readableAccentText("#1d4ed8", "#14181b", 7), "#89a3eb");
+  assert.equal(readableAccentText("#1d4ed8", "#14181b", 10), "#c0cdf4");
+  // 非法输入回落：主题色 → 默认青蓝；背景 → 面板色
+  assert.equal(readableAccentText("red"), "#22d3ee");
+  assert.equal(readableAccentText("oops"), "#22d3ee");
+  assert.equal(readableAccentText("oops", "#000000"), "#22d3ee");
+  assert.equal(readableAccentText("#1d4ed8", "oops"), "#6587e4");
+});
+
+test("themeTrackPalette：预设色按预设顺序循环取 6 色，深色自定义首色用可读版", () => {
+  assert.deepEqual(themeTrackPalette("#a78bfa"), ["#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#fbbf24", "#34d399"]);
+  assert.deepEqual(themeTrackPalette("#fb923c"), ["#fb923c", "#fbbf24", "#34d399", "#cbd5e1", "#22d3ee", "#60a5fa"]);
+  assert.deepEqual(themeTrackPalette("#22d3ee"), ["#22d3ee", "#60a5fa", "#a78bfa", "#f472b6", "#fb7185", "#fb923c"]);
+  assert.deepEqual(themeTrackPalette("#cbd5e1"), ["#cbd5e1", "#22d3ee", "#60a5fa", "#a78bfa", "#f472b6", "#fb7185"]);
+  // 深色自定义色作轨道色会看不清：首色用 readableAccentText 提亮版；亮色自定义原样
+  assert.deepEqual(themeTrackPalette("#123456"), ["#71859a", "#22d3ee", "#60a5fa", "#a78bfa", "#f472b6", "#fb7185"]);
+  // 3 位简写先规范化；非法值回落默认青蓝
+  assert.deepEqual(themeTrackPalette("#ABC"), ["#aabbcc", "#22d3ee", "#60a5fa", "#a78bfa", "#f472b6", "#fb7185"]);
+  assert.deepEqual(themeTrackPalette("red"), ["#22d3ee", "#60a5fa", "#a78bfa", "#f472b6", "#fb7185", "#fb923c"]);
+  assert.deepEqual(themeTrackPalette(null), themeTrackPalette(DEFAULT_ACCENT));
+  // 每个预设都返回 6 个合法且互不相同的颜色，首个即主题色
+  for (const preset of THEME_PRESETS) {
+    const palette = themeTrackPalette(preset.accent);
+    assert.equal(palette.length, 6, preset.id);
+    assert.equal(palette[0], preset.accent, preset.id);
+    assert.equal(new Set(palette).size, 6, `${preset.id} 调色板颜色应互不相同`);
+    for (const color of palette) assert.equal(isValidHex(color), true, `${preset.id} → ${color}`);
+    assert.deepEqual(palette, themeTrackPalette(preset.accent.toUpperCase()));
+  }
+  // 自定义色与预设不重复时同样保持 6 个互不相同的合法色；深色首色 = 可读版
+  const customPalette = themeTrackPalette("#654321");
+  assert.equal(customPalette.length, 6);
+  assert.equal(customPalette[0], readableAccentText("#654321"));
+  assert.equal(customPalette[0], "#967f68");
+  assert.equal(customPalette[0] !== "#654321", true);
+  assert.equal(new Set(customPalette).size, 6);
+  // 亮色自定义色（对比度已达标）首色保持原样
+  assert.equal(themeTrackPalette("#aabbcc")[0], "#aabbcc");
+});
+
+test("normalizeUiPrefs：密度只接受 comfortable/compact，reduceMotion 仅布尔 true", () => {
+  assert.deepEqual(UI_DENSITIES, ["comfortable", "compact"]);
+  assert.deepEqual({ ...DEFAULT_UI_PREFS }, { density: "comfortable", reduceMotion: false });
+  assert.equal(Object.isFrozen(DEFAULT_UI_PREFS), true);
+  assert.deepEqual(normalizeUiPrefs(null), { density: "comfortable", reduceMotion: false });
+  assert.deepEqual(normalizeUiPrefs(undefined), { density: "comfortable", reduceMotion: false });
+  assert.deepEqual(normalizeUiPrefs({}), { density: "comfortable", reduceMotion: false });
+  assert.deepEqual(normalizeUiPrefs([]), { density: "comfortable", reduceMotion: false });
+  assert.deepEqual(normalizeUiPrefs("compact"), { density: "comfortable", reduceMotion: false });
+  assert.deepEqual(normalizeUiPrefs({ density: "compact" }), { density: "compact", reduceMotion: false });
+  assert.deepEqual(normalizeUiPrefs({ density: "compact", reduceMotion: true }), { density: "compact", reduceMotion: true });
+  assert.deepEqual(normalizeUiPrefs({ density: "comfortable", reduceMotion: false }), { density: "comfortable", reduceMotion: false });
+  for (const density of ["weird", "COMFORTABLE", "", 1, null, undefined]) {
+    assert.equal(normalizeUiPrefs({ density }).density, "comfortable", String(density));
+  }
+  for (const reduceMotion of ["true", 1, 0, null, undefined, {}]) {
+    assert.equal(normalizeUiPrefs({ reduceMotion }).reduceMotion, false, JSON.stringify(reduceMotion));
+  }
+});
+
+test("loadUiPrefs：空存储跟随系统“减少动效”，坏 JSON/数组回默认；saveUiPrefs 持久化归一化结果", () => {
+  const defaults = { density: "comfortable", reduceMotion: false };
+  // Node 无 window/matchMedia → reduceMotion 默认 false
+  assert.equal(UI_PREFS_STORAGE_KEY, "musicx.uiPrefs");
+  assert.deepEqual(loadUiPrefs(createFakeStorage()), defaults);
+  assert.deepEqual(loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: "{broken" })), defaults);
+  assert.deepEqual(loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: "[]" })), defaults);
+  assert.deepEqual(loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: "{}" })), defaults);
+  assert.deepEqual(loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: "null" })), defaults);
+  assert.deepEqual(loadUiPrefs({ getItem() { throw new Error("storage denied"); } }), defaults);
+  assert.deepEqual(loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: JSON.stringify({ density: "compact", reduceMotion: true }) })), { density: "compact", reduceMotion: true });
+  assert.deepEqual(loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: JSON.stringify({ density: "compact" }) })), { density: "compact", reduceMotion: false });
+  assert.deepEqual(loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: JSON.stringify({ density: "weird", reduceMotion: "yes" }) })), defaults);
+
+  // 系统开启“减少动效”：未保存/坏数据/空对象/数组时跟随系统；显式布尔值优先
+  const systemReduce = withFakeWindow(
+    { matchMedia: (query) => ({ matches: query === "(prefers-reduced-motion: reduce)", media: query }) },
+    () => ({
+      empty: loadUiPrefs(createFakeStorage()),
+      broken: loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: "{broken" })),
+      emptyObject: loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: "{}" })),
+      array: loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: "[]" })),
+      savedFalse: loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: JSON.stringify({ density: "compact", reduceMotion: false }) })),
+      savedTrue: loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: JSON.stringify({ density: "compact", reduceMotion: true }) })),
+      // 只写了 density 的旧数据：缺 reduceMotion 时与 theme-boot 一样跟随系统
+      partial: loadUiPrefs(createFakeStorage({ [UI_PREFS_STORAGE_KEY]: JSON.stringify({ density: "compact" }) })),
+    }),
+  );
+  assert.deepEqual(systemReduce.empty, { density: "comfortable", reduceMotion: true });
+  assert.deepEqual(systemReduce.broken, { density: "comfortable", reduceMotion: true });
+  assert.deepEqual(systemReduce.emptyObject, { density: "comfortable", reduceMotion: true });
+  assert.deepEqual(systemReduce.array, { density: "comfortable", reduceMotion: true });
+  assert.deepEqual(systemReduce.savedFalse, { density: "compact", reduceMotion: false });
+  assert.deepEqual(systemReduce.savedTrue, { density: "compact", reduceMotion: true });
+  assert.deepEqual(systemReduce.partial, { density: "compact", reduceMotion: true });
+
+  // matchMedia 抛错 / 无 matchMedia 都按未开启处理
+  assert.deepEqual(
+    withFakeWindow({ matchMedia() { throw new Error("unsupported"); } }, () => loadUiPrefs(createFakeStorage())),
+    defaults,
+  );
+  assert.deepEqual(withFakeWindow({}, () => loadUiPrefs(createFakeStorage())), defaults);
+
+  // saveUiPrefs：归一化后写 musicx.uiPrefs
+  const store = createFakeStorage();
+  assert.deepEqual(saveUiPrefs({ density: "compact", reduceMotion: true }, store), { density: "compact", reduceMotion: true });
+  assert.equal(store.data.get(UI_PREFS_STORAGE_KEY), JSON.stringify({ density: "compact", reduceMotion: true }));
+  assert.deepEqual(saveUiPrefs({ density: "weird", reduceMotion: "yes" }, store), defaults);
+  assert.equal(store.data.get(UI_PREFS_STORAGE_KEY), JSON.stringify(defaults));
+  assert.deepEqual(saveUiPrefs(null, store), defaults);
+  assert.doesNotThrow(() => saveUiPrefs({ density: "compact" }, { setItem() { throw new Error("quota exceeded"); } }));
+});
+
+test("applyUiPrefs：写 data-density/data-motion，persist 控制持久化，缺 setAttribute 不崩溃", () => {
+  const defaults = { density: "comfortable", reduceMotion: false };
+  // 正常写入两个属性 + 持久化
+  const root = createFakeAttributeTarget();
+  const store = createFakeStorage();
+  const applied = applyUiPrefs({ density: "compact", reduceMotion: true }, { root, storage: store });
+  assert.deepEqual(applied, { density: "compact", reduceMotion: true });
+  assert.deepEqual(root.attrs, { "data-density": "compact", "data-motion": "reduce" });
+  assert.equal(store.data.get(UI_PREFS_STORAGE_KEY), JSON.stringify({ density: "compact", reduceMotion: true }));
+
+  // 非法值归一化；persist:false 只写属性不写存储
+  const quietRoot = createFakeAttributeTarget();
+  const quietStore = createFakeStorage();
+  const quiet = applyUiPrefs({ density: "bogus", reduceMotion: "yes" }, { root: quietRoot, storage: quietStore, persist: false });
+  assert.deepEqual(quiet, defaults);
+  assert.deepEqual(quietRoot.attrs, { "data-density": "comfortable", "data-motion": "auto" });
+  assert.equal(quietStore.data.size, 0);
+
+  // persist:false 且默认 root（Node 无 document）不崩
+  assert.deepEqual(applyUiPrefs({ density: "compact" }, { persist: false }), { density: "compact", reduceMotion: false });
+
+  // document 选项：写到其 documentElement
+  const docRoot = createFakeAttributeTarget();
+  const docResult = applyUiPrefs({ density: "compact", reduceMotion: false }, { document: { documentElement: docRoot }, persist: false });
+  assert.deepEqual(docResult, { density: "compact", reduceMotion: false });
+  assert.deepEqual(docRoot.attrs, { "data-density": "compact", "data-motion": "auto" });
+
+  // 假 root 只有 style / 没有 setAttribute / 完全没有 root：安全跳过属性写入
+  assert.doesNotThrow(() => applyUiPrefs({ density: "compact" }, { root: { style: {} }, persist: false }));
+  assert.doesNotThrow(() => applyUiPrefs({ density: "compact" }, { root: {}, persist: false }));
+  assert.deepEqual(applyUiPrefs({ density: "compact" }, { root: null, persist: false }), { density: "compact", reduceMotion: false });
+
+  // 存储异常不影响属性写入、不抛错
+  const failRoot = createFakeAttributeTarget();
+  assert.doesNotThrow(() => applyUiPrefs({ density: "compact", reduceMotion: true }, {
+    root: failRoot,
+    storage: { setItem() { throw new Error("quota exceeded"); } },
+  }));
+  assert.deepEqual(failRoot.attrs, { "data-density": "compact", "data-motion": "reduce" });
+});
+
+test("normalizeTrackTheme / loadTrackTheme / saveTrackTheme：开关与最多 8 个调色板颜色", () => {
+  assert.deepEqual({ ...DEFAULT_TRACK_THEME }, { enabled: false, palette: [] });
+  assert.equal(Object.isFrozen(DEFAULT_TRACK_THEME), true);
+  assert.equal(TRACK_THEME_STORAGE_KEY, "musicx.trackTheme");
+  assert.deepEqual(normalizeTrackTheme(null), { enabled: false, palette: [] });
+  assert.deepEqual(normalizeTrackTheme(undefined), { enabled: false, palette: [] });
+  assert.deepEqual(normalizeTrackTheme({}), { enabled: false, palette: [] });
+  assert.deepEqual(normalizeTrackTheme([]), { enabled: false, palette: [] });
+  assert.deepEqual(normalizeTrackTheme("true"), { enabled: false, palette: [] });
+  // enabled 只认布尔 true
+  assert.equal(normalizeTrackTheme({ enabled: true }).enabled, true);
+  for (const enabled of ["true", 1, {}, [], null, undefined]) {
+    assert.equal(normalizeTrackTheme({ enabled }).enabled, false, JSON.stringify(enabled));
+  }
+  // palette 归一化为 hex、过滤非法值、最多 8 个
+  assert.deepEqual(normalizeTrackTheme({ enabled: true, palette: ["#ABC", "#123456", "red", "#12", null, 123] }), {
+    enabled: true,
+    palette: ["#aabbcc", "#123456"],
+  });
+  assert.deepEqual(normalizeTrackTheme({ palette: "not-an-array" }).palette, []);
+  const nine = ["#22d3ee", "#60a5fa", "#a78bfa", "#f472b6", "#fb7185", "#fb923c", "#fbbf24", "#34d399", "#cbd5e1"];
+  assert.deepEqual(normalizeTrackTheme({ enabled: true, palette: nine }).palette, nine.slice(0, 8));
+
+  // load：空/坏 JSON/数组/异常 → 默认
+  assert.deepEqual(loadTrackTheme(createFakeStorage()), { enabled: false, palette: [] });
+  assert.deepEqual(loadTrackTheme(createFakeStorage({ [TRACK_THEME_STORAGE_KEY]: "{broken" })), { enabled: false, palette: [] });
+  assert.deepEqual(loadTrackTheme(createFakeStorage({ [TRACK_THEME_STORAGE_KEY]: "[]" })), { enabled: false, palette: [] });
+  assert.deepEqual(loadTrackTheme(createFakeStorage({ [TRACK_THEME_STORAGE_KEY]: "null" })), { enabled: false, palette: [] });
+  assert.deepEqual(loadTrackTheme({ getItem() { throw new Error("denied"); } }), { enabled: false, palette: [] });
+  assert.deepEqual(loadTrackTheme(createFakeStorage({
+    [TRACK_THEME_STORAGE_KEY]: JSON.stringify({ enabled: true, palette: ["#AABBCC", "bad"] }),
+  })), { enabled: true, palette: ["#aabbcc", "#bbaadd"] });
+
+  // save：归一化后写回
+  const store = createFakeStorage();
+  const saved = saveTrackTheme({ enabled: true, palette: ["#ABC", "red", "#123456"] }, store);
+  assert.deepEqual(saved, { enabled: true, palette: ["#aabbcc", "#123456"] });
+  assert.equal(store.data.get(TRACK_THEME_STORAGE_KEY), JSON.stringify({ enabled: true, palette: ["#aabbcc", "#123456"] }));
+  assert.deepEqual(saveTrackTheme("nope", store), { enabled: false, palette: [] });
+  assert.equal(store.data.get(TRACK_THEME_STORAGE_KEY), JSON.stringify({ enabled: false, palette: [] }));
+  assert.doesNotThrow(() => saveTrackTheme({ enabled: true }, { setItem() { throw new Error("quota exceeded"); } }));
+});
+
+test("APPEARANCE_SCHEMES：6 个内置方案，appearanceSchemeFromBuiltin 展开主题色与歌词预设", () => {
+  assert.equal(APPEARANCE_SCHEMES.length, 6);
+  assert.deepEqual(APPEARANCE_SCHEMES.map((scheme) => scheme.id), ["midnight", "warm-paper", "studio", "mono", "high-contrast", "mint"]);
+  assert.equal(new Set(APPEARANCE_SCHEMES.map((scheme) => scheme.id)).size, 6);
+  const presetIds = LYRICS_PREVIEW_PRESETS.map((preset) => preset.id);
+  for (const scheme of APPEARANCE_SCHEMES) {
+    assert.equal(typeof scheme.name, "string");
+    assert.ok(scheme.name.trim().length > 0, scheme.id);
+    assert.equal(typeof scheme.description, "string");
+    assert.ok(scheme.description.trim().length > 0, scheme.id);
+    assert.equal(isValidHex(scheme.accent), true, scheme.id);
+    assert.ok(presetIds.includes(scheme.lyricsPreset), `${scheme.id} 的 lyricsPreset 应存在`);
+    const builtin = appearanceSchemeFromBuiltin(scheme.id);
+    assert.deepEqual(Object.keys(builtin), ["id", "name", "builtin", "accent", "lyricsPreviewStyle", "uiPrefs", "trackFollow"]);
+    assert.equal(builtin.id, scheme.id);
+    assert.equal(builtin.name, scheme.name);
+    assert.equal(builtin.builtin, true);
+    assert.equal(builtin.accent, scheme.accent);
+    assert.deepEqual(builtin.lyricsPreviewStyle, lyricsPreviewPresetStyle(scheme.lyricsPreset));
+    assert.equal(builtin.uiPrefs, null); // 内置方案不改界面密度/动效
+    assert.equal(builtin.trackFollow, null); // 内置方案不改轨道配色
+  }
+  for (const bad of ["nope", "", "MIDNIGHT", null, undefined, 1, {}]) {
+    assert.equal(appearanceSchemeFromBuiltin(bad), null, String(bad));
+  }
+  // 每次返回独立对象，修改返回值不影响下一次结果
+  const first = appearanceSchemeFromBuiltin("midnight");
+  first.lyricsPreviewStyle.currentSize = 99;
+  assert.equal(appearanceSchemeFromBuiltin("midnight").lyricsPreviewStyle.currentSize, 22);
+});
+
+test("normalizeAppearanceScheme：名称必填并截断 24 字，缺 id 自动生成，字段归一化", () => {
+  const normalized = normalizeAppearanceScheme({
+    id: "  my-scheme  ",
+    name: "  我的方案  ",
+    accent: "#ABC",
+    lyricsPreviewStyle: { preset: "neon", currentSize: 99, width: 500, showTitle: false },
+    uiPrefs: { density: "compact", reduceMotion: true },
+    trackFollow: true,
+  });
+  assert.equal(normalized.id, "my-scheme");
+  assert.equal(normalized.name, "我的方案");
+  assert.equal(normalized.accent, "#aabbcc");
+  assert.deepEqual(normalized.lyricsPreviewStyle, {
+    preset: "neon",
+    currentSize: 40,
+    nextSize: 13,
+    align: "left",
+    bold: true,
+    showNext: true,
+    currentColor: "auto",
+    nextColor: "auto",
+    background: "#0d1114",
+    opacity: 0.94,
+    width: 500,
+    showTitle: false,
+  });
+  assert.deepEqual(normalized.uiPrefs, { density: "compact", reduceMotion: true });
+  assert.equal(normalized.trackFollow, true);
+
+  // 缺 id → 自动生成 scheme- 前缀；显式 id 去除首尾空白并最多 40 字
+  const auto = normalizeAppearanceScheme({ name: "x" });
+  assert.match(auto.id, /^scheme-[a-z0-9]+$/);
+  assert.equal(normalizeAppearanceScheme({ name: "x", id: "   " }).id.startsWith("scheme-"), true);
+  assert.equal(normalizeAppearanceScheme({ name: "x", id: `  ${"a".repeat(50)}  ` }).id.length, 40);
+
+  // 名称 trim 后最多 24 字
+  const longName = normalizeAppearanceScheme({ name: `  ${"字".repeat(30)}  ` });
+  assert.equal(longName.name.length, 24);
+  assert.equal(longName.name, "字".repeat(24));
+
+  // 缺省字段：主题/歌词/界面偏好/轨道跟随都用默认值
+  const minimal = normalizeAppearanceScheme({ name: "默认方案", accent: "red" });
+  assert.equal(minimal.accent, DEFAULT_ACCENT);
+  assert.deepEqual(minimal.lyricsPreviewStyle, { ...DEFAULT_LYRICS_PREVIEW_STYLE });
+  assert.deepEqual(minimal.uiPrefs, { density: "comfortable", reduceMotion: false });
+  assert.equal(minimal.trackFollow, false);
+
+  // trackFollow 只认布尔 true；浅色背景的歌词透明度下限同样生效
+  assert.equal(normalizeAppearanceScheme({ name: "x", trackFollow: "yes" }).trackFollow, false);
+  assert.equal(normalizeAppearanceScheme({ name: "x", trackFollow: 1 }).trackFollow, false);
+  const paper = normalizeAppearanceScheme({
+    name: "纸面",
+    lyricsPreviewStyle: { background: "#f5efe6", opacity: 0.2, preset: "paper" },
+  });
+  assert.equal(paper.lyricsPreviewStyle.opacity, LIGHT_BACKGROUND_MIN_OPACITY);
+  assert.equal(paper.lyricsPreviewStyle.width, 360);
+  assert.equal(paper.lyricsPreviewStyle.showTitle, true);
+
+  // 非法原始数据一律返回 null
+  for (const bad of [null, undefined, [], "name", 42, true, {}, { name: 123 }, { name: "   " }, { name: "" }]) {
+    assert.equal(normalizeAppearanceScheme(bad), null, JSON.stringify(bad));
+  }
+});
+
+test("loadAppearanceSchemes / saveAppearanceSchemes：过滤非法项、最多 12 个、损坏存储回落空列表", () => {
+  assert.equal(APPEARANCE_SCHEMES_STORAGE_KEY, "musicx.appearanceSchemes");
+  assert.equal(MAX_SAVED_SCHEMES, 12);
+  assert.deepEqual(loadAppearanceSchemes(createFakeStorage()), []);
+  assert.deepEqual(loadAppearanceSchemes(createFakeStorage({ [APPEARANCE_SCHEMES_STORAGE_KEY]: "{broken" })), []);
+  assert.deepEqual(loadAppearanceSchemes(createFakeStorage({ [APPEARANCE_SCHEMES_STORAGE_KEY]: "null" })), []);
+  assert.deepEqual(loadAppearanceSchemes(createFakeStorage({ [APPEARANCE_SCHEMES_STORAGE_KEY]: JSON.stringify({ name: "x" }) })), []);
+  assert.deepEqual(loadAppearanceSchemes({ getItem() { throw new Error("denied"); } }), []);
+
+  // 过滤非法项、保留合法项、归一化字段
+  const loaded = loadAppearanceSchemes(createFakeStorage({
+    [APPEARANCE_SCHEMES_STORAGE_KEY]: JSON.stringify([
+      { id: "a", name: "方案 A", accent: "#ABC" },
+      null,
+      { name: "   " },
+      "junk",
+      { id: "b", name: "方案 B", accent: "#123456", trackFollow: true, lyricsPreviewStyle: { preset: "paper", background: "#f5efe6", opacity: 0.2 } },
+    ]),
+  }));
+  assert.deepEqual(loaded.map((item) => item.id), ["a", "b"]);
+  assert.equal(loaded[0].accent, "#aabbcc");
+  assert.equal(loaded[1].accent, "#123456");
+  assert.equal(loaded[1].trackFollow, true);
+  assert.equal(loaded[1].lyricsPreviewStyle.opacity, LIGHT_BACKGROUND_MIN_OPACITY);
+
+  // 超过 12 个只取前 12 个
+  const many = Array.from({ length: 15 }, (_, index) => ({ id: `s${index}`, name: `方案 ${index}`, accent: "#22d3ee" }));
+  const storedMany = loadAppearanceSchemes(createFakeStorage({
+    [APPEARANCE_SCHEMES_STORAGE_KEY]: JSON.stringify(many),
+  }));
+  assert.equal(storedMany.length, 12);
+  assert.equal(storedMany[0].id, "s0");
+  assert.equal(storedMany[11].id, "s11");
+
+  // save：归一化 + 过滤 + 截断到 12 个，并写回存储
+  const store = createFakeStorage();
+  const saved = saveAppearanceSchemes([
+    { id: "s1", name: "方案一", accent: "#ABC" },
+    { name: "   " },
+    null,
+    "junk",
+    { id: "s2", name: "方案二", accent: "#123456", uiPrefs: { density: "compact" }, trackFollow: true },
+  ], store);
+  assert.deepEqual(saved.map((item) => item.id), ["s1", "s2"]);
+  assert.equal(saved[0].accent, "#aabbcc");
+  assert.deepEqual(saved[1].uiPrefs, { density: "compact", reduceMotion: false });
+  assert.equal(saved[1].trackFollow, true);
+  assert.deepEqual(JSON.parse(store.data.get(APPEARANCE_SCHEMES_STORAGE_KEY)), saved);
+
+  const savedMany = saveAppearanceSchemes(many, store);
+  assert.equal(savedMany.length, 12);
+  assert.equal(savedMany[0].id, "s0");
+  assert.equal(savedMany[11].id, "s11");
+  assert.equal(JSON.parse(store.data.get(APPEARANCE_SCHEMES_STORAGE_KEY)).length, 12);
+  // 非数组 → 保存空列表；存储异常不抛错
+  assert.deepEqual(saveAppearanceSchemes("not-array", store), []);
+  assert.equal(store.data.get(APPEARANCE_SCHEMES_STORAGE_KEY), "[]");
+  assert.doesNotThrow(() => saveAppearanceSchemes([{ name: "x" }], { setItem() { throw new Error("quota exceeded"); } }));
+  assert.doesNotThrow(() => saveAppearanceSchemes([], { setItem() { throw new Error("quota exceeded"); } }));
+});
+
+test("buildAppearanceExport：导出 schema 固定字段并归一化主题/歌词/界面偏好/轨道跟随", () => {
+  assert.equal(APPEARANCE_EXPORT_VERSION, 1);
+  const full = buildAppearanceExport({
+    accent: "#ABC",
+    lyricsPreviewStyle: { preset: "paper", background: "#f5efe6", opacity: 0.2, width: 500, showTitle: false },
+    uiPrefs: { density: "compact", reduceMotion: true },
+    trackFollow: true,
+  });
+  assert.deepEqual(full, {
+    app: "Musicx",
+    version: 1,
+    accent: "#aabbcc",
+    lyricsPreviewStyle: {
+      preset: "paper",
+      currentSize: 20,
+      nextSize: 13,
+      align: "left",
+      bold: true,
+      showNext: true,
+      currentColor: "auto",
+      nextColor: "auto",
+      background: "#f5efe6",
+      opacity: 0.94, // 浅色底抬到不透明度下限
+      width: 500,
+      showTitle: false,
+    },
+    uiPrefs: { density: "compact", reduceMotion: true },
+    trackFollow: true,
+  });
+  assert.deepEqual(Object.keys(full), ["app", "version", "accent", "lyricsPreviewStyle", "uiPrefs", "trackFollow"]);
+
+  // 缺省参数：默认青蓝 + 经典歌词 + 舒适/自动 + 不跟随
+  assert.deepEqual(buildAppearanceExport(), {
+    app: "Musicx",
+    version: 1,
+    accent: DEFAULT_ACCENT,
+    lyricsPreviewStyle: { ...DEFAULT_LYRICS_PREVIEW_STYLE },
+    uiPrefs: { density: "comfortable", reduceMotion: false },
+    trackFollow: false,
+  });
+  assert.deepEqual(buildAppearanceExport({}), buildAppearanceExport());
+
+  // 非法/非布尔值归一化
+  const icky = buildAppearanceExport({
+    accent: "red",
+    lyricsPreviewStyle: { preset: "neon", currentSize: 999, width: 999, showTitle: "no" },
+    uiPrefs: { density: "bogus", reduceMotion: "yes" },
+    trackFollow: "yes",
+  });
+  assert.equal(icky.accent, DEFAULT_ACCENT);
+  assert.equal(icky.lyricsPreviewStyle.currentSize, 40);
+  assert.equal(icky.lyricsPreviewStyle.width, 560);
+  assert.equal(icky.lyricsPreviewStyle.showTitle, true);
+  assert.equal(icky.lyricsPreviewStyle.preset, "neon");
+  assert.deepEqual(icky.uiPrefs, { density: "comfortable", reduceMotion: false });
+  assert.equal(icky.trackFollow, false);
+});
+
+test("parseAppearanceExport：解析并校验外观文件，非法输入抛中文错误", () => {
+  const built = buildAppearanceExport({
+    accent: "#a78bfa",
+    lyricsPreviewStyle: { preset: "neon", width: 500, showTitle: false },
+    uiPrefs: { density: "compact", reduceMotion: true },
+    trackFollow: true,
+  });
+  // 字符串 / 对象两种输入都支持，输出与 buildAppearanceExport 同构
+  assert.deepEqual(parseAppearanceExport(JSON.stringify(built)), built);
+  assert.deepEqual(parseAppearanceExport(built), built);
+  assert.equal(parseAppearanceExport(JSON.stringify(built)).app, "Musicx");
+  assert.equal(parseAppearanceExport(JSON.stringify(built)).version, 1);
+
+  // 缺失可选字段时用默认值；accent 规范化，浅色底透明度下限、宽度上限同样生效
+  const partial = parseAppearanceExport({
+    app: "Musicx",
+    accent: "#ABC",
+    lyricsPreviewStyle: { background: "#f5efe6", opacity: 0.2, width: 999, preset: "paper" },
+  });
+  assert.equal(partial.accent, "#aabbcc");
+  assert.equal(partial.lyricsPreviewStyle.opacity, LIGHT_BACKGROUND_MIN_OPACITY);
+  assert.equal(partial.lyricsPreviewStyle.width, 560);
+  assert.deepEqual(partial.uiPrefs, { density: "comfortable", reduceMotion: false });
+  assert.equal(partial.trackFollow, false);
+  assert.equal(partial.version, 1);
+
+  // 逐类错误：坏 JSON / 非对象 / 非 Musicx / 缺 accent / accent 非法
+  const throwsWith = (input, pattern, label) => {
+    assert.throws(() => parseAppearanceExport(input), pattern, label);
+  };
+  throwsWith("", /不是有效的 JSON 文件/, "空字符串");
+  throwsWith("not json", /不是有效的 JSON 文件/, "坏 JSON");
+  throwsWith("{broken", /不是有效的 JSON 文件/, "截断 JSON");
+  throwsWith("null", /外观文件内容无效/, "null");
+  throwsWith("[]", /外观文件内容无效/, "数组");
+  throwsWith('"text"', /外观文件内容无效/, "字符串");
+  throwsWith("123", /外观文件内容无效/, "数字");
+  throwsWith(JSON.stringify({ app: "Other", accent: "#a78bfa" }), /这不是 Musicx 的外观文件/, "其它 app");
+  throwsWith({ app: "musicx", accent: "#a78bfa" }, /这不是 Musicx 的外观文件/, "app 大小写敏感");
+  throwsWith(JSON.stringify({ app: "Musicx" }), /外观文件缺少有效的主题色/, "缺 accent");
+  throwsWith(JSON.stringify({ app: "Musicx", accent: "red" }), /外观文件缺少有效的主题色/, "accent 非法");
+  throwsWith(JSON.stringify({ app: "Musicx", accent: "#12" }), /外观文件缺少有效的主题色/, "accent 位数不足");
+  throwsWith(JSON.stringify({ app: "Musicx", accent: 123 }), /外观文件缺少有效的主题色/, "accent 非字符串");
+  throwsWith(null, /外观文件内容无效/, "null 对象");
+  throwsWith(undefined, /外观文件内容无效/, "undefined 对象");
+});
+
+test("resolveLyricsPreviewStyle：输出 currentContrast/nextContrast 估算与 width/showTitle", () => {
+  const accent = "#a78bfa";
+  const close = (actual, expected, label) => {
+    assert.ok(Math.abs(actual - expected) < 0.02, `${label}: ${actual} ≈ ${expected}`);
+  };
+
+  const classic = resolveLyricsPreviewStyle(lyricsPreviewPresetStyle("classic"), accent);
+  close(classic.currentContrast, 16.05, "classic current");
+  close(classic.nextContrast, 6.44, "classic next");
+  assert.equal(classic.width, 360);
+  assert.equal(classic.showTitle, true);
+
+  const minimal = resolveLyricsPreviewStyle(lyricsPreviewPresetStyle("minimal"), accent);
+  assert.equal(minimal.width, 320);
+  assert.equal(minimal.showTitle, false);
+  assert.equal(minimal.weight, 500);
+
+  const neon = resolveLyricsPreviewStyle(lyricsPreviewPresetStyle("neon"), accent);
+  close(neon.currentContrast, 7.26, "neon current");
+  close(neon.nextContrast, 6.71, "neon next");
+  // 霓虹光晕只跟“深色底 + 当前句用主题色”，与 preset id 无关
+  assert.equal(neon.shadow, "0 16px 40px rgba(0, 0, 0, 0.55), 0 0 32px rgba(var(--accent-rgb), 0.22)");
+
+  // 高对比预设当前句是白色而非主题色 → 不叠加主题色光晕
+  const contrastPreset = resolveLyricsPreviewStyle(lyricsPreviewPresetStyle("contrast"), accent);
+  assert.equal(contrastPreset.current, "#ffffff");
+  assert.equal(contrastPreset.shadow, "0 16px 40px rgba(0, 0, 0, 0.5)");
+  close(contrastPreset.currentContrast, 21, "contrast current");
+  close(contrastPreset.nextContrast, 15.48, "contrast next");
+
+  const paper = resolveLyricsPreviewStyle(lyricsPreviewPresetStyle("paper"), accent);
+  close(paper.currentContrast, 14.85, "paper current");
+  close(paper.nextContrast, 5.22, "paper next");
+  assert.equal(paper.width, 380);
+
+  // 低对比度自定义色：提示阈值 4.5 会命中
+  const low = resolveLyricsPreviewStyle({ currentColor: "#333333", nextColor: "#444444", background: "#000000" }, accent);
+  close(low.currentContrast, 1.66, "low current");
+  close(low.nextContrast, 2.16, "low next");
+  assert.ok(low.currentContrast < 4.5);
+  assert.ok(low.nextContrast < 4.5);
+});
+
+test("normalizeLyricsPreviewStyle：浮窗宽度裁剪并四舍五入到 10 的倍数，showTitle 仅布尔生效", () => {
+  const widthOf = (raw) => normalizeLyricsPreviewStyle(raw).width;
+  assert.equal(widthOf({}), 360);
+  assert.equal(widthOf({ width: undefined }), 360);
+  assert.equal(widthOf({ width: null }), 360);
+  assert.equal(widthOf({ width: "not-a-number" }), 360);
+  assert.equal(widthOf({ width: 220 }), 220);
+  assert.equal(widthOf({ width: 560 }), 560);
+  assert.equal(widthOf({ width: 100 }), 220);
+  assert.equal(widthOf({ width: 999 }), 560);
+  assert.equal(widthOf({ width: 219 }), 220);
+  assert.equal(widthOf({ width: 225 }), 230);
+  assert.equal(widthOf({ width: 234 }), 230);
+  assert.equal(widthOf({ width: 235 }), 240);
+  assert.equal(widthOf({ width: 355 }), 360);
+  assert.equal(widthOf({ width: "500" }), 500);
+  assert.equal(widthOf({ width: 0 }), 220);
+  assert.equal(widthOf({ width: -50 }), 220);
+
+  assert.equal(normalizeLyricsPreviewStyle({}).showTitle, true);
+  assert.equal(normalizeLyricsPreviewStyle({ showTitle: undefined }).showTitle, true);
+  assert.equal(normalizeLyricsPreviewStyle({ showTitle: false }).showTitle, false);
+  assert.equal(normalizeLyricsPreviewStyle({ showTitle: true }).showTitle, true);
+  for (const bad of ["false", 0, null, "no", {}]) {
+    assert.equal(normalizeLyricsPreviewStyle({ showTitle: bad }).showTitle, true, JSON.stringify(bad));
+  }
+});
+
+test("theme-boot.js：首屏写入 data-density/data-motion，跟随保存的界面偏好与系统“减少动效”", () => {
+  const theme = JSON.stringify({ accent: "#a78bfa" });
+  // 保存的偏好优先：compact + reduce
+  const saved = runThemeBootWithAttrs(theme, { uiPrefs: JSON.stringify({ density: "compact", reduceMotion: true }) });
+  assert.equal(saved.vars["--accent"], "#a78bfa");
+  assert.deepEqual(saved.attrs, { "data-density": "compact", "data-motion": "reduce" });
+
+  // 显式 reduceMotion:false 覆盖系统偏好
+  assert.deepEqual(
+    runThemeBootWithAttrs(theme, {
+      uiPrefs: JSON.stringify({ density: "compact", reduceMotion: false }),
+      matchMedia: true,
+    }).attrs,
+    { "data-density": "compact", "data-motion": "auto" },
+  );
+
+  // 无存储 / 坏 JSON / 空对象 / 数组：密度回落 comfortable，动效跟随系统 matchMedia
+  for (const uiPrefs of [undefined, null, "{broken", "null", "{}", "[]"]) {
+    const result = runThemeBootWithAttrs(theme, { uiPrefs, matchMedia: true });
+    assert.deepEqual(result.attrs, { "data-density": "comfortable", "data-motion": "reduce" }, String(uiPrefs));
+  }
+  // 系统未开启减少动效 → auto
+  assert.deepEqual(runThemeBootWithAttrs(theme, { matchMedia: false }).attrs, {
+    "data-density": "comfortable",
+    "data-motion": "auto",
+  });
+  // 无 matchMedia / 无存储 → comfortable + auto，且脚本不抛错
+  const noMedia = runThemeBootWithAttrs(theme);
+  assert.deepEqual(noMedia.attrs, { "data-density": "comfortable", "data-motion": "auto" });
+  const noStorage = runThemeBootWithAttrs(theme, { omitStorage: true, matchMedia: true });
+  assert.deepEqual(noStorage.attrs, { "data-density": "comfortable", "data-motion": "reduce" });
+  assert.equal(noStorage.vars["--accent"], "#22d3ee");
+  // 非法 density / 非布尔 reduceMotion 回落
+  assert.deepEqual(
+    runThemeBootWithAttrs(theme, { uiPrefs: JSON.stringify({ density: "weird", reduceMotion: "yes" }), matchMedia: true }).attrs,
+    { "data-density": "comfortable", "data-motion": "reduce" },
+  );
+  // 只写 density 的旧数据：boot 侧 reduce 跟随系统（module 侧会回落 false，详见审查）
+  assert.deepEqual(
+    runThemeBootWithAttrs(theme, { uiPrefs: JSON.stringify({ density: "compact" }), matchMedia: true }).attrs,
+    { "data-density": "compact", "data-motion": "reduce" },
+  );
+  // matchMedia 抛错时整个 uiPrefs 块被 catch，不抛错也不写 data-*（主题变量仍写入）
+  const mediaThrows = runThemeBootWithAttrs(theme, { matchMedia: "throw" });
+  assert.deepEqual(mediaThrows.attrs, {});
+  assert.equal(mediaThrows.vars["--accent"], "#a78bfa");
+  assert.equal(mediaThrows.vars["--accent-text"], "#a78bfa");
+  // 假 root 没有 setAttribute：安全跳过属性写入，主题变量照常
+  const noSetter = runThemeBootWithAttrs(theme, {
+    uiPrefs: JSON.stringify({ density: "compact", reduceMotion: true }),
+    noSetAttribute: true,
+  });
+  assert.deepEqual(noSetter.attrs, {});
+  assert.equal(noSetter.vars["--accent"], "#a78bfa");
+  assert.equal(noSetter.vars["--accent-text"], "#a78bfa");
+  // 存储 getItem 抛错（隐私模式）：主题与偏好都回落默认，仍写 attrs
+  const denied = runThemeBootWithAttrs(theme, { throwOnGet: true, matchMedia: true });
+  assert.equal(denied.vars["--accent"], "#22d3ee");
+  assert.equal(denied.vars["--accent-text"], "#22d3ee");
+  assert.deepEqual(denied.attrs, { "data-density": "comfortable", "data-motion": "reduce" });
+});
+
+test("initTheme 在浏览器式环境下应用已保存的主题、界面偏好与歌词样式（且不持久化）", () => {
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, "document");
+  const previousDocument = globalThis.document;
+  const hadLocalStorage = Object.prototype.hasOwnProperty.call(globalThis, "localStorage");
+  const previousLocalStorage = globalThis.localStorage;
+  const vars = {};
+  const attrs = {};
+  const box = createFakeClassListTarget();
+  const root = {
+    style: {
+      setProperty(name, value) {
+        vars[name] = value;
+      },
+    },
+    setAttribute(name, value) {
+      attrs[name] = value;
+    },
+  };
+  const store = createFakeStorage({
+    [THEME_STORAGE_KEY]: JSON.stringify({ accent: "#fb923c" }),
+    [UI_PREFS_STORAGE_KEY]: JSON.stringify({ density: "compact", reduceMotion: true }),
+    [LYRICS_PREVIEW_STYLE_KEY]: JSON.stringify({ ...lyricsPreviewPresetStyle("neon"), width: 500, showTitle: false }),
+  });
+  try {
+    globalThis.document = {
+      documentElement: root,
+      getElementById(id) {
+        return id === "lyricsPreview" ? box : null;
+      },
+    };
+    globalThis.localStorage = store;
+
+    const theme = initTheme();
+    assert.equal(theme.accent, "#fb923c");
+    assert.equal(theme.presetId, "orange");
+    assert.equal(theme.text, "#fb923c");
+    // 8 个主题变量
+    assert.equal(Object.keys(vars).length, 8);
+    assert.equal(vars["--accent"], "#fb923c");
+    assert.equal(vars["--accent-rgb"], "251, 146, 60");
+    assert.equal(vars["--accent-ink"], "#07171a");
+    assert.equal(vars["--accent-text"], "#fb923c");
+    // 界面偏好写到 html 的 data-*
+    assert.deepEqual(attrs, { "data-density": "compact", "data-motion": "reduce" });
+    // 歌词浮窗样式应用到已存在的 #lyricsPreview（neon + width 500 + 隐藏标题栏）
+    assert.equal(box.vars["--lp-current-size"], "22px");
+    assert.equal(box.vars["--lp-bg-rgb"], "7, 11, 14");
+    assert.equal(box.vars["--lp-bg-alpha"], "0.92");
+    assert.equal(box.vars["--lp-current-color"], "#fb923c");
+    assert.equal(box.vars["--lp-width"], "500px");
+    assert.deepEqual(box.classListCalls, [["lp-headless", true]]);
+    // initTheme 只应用、不写存储
+    assert.equal(store.data.get(THEME_STORAGE_KEY), JSON.stringify({ accent: "#fb923c" }));
+    assert.equal(store.data.get(UI_PREFS_STORAGE_KEY), JSON.stringify({ density: "compact", reduceMotion: true }));
+    assert.equal(JSON.parse(store.data.get(LYRICS_PREVIEW_STYLE_KEY)).width, 500);
+    assert.equal(store.data.size, 3);
+  } finally {
+    if (hadDocument) globalThis.document = previousDocument;
+    else delete globalThis.document;
+    if (hadLocalStorage) globalThis.localStorage = previousLocalStorage;
+    else delete globalThis.localStorage;
+    // 恢复模块内主题缓存，避免影响其他用例
+    applyTheme(DEFAULT_ACCENT, { root: null, persist: false });
+  }
+  assert.equal(accentColor(), DEFAULT_ACCENT);
+});
+
+test("外观方案 id 去重与导入校验：自动 id 不撞、缺 app/坏版本/坏歌词样式被拒绝", () => {
+  // 同一毫秒内生成多个自动 id 也不重复
+  const autos = [
+    normalizeAppearanceScheme({ name: "A" }),
+    normalizeAppearanceScheme({ name: "B" }),
+    normalizeAppearanceScheme({ name: "C" }),
+  ];
+  assert.equal(new Set(autos.map((item) => item.id)).size, 3);
+  for (const item of autos) assert.match(item.id, /^scheme-[a-z0-9]+$/);
+
+  // 重复的手工 id：保存与读取时补后缀，避免按 id 应用/删除误伤
+  const store = createFakeStorage();
+  const saved = saveAppearanceSchemes([
+    { id: "dup", name: "A" },
+    { id: "dup", name: "B" },
+    { id: "dup", name: "C" },
+  ], store);
+  assert.deepEqual(saved.map((item) => item.id), ["dup", "dup-1", "dup-2"]);
+  assert.deepEqual(loadAppearanceSchemes(store).map((item) => item.id), ["dup", "dup-1", "dup-2"]);
+
+  // 无 id 的存储项加载后也互不重复
+  const store2 = createFakeStorage({
+    [APPEARANCE_SCHEMES_STORAGE_KEY]: JSON.stringify([{ name: "A" }, { name: "B" }]),
+  });
+  const loaded = loadAppearanceSchemes(store2);
+  assert.equal(loaded.length, 2);
+  assert.notEqual(loaded[0].id, loaded[1].id);
+
+  // build 空/非对象输入不抛
+  assert.deepEqual(buildAppearanceExport(null), buildAppearanceExport());
+  assert.deepEqual(buildAppearanceExport("x"), buildAppearanceExport());
+
+  // 严格校验：必须带 app="Musicx"；版本缺失默认 1，非法/过高拒绝；歌词样式必须是对象
+  assert.throws(() => parseAppearanceExport({ accent: "#a78bfa" }), /这不是 Musicx 的外观文件/);
+  assert.throws(() => parseAppearanceExport({ app: "", accent: "#a78bfa" }), /这不是 Musicx 的外观文件/);
+  assert.throws(() => parseAppearanceExport({ app: "Musicx", accent: "#a78bfa", version: 99 }), /不支持的外观文件版本：99/);
+  assert.throws(() => parseAppearanceExport({ app: "Musicx", accent: "#a78bfa", version: "1" }), /不支持的外观文件版本/);
+  assert.throws(() => parseAppearanceExport({ app: "Musicx", accent: "#a78bfa", lyricsPreviewStyle: "x" }), /歌词样式格式无效/);
+  assert.equal(parseAppearanceExport({ app: "Musicx", accent: "#a78bfa", version: 1 }).lyricsPreviewStyle.preset, "classic");
 });

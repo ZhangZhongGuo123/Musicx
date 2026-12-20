@@ -113,7 +113,7 @@ body.tools-page::-webkit-scrollbar-thumb:hover {
 }
 
 .tools-top .back:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: rgba(var(--accent-rgb), 0.5);
 }
 
@@ -155,7 +155,7 @@ body.tools-page::-webkit-scrollbar-thumb:hover {
 .tools-head .gpu-line {
   margin-top: 3px;
   font-size: 11px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .tools-head-actions {
@@ -259,7 +259,7 @@ body.tools-page::-webkit-scrollbar-thumb:hover {
 }
 
 .tool-state.ok {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: rgba(var(--accent-rgb), 0.4);
   background: rgba(var(--accent-rgb), 0.07);
 }
@@ -324,7 +324,7 @@ body.tools-page::-webkit-scrollbar-thumb:hover {
 }
 
 .tool-btn:hover {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: rgba(var(--accent-rgb), 0.5);
 }
 
@@ -343,7 +343,7 @@ body.tools-page::-webkit-scrollbar-thumb:hover {
 }
 
 .tools-link {
-  color: var(--accent);
+  color: var(--accent-text);
   text-decoration: none;
   font-size: 12px;
 }
@@ -391,7 +391,7 @@ body.tools-page .tools-task .tools-log {
 }
 
 .tools-task-close:hover {
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .tools-task-head {
@@ -406,7 +406,7 @@ body.tools-page .tools-task .tools-log {
   color: #9aa7b1;
 }
 
-.tools-task-head span:last-child { color: var(--accent); }
+.tools-task-head span:last-child { color: var(--accent-text); }
 
 .tools-progress {
   height: 3px;
@@ -479,7 +479,7 @@ body.tools-page .tools-task .tools-log {
 
 .catalog-tab.active {
   background: rgba(var(--accent-rgb), 0.12);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .catalog-search {
@@ -590,7 +590,7 @@ body.tools-page .tools-task .tools-log {
 }
 
 .catalog-badge.ok {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: rgba(var(--accent-rgb), 0.35);
 }
 
@@ -763,7 +763,7 @@ body.tools-page .tools-task .tools-log {
 }
 
 .mm-summary b {
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 600;
 }
 
@@ -874,7 +874,7 @@ body.tools-page .tools-task .tools-log {
 }
 
 .mm-tag.mm-source-user {
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: rgba(var(--accent-rgb), 0.35);
 }
 
@@ -1036,7 +1036,7 @@ body.tools-page .tools-task .tools-log {
 
 .mm-dir::before {
   content: "\25B8";
-  color: var(--accent);
+  color: var(--accent-text);
   font-size: 10px;
 }
 
