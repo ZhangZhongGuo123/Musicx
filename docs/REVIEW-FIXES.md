@@ -42,6 +42,7 @@
 - **FFmpeg / ffprobe**：`tests/fixtures.py` 提供 `ffmpeg_available()`；`AssetApiTest.test_upload_registers_asset` 与 `VideoImportTest` 在缺少 ffmpeg/ffprobe 时 `skipUnless`，`_make_video` 额外捕获 `OSError` 并在生成失败（如缺 `libx264`）时 `skipTest`。
 - `tests/test_sample_stream.py` 原本就按 `shutil.which("ffmpeg")` 跳过；纯逻辑测试不依赖这些工具。
 - 跨平台：`tests/test_tool_status.py` 的 `setup_environment` 期望路径改为 `str(Path("C:/app"))` 形式，避免在 ubuntu 上因路径分隔符差异失败（Windows 结果不变）。
+- 跨平台：`tests/test_pymss.py` 原来用 `/m/pymss` 模拟模型目录，而下载命令与 provider.plan 会对其执行 `mkdir`；Linux runner 上 `/m` 不可写导致 2 个 ERROR。现改用 `tempfile.TemporaryDirectory()` 生成可写目录，并补充“目录已创建/缺失运行环境时不创建”的断言。
 
 ## 6. CI
 
@@ -49,6 +50,8 @@
 
 - Python 3.11 / 3.12（`ubuntu-latest`）：apt 安装 `ffmpeg`（运行 `ffmpeg -version` / `ffprobe -version` 检查）→ `pip install -r requirements.txt` → `python -m unittest discover -s tests -v`。
 - Node 20：`node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs`。
+
+首次推送后的 GitHub Actions 实跑（run `50638387992`）：**Node 20 通过**；Python 3.11 / 3.12 各失败 2 项，均为 `tests/test_pymss.py` 的 `/m` 模拟目录在 Linux 上 `mkdir` 无权限（`PermissionError: '/m'`），与业务代码无关。已把该测试改用临时目录（见第 5 节），并重新触发 CI。
 
 ## 验证记录（本机 Windows + 空库克隆副本）
 
@@ -65,6 +68,6 @@
 
 说明与假设：
 
-- 本机无法启动 ubuntu 运行器，CI 未在本地实跑；`test_tool_status.py` 的路径断言已按平台构造，`libx264` 视频用例在缺编码器时会跳过，其余用例已按 Linux 行为逐项核对（路径分隔符、POSIX 权限测试会实际执行）。
+- 本机无法启动 ubuntu 运行器；跨平台问题以 GitHub Actions 实跑结果为准（首次实跑暴露的 `test_pymss` 路径问题已修复）。`test_tool_status.py` 的路径断言已按平台构造，`libx264` 视频用例在缺编码器时会跳过，其余用例已按 Linux 行为逐项核对（路径分隔符、POSIX 权限测试会实际执行）。
 - `ubuntu-latest` 的 apt `ffmpeg` 通常带 `libx264`，此时视频用例会实际执行；若 runner 的 FFmpeg 不含 `libx264`，会按设计跳过而不是失败。
 - 主题色与桌面歌词预览样式功能及对应 Node 测试已随本轮一并合入（`static/js/theme.js`、`theme-boot.js`、`appearance.js`、`static/css/theme.css`、`appearance.css` 及 `tests/frontend_modules_test.mjs` 新增 28 项），README 的外观章节与最终实现一致；Node 最终计数为 63 项。`static/` 的改动由 lead 负责，本文件只记录审查遗留项。

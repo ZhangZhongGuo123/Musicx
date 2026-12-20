@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,40 +45,54 @@ class PymssInferArgsTest(unittest.TestCase):
 
 
 class PymssDownloadCommandTest(unittest.TestCase):
+    def setUp(self):
+        # 下载命令会对模型目录执行 mkdir(parents=True)；用临时目录，避免 Linux 下 /m 不可写
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.models_dir = Path(self._tmp.name) / "pymss-models"
+
     def test_download_puts_model_dir_after_subcommand(self):
         fake_python = Path(sys.executable)
-        with patch.object(musicx, "pymss_paths", return_value=(fake_python, Path("/m/pymss"))):
+        with patch.object(musicx, "pymss_paths", return_value=(fake_python, self.models_dir)):
             args = musicx._model_download_command("pymss", "UVR-DeNoise-Lite.pth")
         self.assertIn("download", args)
         self.assertLess(args.index("download"), args.index("--model-dir"))
-        self.assertEqual(args[args.index("--model-dir") + 1], str(Path("/m/pymss")))
+        self.assertEqual(args[args.index("--model-dir") + 1], str(self.models_dir))
         self.assertEqual(args[-1], "UVR-DeNoise-Lite.pth")
+        self.assertTrue(self.models_dir.is_dir())
 
     def test_missing_runtime_is_a_clear_error(self):
         with patch.object(
-            musicx, "pymss_paths", return_value=(Path("/nowhere/python.exe"), Path("/m"))
+            musicx, "pymss_paths", return_value=(Path("/nowhere/python.exe"), self.models_dir)
         ):
             with self.assertRaises(RuntimeError) as ctx:
                 musicx._model_download_command("pymss", "x.pth")
         self.assertIn("PyMSS 运行环境未安装", str(ctx.exception))
+        self.assertFalse(self.models_dir.exists())
 
 
 class PymssProviderPlanTest(unittest.TestCase):
     def test_plan_reuses_shared_arg_builder(self):
         provider = pymss_provider.PymssProvider()
-        with (
-            patch.object(provider, "_python", return_value=Path("/env/python.exe")),
-            patch.object(provider, "_models_dir", return_value=Path("/m/pymss")),
-        ):
-            plan = provider.plan(
-                model="UVR-DeNoise-Lite.pth",
-                source=Path("/tmp/in.wav"),
-                output_dir=Path("/tmp/out"),
-                device="cuda",
-            )
-        self.assertIn("infer", plan.argv)
-        self.assertLess(plan.argv.index("infer"), plan.argv.index("--model-dir"))
-        self.assertEqual(plan.argv[plan.argv.index("--device") + 1], "cuda")
+        with tempfile.TemporaryDirectory() as tmp:
+            models_dir = Path(tmp) / "pymss-models"
+            output_dir = Path(tmp) / "out"
+            with (
+                patch.object(provider, "_python", return_value=Path(sys.executable)),
+                patch.object(provider, "_models_dir", return_value=models_dir),
+            ):
+                plan = provider.plan(
+                    model="UVR-DeNoise-Lite.pth",
+                    source=Path(tmp) / "in.wav",
+                    output_dir=output_dir,
+                    device="cuda",
+                )
+            self.assertIn("infer", plan.argv)
+            self.assertLess(plan.argv.index("infer"), plan.argv.index("--model-dir"))
+            self.assertEqual(plan.argv[plan.argv.index("--device") + 1], "cuda")
+            self.assertEqual(plan.argv[plan.argv.index("--model-dir") + 1], str(models_dir))
+            self.assertTrue(models_dir.is_dir())
+            self.assertTrue(output_dir.is_dir())
 
 
 if __name__ == "__main__":
