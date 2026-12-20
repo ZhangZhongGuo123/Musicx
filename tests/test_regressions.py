@@ -334,6 +334,36 @@ class WaveCacheRegressionTest(unittest.TestCase):
                 self.assertTrue(paths[1].exists())
                 self.assertTrue(paths[2].exists())
 
+    def test_build_cache_does_not_persist_pcm_by_default(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            base = Path(temp_dir)
+            source = base / "source.wav"
+            source.write_bytes(b"source")
+            cache = base / "cache"
+            cache.mkdir()
+            samples = waveform_cache.array("h", [100, -100, 200, -200])
+
+            with (
+                patch.object(waveform_cache, "PEAK_DIR", cache),
+                patch.object(
+                    waveform_cache,
+                    "probe_audio",
+                    return_value={"duration": 0.001, "sample_rate": 8000},
+                ),
+                patch.object(
+                    waveform_cache,
+                    "decode_mono_pcm",
+                    return_value=samples,
+                ),
+            ):
+                meta = waveform_cache.build_wave_cache("asset", source, 8000)
+                paths = waveform_cache.wave_paths("asset")
+                self.assertIsNotNone(meta)
+                self.assertFalse(meta["pcm"])
+                self.assertTrue(paths[0].exists())
+                self.assertTrue(paths[1].exists())
+                self.assertFalse(paths[2].exists())
+
 
 class SeparationRuntimeBindingsTest(unittest.TestCase):
     def test_remix_worker_bindings_are_available(self):

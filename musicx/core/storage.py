@@ -13,7 +13,7 @@ from typing import Callable
 
 
 ORPHAN_SCAN_DIRS = frozenset({"assets", "peaks", "spectra"})
-_CLEANUP_CATEGORIES = ORPHAN_SCAN_DIRS | {"derived"}
+_CLEANUP_CATEGORIES = ORPHAN_SCAN_DIRS | {"derived", "pcm"}
 
 _asset_dir: Callable[[], Path] | None = None
 _peak_dir: Callable[[], Path] | None = None
@@ -85,6 +85,8 @@ def _orphan_cache_files(
     for path in folder.iterdir():
         if not path.is_file():
             continue
+        if path.suffix.lower() == ".pcm":
+            continue
         asset_id = path.name.split(".")[0].split("_")[0]
         if asset_id in asset_ids:
             continue
@@ -92,6 +94,21 @@ def _orphan_cache_files(
         if entry["age_hours"] < min_age_hours:
             continue
         files.append(entry)
+    return files
+
+
+def _stale_pcm_files(folder: Path, min_age_hours: float) -> list[dict]:
+    """PCM is a rebuildable sample-view cache, even when its asset is active."""
+    now = time.time()
+    files = []
+    if not folder.is_dir():
+        return files
+    for path in folder.glob("*.pcm"):
+        if not path.is_file():
+            continue
+        entry = _file_entry(path, now)
+        if entry["age_hours"] >= min_age_hours:
+            files.append(entry)
     return files
 
 
@@ -132,12 +149,12 @@ def _referenced_paths(extra_paths: set[str] | None = None) -> set[str]:
     return refs
 
 
-def _dir_usage(folder: Path) -> dict:
+def _dir_usage(folder: Path, suffix: str | None = None) -> dict:
     total = 0
     count = 0
     if folder.is_dir():
         for path in folder.rglob("*"):
-            if path.is_file():
+            if path.is_file() and (suffix is None or path.suffix.lower() == suffix):
                 total += path.stat().st_size
                 count += 1
     return {"bytes": total, "files": count}
@@ -156,6 +173,7 @@ def _scan_categories(min_age_hours: float) -> tuple[dict[str, list[dict]], tuple
     categories = {
         "assets": _orphan_asset_files(asset_dir, refs, min_age_hours),
         "peaks": _orphan_cache_files(peak_dir, asset_ids, min_age_hours),
+        "pcm": _stale_pcm_files(peak_dir, min_age_hours),
         "spectra": _orphan_cache_files(spectra_dir, asset_ids, min_age_hours),
         "derived": _orphan_derived_files(export_dir, refs, min_age_hours),
     }
@@ -182,6 +200,7 @@ def scan_storage(min_age_hours: float = 6.0, include_items: bool = True) -> dict
         "usage": {
             "assets": _dir_usage(paths[0]),
             "peaks": _dir_usage(paths[1]),
+            "pcm": _dir_usage(paths[1], ".pcm"),
             "spectra": _dir_usage(paths[2]),
             "derived": _dir_usage(paths[3]),
         },
@@ -189,7 +208,7 @@ def scan_storage(min_age_hours: float = 6.0, include_items: bool = True) -> dict
 
 
 def cleanup_storage(categories: list[str], min_age_hours: float = 6.0) -> dict:
-    """Delete selected orphan categories and return the actual reclaim result."""
+    """Delete selected orphan files and stale rebuildable PCM caches."""
     selected = [name for name in categories if name in _CLEANUP_CATEGORIES]
     files, paths = _scan_categories(min_age_hours)
     export_dir = paths[3]

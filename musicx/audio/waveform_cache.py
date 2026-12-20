@@ -344,12 +344,13 @@ def build_wave_cache(
 
     # PCM 切片：采样级视图直接 seek，不再启动 ffmpeg
     pcm_written = False
-    try:
-        with tmp_pcm.open("wb") as handle:
-            handle.write(samples.tobytes())
-        pcm_written = True
-    except OSError:
-        tmp_pcm.unlink(missing_ok=True)
+    if require_pcm:
+        try:
+            with tmp_pcm.open("wb") as handle:
+                handle.write(samples.tobytes())
+            pcm_written = True
+        except OSError:
+            tmp_pcm.unlink(missing_ok=True)
 
     new_meta = {
         "v": WAVE_VERSION,

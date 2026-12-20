@@ -187,16 +187,26 @@ class StorageGcTest(DatabaseTest):
         derived_orphan.write_bytes(b"d" * 2000)
         os.utime(derived_orphan, (stale, stale))
 
+        stale_pcm = musicx.PEAK_DIR / "keep.pcm"
+        stale_pcm.write_bytes(b"p" * 4000)
+        os.utime(stale_pcm, (stale, stale))
+        fresh_pcm = musicx.PEAK_DIR / "keep-fresh.pcm"
+        fresh_pcm.write_bytes(b"f" * 1000)
+
         report = musicx.scan_storage(6.0, include_items=False)
         self.assertEqual(report["categories"]["assets"]["count"], 1)
         self.assertEqual(report["categories"]["derived"]["count"], 1)
+        self.assertEqual(report["categories"]["pcm"]["count"], 1)
+        self.assertEqual(report["usage"]["pcm"]["bytes"], 5000)
 
-        result = musicx.cleanup_storage(["assets", "derived"], 6.0)
-        self.assertEqual(result["removed"], 2)
+        result = musicx.cleanup_storage(["assets", "derived", "pcm"], 6.0)
+        self.assertEqual(result["removed"], 3)
         self.assertTrue(referenced.exists())
         self.assertFalse(old_orphan.exists())
         self.assertTrue(fresh_orphan.exists())
         self.assertFalse(derived_orphan.exists())
+        self.assertFalse(stale_pcm.exists())
+        self.assertTrue(fresh_pcm.exists())
 
     def _restore_dirs(self, original):
         (musicx.ASSET_DIR, musicx.PEAK_DIR, musicx.SPEC_DIR, musicx.EXPORT_DIR) = original

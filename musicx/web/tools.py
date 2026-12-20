@@ -570,7 +570,7 @@ def api_storage():
 
 @bp.post("/api/storage/cleanup")
 def api_storage_cleanup():
-    """删除未被数据库引用的素材缓存与分轨产物。"""
+    """删除未引用的文件及过期、可重建的 PCM 缓存。"""
     data = request.get_json(silent=True) or {}
     categories = data.get("categories")
     if not isinstance(categories, list) or not categories:

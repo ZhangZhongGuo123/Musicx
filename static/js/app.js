@@ -702,35 +702,48 @@ async function cleanupTracks() {
 }
 
 async function openStorageCleanup() {
-  setStatus("正在扫描未引用的文件…");
+  setStatus("正在统计存储占用和可清理文件…");
   try {
     const report = await api.getStorage(6);
     const total = report.total || { count: 0, bytes: 0 };
+    const usage = report.usage || {};
+    const diskText = [
+      `素材 ${formatBytes(usage.assets?.bytes || 0)}`,
+      `波形 ${formatBytes(usage.peaks?.bytes || 0)}（PCM ${formatBytes(usage.pcm?.bytes || 0)}）`,
+      `频谱 ${formatBytes(usage.spectra?.bytes || 0)}`,
+      `分轨产物 ${formatBytes(usage.derived?.bytes || 0)}`,
+    ].join("；");
     if (!total.count) {
-      setStatus("没有可清理的残留文件", "ok");
+      setStatus(`没有满足清理条件的文件。当前占用：${diskText}`, "ok");
       return;
     }
-    const names = { assets: "素材", peaks: "波形缓存", spectra: "频谱缓存", derived: "分轨产物" };
+    const names = {
+      assets: "孤儿素材",
+      peaks: "孤儿波形缓存",
+      pcm: "过期 PCM 采样缓存",
+      spectra: "孤儿频谱缓存",
+      derived: "未登记分轨产物",
+    };
     const detail = Object.entries(report.categories || {})
       .filter(([, value]) => value.count)
-      .map(([key, value]) => `${names[key] || key} ${value.count} 个`)
+      .map(([key, value]) => `${names[key] || key} ${value.count} 个 / ${formatBytes(value.bytes)}`)
       .join("，");
-    const mega = (total.bytes / 1048576).toFixed(1);
     const ok = await askConfirm(
-      "清理未引用文件",
-      `发现 ${total.count} 个未被引用的文件（约 ${mega} MB）：${detail}\n\n`
-      + "不会删除导出成品、正在使用的素材和最近 6 小时内的文件。继续清理？",
+      "存储占用与清理",
+      `当前占用：${diskText}\n\n`
+      + `可清理 ${total.count} 个文件（${formatBytes(total.bytes)}）：${detail}\n\n`
+      + "只清理未登记的残留文件和超过 6 小时的 PCM 采样缓存。PCM 是可丢弃缓存；清理后采样级查看会从原素材按需解码，可能稍慢。"
+      + "不会删除素材库已登记的分轨、项目引用素材或导出成品。继续？",
       { confirmText: "开始清理" },
     );
     if (!ok) {
       setStatus("已取消清理");
       return;
     }
-    const result = await api.cleanupStorage(["assets", "peaks", "spectra", "derived"], 6);
-    setStatus(
-      `已清理 ${result.removed} 个文件，释放 ${(result.bytes / 1048576).toFixed(1)} MB`,
-      "ok",
-    );
+    const result = await api.cleanupStorage(["assets", "peaks", "pcm", "spectra", "derived"], 6);
+    const message = `已清理 ${result.removed} 个文件，释放 ${formatBytes(result.bytes)}`
+      + (result.failed?.length ? `；${result.failed.length} 个文件未能清理：${result.failed[0]}` : "");
+    setStatus(message, result.failed?.length ? "warn" : "ok");
     await syncProject({ preserveView: true });
   } catch (error) {
     setStatus(`存储清理失败：${error.message}`, "error");
