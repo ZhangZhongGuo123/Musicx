@@ -10036,7 +10036,7 @@ async function applyPlayRate(value) {
     }
   }
   if (Math.abs(rate - 1) > 0.001) {
-    setStatus(`监听速度 ${rate}×（不影响工程与导出）`);
+    setStatus(`监听速度 ${rate}×（不改变工程与导出；监听会改变音调）`);
   } else {
     setStatus("监听速度已恢复正常");
   }

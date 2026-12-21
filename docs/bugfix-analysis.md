@@ -98,3 +98,36 @@ html, body {
 ### 影响范围
 
 只改首次配置页的滚动样式，不改配置字段、保存格式或工具页样式。
+
+## 4. 监听速度变化导致音调变化
+
+### 现象
+
+调整走带区的监听速度后，监听音调随速度升高或降低。
+
+### 代码位置
+
+`static/js/player.js` 的 `Player.play()`；`static/index.html` 的 `#playRate` 提示；`static/js/app.js` 的 `applyPlayRate()` 状态提示；`README.md` 的“监听速度”小节。
+
+### 根因
+
+`player.js` 原注释写着“preservesPitch 默认 true：变速不变调”，但 `preservesPitch` 是 `HTMLMediaElement`（`<audio>` / `<video>`）的属性，`AudioBufferSourceNode` 没有这个属性。代码只设置了 `source.playbackRate.value = rate`，Web Audio 源节点变速必然改变音调。界面和 README 也据此写了错误的“变速不变调”承诺。
+
+### 修复
+
+- 修正 `player.js` 注释，明确 `AudioBufferSourceNode` 无 `preservesPitch`、监听变速必然变调。
+- `#playRate` 的 `title` 与 `applyPlayRate()` 的状态栏改为“监听会改变音调”。
+- README 把“变速不变调”改成“画面与歌词仍同步”，并明确导出链路的 rubberband / `atempo` 是独立 FFmpeg 处理，不受监听速度影响。
+- 时间拉伸保持音高（SoundTouch / Rubber Band WASM 等）列为后续项，本次不实现，也不声称已修复。
+
+### 验证
+
+`tests/bugfix_regression_test.mjs` 检查播放器注释、UI 文案、README 表述，断言没有残留的“默认 preservesPitch / 变速不变调”承诺，并确认后续项被如实标注。
+
+### 影响范围
+
+只改注释与文案，不改播放时钟、调度算法、音频导出链路或配置格式。现有 `tests/player_rate_test.mjs` 关于速率换算的行为保持不变。
+
+### 后续项（未实现）
+
+在 Web Audio 监听路径引入时间拉伸算法，使监听变速也能保持音高；实现前请按当前文案理解监听行为。

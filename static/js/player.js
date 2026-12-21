@@ -293,14 +293,16 @@ export class Player {
       this._touchBuffer(clip.asset_id);
       const source = ctx.createBufferSource();
       source.buffer = buffer;
-      // preservesPitch 默认 true：变速不变调，和"伸缩（保持音高）"的处理链一致
+      // AudioBufferSourceNode 没有 preservesPitch（那是 HTMLMediaElement 的属性）。
+      // playbackRate 直接改重采样率，监听变速必然变调；导出链路的 rubberband /
+      // atempo 是独立的 FFmpeg 处理，不受这里影响。
       source.playbackRate.value = rate;
 
       const gainNode = ctx.createGain();
       const clipGain = ctx.createGain();
       clipGain.gain.value = Math.max(0, clip.gain ?? 1);
       this.clipGains.set(clip.id, clipGain);
-      // 素材时间 → AudioContext 时间要除以 rate；playbackRate 只负责音高，
+      // 素材时间 → AudioContext 时间要除以 rate；playbackRate 同时改变时长与音高，
       // 单独设它不会让 offset / duration 的意思保持一致
       const when = clip.start > from ? now + (clip.start - from) / rate : now;
       const offset = clip.src_in + Math.max(0, from - clip.start);

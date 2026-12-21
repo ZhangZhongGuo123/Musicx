@@ -163,3 +163,51 @@ test("bugfix 3：首次配置页覆盖 body 的 overflow:hidden", () => {
     "setup 页没有 tools-page 类，不能依赖 tools.css 的覆盖",
   );
 });
+
+test("bugfix 4：监听变速如实标注会变调，不声称已实现 preservesPitch", () => {
+  const player = source("static/js/player.js");
+  const index = source("static/index.html");
+  const app = source("static/js/app.js");
+  const readme = source("README.md");
+
+  assert.match(
+    player,
+    /AudioBufferSourceNode 没有 preservesPitch/,
+    "播放器注释指出 AudioBufferSourceNode 没有该属性",
+  );
+  assert.doesNotMatch(
+    player,
+    /preservesPitch 默认 true/,
+    "错误的“默认不变调”注释已移除",
+  );
+  assert.match(
+    index,
+    /id="playRate"[^>]*title="[^"]*监听会改变音调[^"]*"/,
+    "速度下拉框提示监听会改变音调",
+  );
+  assert.doesNotMatch(
+    index,
+    /id="playRate"[^>]*title="[^"]*变速不变调/,
+    "速度下拉框不再标称变速不变调",
+  );
+  assert.match(
+    app,
+    /监听速度 \$\{rate\}×（不改变工程与导出；监听会改变音调）/,
+    "状态栏提示变速会变调",
+  );
+  assert.doesNotMatch(
+    readme,
+    /\*\*变速不变调\*\*/,
+    "README 不再把监听速度描述成变速不变调",
+  );
+  assert.match(
+    readme,
+    /rubberband \/ `atempo`[\s\S]*?不受监听速度影响/,
+    "README 说明导出链路不受监听速度影响",
+  );
+  assert.match(
+    readme,
+    /尚未实现，属于后续项/,
+    "时间拉伸保持音高明确列为后续项",
+  );
+});

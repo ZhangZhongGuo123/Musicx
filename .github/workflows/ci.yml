@@ -63,7 +63,7 @@ jobs:
       - name: Run frontend module tests
         run: |
           node --version
-          node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
+          node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs
 
   e2e:
     name: E2E appearance smoke (headless Chrome / CDP)
