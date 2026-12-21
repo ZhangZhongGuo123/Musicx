@@ -107,3 +107,34 @@ test("bugfix 1：低缩放跟随不再把 viewOrigin 量化成粗粒度阶梯", 
     "时间到像素的映射继续使用浮点原点，像素对齐留给绘制阶段",
   );
 });
+
+test("bugfix 2：歌词轨点击不 seek，波形/时间尺仍可 seek", () => {
+  // 用最小的 timeline 桩验证 canSeekAtY 的判定：28..100 是歌词轨，其余是波形/时间尺。
+  const fakeTimeline = {
+    lyricLaneAt(y) {
+      return y >= 28 && y < 100 ? 0 : null;
+    },
+  };
+  const canSeek = (y) => Timeline.prototype.canSeekAtY.call(fakeTimeline, y);
+
+  assert.equal(canSeek(40), false, "歌词轨内的 y 不允许移动播放头");
+  assert.equal(canSeek(10), true, "时间尺区域仍允许 seek");
+  assert.equal(canSeek(120), true, "音频轨区域仍允许 seek");
+
+  const appSource = source("static/js/app.js");
+  assert.match(
+    appSource,
+    /function seekFromTimeline\(time, y\) \{[\s\S]*?timeline\.canSeekAtY\(y\)/,
+    "时间线 seek 统一走歌词轨守卫",
+  );
+  assert.match(
+    appSource,
+    /seekFromTimeline\(hit\.time, point\.y\)/,
+    "时间尺点击仍进入 seek 入口",
+  );
+  assert.doesNotMatch(
+    appSource,
+    /seek\(Math\.max\(0, currentMarquee\.time \|\| 0\)\)/,
+    "歌词轨 marquee 结束时的无条件 seek 已移除",
+  );
+});

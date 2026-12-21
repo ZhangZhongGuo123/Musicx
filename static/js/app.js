@@ -835,6 +835,14 @@ function pointOf(event) {
   return { x: event.clientX - rect.left, y: event.clientY - rect.top };
 }
 
+// 时间线点击 seek 的统一入口：歌词轨只用于选句/拖动/框选，不移动播放头；
+// 波形/时间尺/标记等位置照常 seek。canSeekAtY 内部用 timeline.lyricLaneAt(y) 判断。
+function seekFromTimeline(time, y) {
+  if (!timeline.canSeekAtY(y)) return false;
+  seek(Math.max(0, time));
+  return true;
+}
+
 function updateGotoPreview() {
   const preview = $("gotoPreview");
   if (!preview) return;
@@ -6098,7 +6106,7 @@ canvas.addEventListener("pointerdown", (event) => {
   }
 
   if (hit.type === "marker") {
-    seek(hit.marker.time);
+    seekFromTimeline(hit.marker.time, point.y);
     return;
   }
 
@@ -6110,7 +6118,7 @@ canvas.addEventListener("pointerdown", (event) => {
       updatePlayButton();
     }
     canvas.setPointerCapture(event.pointerId);
-    seek(hit.time);
+    seekFromTimeline(hit.time, point.y);
     canvas.style.cursor = CURSOR_TIME;
     return;
   }
@@ -6645,7 +6653,9 @@ async function finishDrag(event) {
         clearLyricSelection();
       }
       if (currentMarquee.lyric && !additive) {
-        seek(Math.max(0, currentMarquee.time || 0));
+        // 之前这里无条件 seek，点歌词轨任意空白都会把播放头挪过去。
+        // 统一走时间线守卫：命中歌词轨时 canSeekAtY 返回 false，播放头不动。
+        seekFromTimeline(currentMarquee.time || 0, pointOf(event).y);
       }
       renderInspector();
       renderTrackHeaders();
