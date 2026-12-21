@@ -190,12 +190,12 @@ export class Timeline {
   }
 
   setOrigin(seconds) {
-    // 连续跟随时每帧都会调用 setOrigin；浮点原点会让波形/网格在亚像素上重采样，
-    // 表现为画面持续轻微抖动。这里把原点量化到设备像素网格，滚动步长始终是整数像素。
-    const scale = Math.max(1, this.pxPerSec * (this.dpr || 1));
+    // 视图原点保存的是连续的时间值。播放头跟随每帧都会推进它，量化到设备像素网格
+    // 会把连续位移变成台阶（低缩放时 1/(pxPerSec*dpr) 秒的台阶尤其明显），
+    // 画面因此来回吸附、看起来在抖。像素对齐只在绘制阶段做（网格/时间尺/播放头
+    // 的绘制都各自 round 到整像素，波形按整数像素列采样），这里不再改原始值。
     const raw = Number(seconds) || 0;
-    const snapped = Math.round(raw * scale) / scale;
-    const next = clamp(snapped, 0, this.maxOrigin());
+    const next = clamp(raw, 0, this.maxOrigin());
     if (Math.abs(next - this.viewOrigin) < 1e-9) return false;
     this.state.viewOrigin = next;
     this.requestDraw();
@@ -556,6 +556,12 @@ export class Timeline {
     const contentY = y + this.scrollY - RULER_H;
     if (contentY < 0 || contentY >= this.lyricsHeight()) return null;
     return Math.min(lanes.length - 1, Math.floor(contentY / LYRIC_LANE_H));
+  }
+
+  // 时间线点击是否允许移动播放头。歌词轨只负责选句/拖动/框选，点它不能 seek。
+  // 传入的 y 是画布视口坐标（pointOf 的结果），lyricLaneAt 内部会补 scrollY。
+  canSeekAtY(y) {
+    return this.lyricLaneAt(y) === null;
   }
 
   // 音量包络的纵向坐标：0 在片段底部，上限（默认 2）在顶部
