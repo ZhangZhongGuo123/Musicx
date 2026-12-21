@@ -247,13 +247,14 @@ textarea:focus-visible {
   height: 10px;
 }
 
-.tool-btn {
+/* 仅限工作区顶栏的工具栏；工具页 / Setup 页里的 .tool-btn 是文字按钮，不能被压成 36px 方块 */
+.topbar .tool-btn {
   width: 36px;
   height: 32px;
   border-radius: 6px;
 }
 
-.tool-btn .ui-icon {
+.topbar .tool-btn .ui-icon {
   width: 18px;
   height: 18px;
 }
@@ -772,4 +773,101 @@ html[lang="en"] .tab {
 html[lang="en"] .topbar .text-btn,
 html[lang="en"] .tb-main .primary {
   white-space: nowrap;
+}
+
+/* 英文标签更长：外观弹窗的字号滑块标签加宽，避免中文两三个字就换行 */
+html[lang="en"] .lp-control-label {
+  width: 116px;
+}
+
+html[lang="en"] .lp-control {
+  gap: 7px;
+}
+
+/* 窄桌面（1280 / 1366）：收紧顶栏留白，保证英文界面同样单行不溢出 */
+@media (max-width: 1340px) {
+  .tb-main {
+    gap: 6px 6px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .tb-tools {
+    gap: 5px 6px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .tb-group {
+    gap: 4px;
+  }
+
+  .tb-main .text-btn,
+  .tb-main .primary {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .project-select {
+    max-width: 150px;
+  }
+
+  .follow-select {
+    min-width: 88px;
+  }
+
+  .lang-select {
+    min-width: 56px;
+    padding: 0 6px;
+  }
+}
+
+/* 更窄（约 1180 以下）：隐藏品牌文字与项目下拉的最大宽度，把空间留给传输控制 */
+@media (max-width: 1180px) {
+  .project-select {
+    max-width: 112px;
+  }
+
+  .brand {
+    font-size: 0;
+    gap: 0;
+    letter-spacing: 0;
+  }
+}
+
+
+/* 工具页 / Setup 页：文字按钮随内容伸展，英文长文案不裁切、不竖排 */
+.tools-page .tool-btn,
+#setupTools .tool-btn,
+#toolsRoot .tool-btn {
+  width: auto;
+  height: auto;
+  min-height: 30px;
+  padding: 6px 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.tools-page .tools-head-actions .tool-btn {
+  min-height: 32px;
+  padding: 6px 14px;
+}
+
+
+/* 歌词轨标签：英文 "Original · 0" 比中文长，禁止换行导致下半行被高度裁掉 */
+.lyric-lane-tab {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* 导出弹窗：「仅导出循环区间」说明文字在标签内换行，不再把复选框和括号挤成瀑布 */
+.checkbox-row .cb-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.55;
+}
+
+.checkbox-row .cb-hint {
+  color: var(--muted);
+  opacity: 0.85;
 }

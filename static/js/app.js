@@ -57,6 +57,9 @@ import { renderTrackHeadersContent } from "./track-panel.js";
 
 const $ = (id) => document.getElementById(id);
 
+// 语言模块：动态拼接的文案（带数字 / 文件名等）无法靠 DOM 自动翻译，统一走这里
+const tr = (text, vars) => (window.MusicxI18n ? window.MusicxI18n.t(text, vars) : text);
+
 // ---------------------------------------------------------------------------
 // 应用内输入 / 确认弹窗（替代浏览器原生 prompt / confirm）
 // ---------------------------------------------------------------------------
@@ -5506,7 +5509,7 @@ async function uploadFiles(files) {
   let createdAny = false;
 
   for (const file of mediaFiles) {
-    setStatus(`上传中：${file.name}`);
+    setStatus(tr("上传中：{name}", { name: file.name }));
     try {
       const asset = await api.uploadAsset(file, (done, total) => {
         setStatus(`上传中：${file.name}（${done}/${total} 块）`);
@@ -5531,16 +5534,16 @@ async function uploadFiles(files) {
       }
     } catch (error) {
       const hint = error.status === 413
-        ? "（上传上限与代理配置见 docs/RUNTIME.md）"
+        ? tr("（上传上限与代理配置见 docs/RUNTIME.md）")
         : "";
-      setStatus(`上传失败（${file.name}）：${error.message}${hint}`, "error");
+      setStatus(tr("上传失败（{name}）：{msg}{hint}", { name: file.name, msg: error.message, hint }), "error");
       return;
     }
   }
 
   await refreshAfterEdit();
-  const suffix = videoCount ? `（其中 ${videoCount} 个视频已提取音轨）` : "";
-  setStatus(`已导入 ${mediaFiles.length} 个文件并放入轨道${suffix}`);
+  const suffix = videoCount ? tr("（其中 {n} 个视频已提取音轨）", { n: videoCount }) : "";
+  setStatus(tr("已导入 {n} 个文件并放入轨道{extra}", { n: mediaFiles.length, extra: suffix }));
 }
 
 const EXPORT_FORMATS = {
@@ -5631,7 +5634,13 @@ function updateExportForm() {
   const loopRange = currentLoopRange();
   const useRange = Boolean(loopRange && $("exportLoopRange") && $("exportLoopRange").checked);
   const totalDuration = useRange ? loopRange.end - loopRange.start : projectEnd();
-  $("exportSummary").textContent = `时长 ${formatDuration(totalDuration)}${useRange ? "（循环区间）" : ""} · ${spec.label} · ${rateText} · ${$("exportChannels").value === "1" ? "单声道" : "立体声"}`;
+  $("exportSummary").textContent = tr("时长 {dur}{loop} · {fmt} · {rate} · {ch}", {
+    dur: formatDuration(totalDuration),
+    loop: useRange ? tr("（循环区间）") : "",
+    fmt: spec.label,
+    rate: rateText,
+    ch: tr($("exportChannels").value === "1" ? "单声道" : "立体声"),
+  });
 }
 
 async function exportProject() {
@@ -7215,7 +7224,7 @@ function trackContextItems(track, index) {
     { separator: true },
     descendantCount
       ? {
-          label: collapsedHere ? `展开 ${descendantCount} 条子轨` : `折叠 ${descendantCount} 条子轨`,
+          label: collapsedHere ? tr("展开 {n} 条子轨", { n: descendantCount }) : tr("折叠 {n} 条子轨", { n: descendantCount }),
           action: () => toggleTrackCollapsed(track.id),
         }
       : null,
@@ -7224,12 +7233,12 @@ function trackContextItems(track, index) {
     { label: "选中此轨所有片段", action: () => selectTrackClips(track.id) },
     selectedTrackList().length > 1
       ? {
-          label: `删除所选轨道（${selectedTrackList().length}）`,
+          label: tr("删除所选轨道（{n}）", { n: selectedTrackList().length }),
           danger: true,
           action: deleteSelectedTracks,
         }
       : null,
-    { label: `删除轨道「${track.name}」`, danger: true, action: () => removeTrackById(track.id) },
+    { label: tr("删除轨道「{name}」", { name: track.name }), danger: true, action: () => removeTrackById(track.id) },
     { separator: true },
     { label: "轨道均衡…", action: () => openTrackEq(track.id) },
     track.parent_id
@@ -7303,7 +7312,7 @@ canvas.addEventListener("contextmenu", (event) => {
     const moveItems = state.lyrics.lanes
       .map((item, index) => (
         index === hit.lane ? null : {
-          label: `移动到「${item.name}」`,
+          label: tr("移动到「{name}」", { name: item.name }),
           action: () => moveSelectedLyricsToLane(index),
         }
       ))
@@ -7316,7 +7325,7 @@ canvas.addEventListener("contextmenu", (event) => {
       ...moveItems,
       ...(moveItems.length ? [{ separator: true }] : []),
       {
-        label: `删除${count > 1 ? `选中的 ${count} 句` : "这句"}歌词`,
+        label: count > 1 ? tr("删除选中的 {n} 句歌词", { n: count }) : tr("删除这句歌词"),
         danger: true,
         action: deleteSelectedLyrics,
       },
@@ -7373,7 +7382,7 @@ canvas.addEventListener("contextmenu", (event) => {
       { label: "伸缩（保持音高）…", action: stretchSelection },
       { separator: true },
       {
-        label: `删除${state.selectedIds.size > 1 ? `选中的 ${state.selectedIds.size} 个` : ""}片段`,
+        label: state.selectedIds.size > 1 ? tr("删除选中的 {n} 个片段", { n: state.selectedIds.size }) : tr("删除片段"),
         danger: true,
         action: deleteSelected,
       },
@@ -8627,7 +8636,7 @@ function renderLyricsLines() {
   if (tabs) {
     tabs.innerHTML = state.lyrics.lanes.map((item, index) => `
       <button class="lyric-lane-tab ${index === state.activeLyricLane ? "active" : ""}" data-lyric-lane-tab="${index}">
-        ${escapeHtml(item.name)} · ${item.lines.length}
+        <span class="lyric-lane-name">${escapeHtml(item.name)}</span> · ${item.lines.length}
       </button>
     `).join("");
     tabs.querySelectorAll("[data-lyric-lane-tab]").forEach((button) => {

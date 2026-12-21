@@ -3,6 +3,8 @@ import { AUDIO_SPEC } from "./audio-spec.js";
 import { isTrackHidden, trackDescendantCount } from "./track-model.js";
 
 
+const tr = (text, vars) => (typeof window !== "undefined" && window.MusicxI18n ? window.MusicxI18n.t(text, vars) : text);
+
 const FALLBACK_LYRIC_LANE = {
   name: "歌词",
   kind: "original",
@@ -70,11 +72,12 @@ export function renderTrackHeadersContent({
            title="${collapsedHere ? `展开 ${descendantCount} 条子轨` : `折叠 ${descendantCount} 条子轨`}"
            aria-expanded="${!collapsedHere}"><span class="th-caret"></span></button>`
       : (isChild ? "" : '<span class="th-collapse-spacer"></span>');
-    const metaParts = [`${track.clips.length} 个片段`];
+    const clipCount = track.clips.length;
+    const metaParts = [clipCount === 1 ? tr("1 个片段") : tr("{n} 个片段", { n: clipCount })];
     if (hasChildren) {
-      metaParts.push(collapsedHere ? `${descendantCount} 条子轨已折叠` : `${descendantCount} 条子轨`);
+      metaParts.push(collapsedHere ? tr("{n} 条子轨已折叠", { n: descendantCount }) : tr("{n} 条子轨", { n: descendantCount }));
     } else if (isChild) {
-      metaParts.push("子轨");
+      metaParts.push(tr("子轨"));
     }
     // 轨道颜色：优先用用户设置的颜色，没有就按轨道序号取默认配色
     const trackColor = track.color || TRACK_COLORS[index % TRACK_COLORS.length];

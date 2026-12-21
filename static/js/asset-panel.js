@@ -160,7 +160,8 @@ export function renderAssetPanel({ state, list, summaryEl, countEl, clearButton,
   const collapsed = state.collapsedAssets;
   const remixAssets = buildRemixAssetIndex(state);
   const tree = buildAssetTree(state);
-  const baseMeta = (asset) => `${(asset.sample_rate / 1000).toFixed(1)} kHz · ${asset.channels === 2 ? "立体声" : "单声道"}`;
+  const metaTr = (text) => (typeof window !== "undefined" && window.MusicxI18n ? window.MusicxI18n.t(text) : text);
+  const baseMeta = (asset) => `${(asset.sample_rate / 1000).toFixed(1)} kHz · ${metaTr(asset.channels === 2 ? "立体声" : "单声道")}`;
 
   // 搜索：命中素材及其所有祖先都保留，分组在搜索时自动展开
   const matchIds = new Set();

@@ -1,6 +1,11 @@
 (function () {
   'use strict';
 
+  // 语言模块：优先翻译动态拼接的文案
+  function tr(text, vars) {
+    return window.MusicxI18n ? window.MusicxI18n.t(text, vars) : text;
+  }
+
   // 波形颜色跟随主题色：theme-boot.js 已在首屏把 --accent-rgb 写到 :root
   var accentRgbCache = '';
   function accentRgb() {
@@ -376,7 +381,7 @@
     if (diskMeta) {
       var paths = environment.paths || {};
       diskMeta.textContent = (paths.data ? paths.data + ' · ' : '')
-        + '剩余 ' + formatBytes(disk.free) + ' / 共 ' + formatBytes(disk.total);
+        + tr('剩余 {free} / 共 {total}', { free: formatBytes(disk.free), total: formatBytes(disk.total) });
     }
     setPill(
       '[data-role="pill-disk"]',
@@ -388,7 +393,7 @@
       setupModels.value = state.model_root;
     }
     if (summaryModelRoot) {
-      summaryModelRoot.textContent = state.model_root || '未设置（使用默认目录）';
+      summaryModelRoot.textContent = state.model_root || tr('未设置（使用默认目录）');
     }
   }
 
@@ -460,40 +465,41 @@
     var lines = [];
     var environment = (state && state.environment) || {};
     var python = environment.python || {};
-    lines.push('Python ' + (python.version || '未知') + ' · ' + (python.ok ? '就绪' : '版本过低'));
+    lines.push('Python ' + (python.version || tr('未知')) + ' · ' + tr(python.ok ? '就绪' : '版本过低'));
     var dependencies = environment.dependencies || {};
-    lines.push('依赖 Flask ' + (dependencies.flask || '?') + ' · numpy ' + (dependencies.numpy || '?'));
+    lines.push(tr('依赖 Flask {flask} · numpy {numpy}', { flask: dependencies.flask || '?', numpy: dependencies.numpy || '?' }));
     if (engines) {
-      lines.push('FFmpeg ' + (engines.ffmpeg && engines.ffmpeg.available ? '就绪' : '缺失'));
+      lines.push('FFmpeg ' + tr(engines.ffmpeg && engines.ffmpeg.available ? '就绪' : '缺失'));
       if (engines.demucs) {
-        lines.push('Demucs ' + (engines.demucs.available ? '就绪 · ' + (engines.demucs.device || 'CPU') : '未安装'));
+        lines.push('Demucs ' + (engines.demucs.available ? tr('就绪') + ' · ' + (engines.demucs.device || 'CPU') : tr('未安装')));
       }
       if (engines.uvr) {
-        lines.push('UVR ' + (engines.uvr.available ? '就绪 · ' + (engines.uvr.device || 'CPU') : '未安装'));
+        lines.push('UVR ' + (engines.uvr.available ? tr('就绪') + ' · ' + (engines.uvr.device || 'CPU') : tr('未安装')));
       }
       if (engines.pymss) {
-        lines.push('PyMSS ' + (engines.pymss.available ? '就绪 · ' + (engines.pymss.device || 'CPU') : '未安装'));
+        lines.push('PyMSS ' + (engines.pymss.available ? tr('就绪') + ' · ' + (engines.pymss.device || 'CPU') : tr('未安装')));
       }
     }
     if (status) {
       var byEngine = status.by_engine || {};
-      lines.push(
-        '模型索引 ' + Number(status.total || 0) + ' 个（Demucs ' + Number(byEngine.demucs || 0)
-        + ' / UVR ' + Number(byEngine.uvr || 0) + '）'
-      );
+      lines.push(tr('模型索引 {n} 个（Demucs {demucs} / UVR {uvr}）', {
+        n: Number(status.total || 0),
+        demucs: Number(byEngine.demucs || 0),
+        uvr: Number(byEngine.uvr || 0),
+      }));
     }
     setupLog.textContent = lines.join('\n');
   }
 
   function refreshEnvironment() {
     if (setupTaskState) setupTaskState.textContent = '重新检测中…';
-    if (setupLog) setupLog.textContent = '正在重新检测本机环境…';
+    if (setupLog) setupLog.textContent = tr('正在重新检测本机环境…');
     var statePromise = loadSetupState().catch(function () { return null; });
     var enginesPromise = loadEngines(true).catch(function () { return null; });
     var modelsPromise = loadStatus().catch(function () { return null; });
     Promise.all([statePromise, enginesPromise, modelsPromise]).then(function (results) {
       renderProcessSummary(results[0], results[1], results[2]);
-      if (setupTaskState) setupTaskState.textContent = '检测完成';
+      if (setupTaskState) setupTaskState.textContent = tr('检测完成');
     }).catch(function (error) {
       if (setupTaskState) setupTaskState.textContent = error.message;
     });
@@ -514,7 +520,7 @@
   var initialModels = loadStatus().catch(function () { return null; });
   Promise.all([initialPython, initialEngines, initialModels]).then(function (results) {
     renderProcessSummary(results[0], results[1], results[2]);
-    if (setupTaskState) setupTaskState.textContent = '检测完成';
+    if (setupTaskState) setupTaskState.textContent = tr('检测完成');
   }).catch(function (error) {
     if (setupTaskState) setupTaskState.textContent = error.message;
   });

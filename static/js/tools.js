@@ -1,6 +1,11 @@
 (function () {
   'use strict';
 
+  // 语言模块：工具页的数据多来自后端（中文原文），渲染时逐段翻译
+  function tr(text, vars) {
+    return window.MusicxI18n ? window.MusicxI18n.t(text, vars) : text;
+  }
+
   var state = {
     root: null,
     options: { compact: false },
@@ -82,18 +87,18 @@
     var status = tool.status || {};
     var parts = [];
     if (status.available) {
-      if (status.runtime) parts.push(status.runtime === 'GPU' ? 'GPU 加速' : 'CPU 运行');
+      if (status.runtime) parts.push(tr(status.runtime === 'GPU' ? 'GPU 加速' : 'CPU 运行'));
       if (status.version) parts.push(status.version);
       if (status.gpu) parts.push(status.gpu);
       if (status.models_total) {
-        parts.push('模型 ' + Number(status.models_cached || 0) + '/' + Number(status.models_total));
+        parts.push(tr('模型 {n}/{total}', { n: Number(status.models_cached || 0), total: Number(status.models_total) }));
       }
       if (status.path) parts.push(status.path);
     } else {
       if (tool.approx_size) parts.push(tool.approx_size);
       if (status.error) parts.push(status.error);
     }
-    return parts.filter(Boolean);
+    return parts.filter(Boolean).map(function (part) { return tr(part); });
   }
 
   function toolCard(tool) {
@@ -119,13 +124,13 @@
       actions = [
         '<div class="tool-actions">',
         '<button type="button" class="tool-btn primary" data-install="' + esc(tool.id) + '">下载安装</button>',
-        tool.install_note ? '<span class="tool-note">' + esc(tool.install_note) + '</span>' : '',
+        tool.install_note ? '<span class="tool-note">' + esc(tr(tool.install_note)) + '</span>' : '',
         homepage,
         '</div>'
       ].join('');
     } else if (tool.install_note || homepage) {
       actions = '<div class="tool-actions">'
-        + (tool.install_note ? '<span class="tool-note">' + esc(tool.install_note) + '</span>' : '')
+        + (tool.install_note ? '<span class="tool-note">' + esc(tr(tool.install_note)) + '</span>' : '')
         + homepage
         + '</div>';
     }
@@ -136,11 +141,11 @@
       '      <div class="tool-name">' + esc(tool.name),
       tool.required ? '<span class="tool-badge required">必需</span>' : '',
       '      </div>',
-      '      <div class="tool-tagline">' + esc(tool.tagline || '') + '</div>',
+      '      <div class="tool-tagline">' + esc(tr(tool.tagline || '')) + '</div>',
       '    </div>',
-      '    <span class="tool-state ' + esc(stateInfo.kind) + '">' + esc(stateInfo.text) + '</span>',
+      '    <span class="tool-state ' + esc(stateInfo.kind) + '">' + esc(tr(stateInfo.text)) + '</span>',
       '  </div>',
-      '  <p class="tool-desc">' + esc(tool.desc || '') + '</p>',
+      '  <p class="tool-desc">' + esc(tr(tool.desc || '')) + '</p>',
       detail.length ? '<div class="tool-meta">' + detail.map(esc).join(' · ') + '</div>' : '',
       actions,
       '</article>'
@@ -158,7 +163,7 @@
     categories.forEach(function (category) {
       var items = tools.filter(function (tool) { return tool.category === category.id; });
       if (!items.length) return;
-      html.push('<div class="tools-category">' + esc(category.title) + '</div>');
+      html.push('<div class="tools-category">' + esc(tr(category.title)) + '</div>');
       html.push('<div class="tool-grid">');
       items.forEach(function (tool) { html.push(toolCard(tool)); });
       html.push('</div>');
@@ -206,9 +211,9 @@
 
   function catalogSummaryText() {
     if (state.catalog.loading) return '正在读取模型目录…';
-    if (state.catalog.error) return state.catalog.error;
+    if (state.catalog.error) return tr(state.catalog.error);
     if (!state.catalog.loaded) return '选择引擎后加载';
-    return '已下载 ' + state.catalog.cached + ' / ' + state.catalog.total;
+    return tr('已下载 {cached} / {total}', { cached: state.catalog.cached, total: state.catalog.total });
   }
 
   function groupModels(items, engine) {
@@ -317,10 +322,10 @@
     var cached = Boolean(item.cached || item.reused_from);
     var meta = [];
     if (item.arch) meta.push(archLabel(item.arch));
-    if (item.stems && item.stems.length) meta.push(item.stems.map(stemLabel).join(' / '));
+    if (item.stems && item.stems.length) meta.push(tr(item.stems.map(stemLabel).join(' / ')));
     var size = formatBytes(item.size);
     if (size) meta.push(size);
-    if (item.supported === false) meta.push('当前版本不支持');
+    if (item.supported === false) meta.push(tr('当前版本不支持'));
     var engineTool = (state.data && state.data.tools || []).find(function (tool) { return tool.id === engine; });
     var engineReady = Boolean(engineTool && engineTool.status && engineTool.status.available);
     var dl = state.download && state.download.engine === engine && state.download.model === item.id ? state.download : null;
@@ -333,7 +338,7 @@
       action = '<span class="catalog-badge">先安装引擎</span>';
     } else if (dl && dl.status === 'running') {
       // 保留 data-download：paintDownloadRow 靠它找到按钮才能刷新百分比
-      action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '" disabled>下载中 ' + dl.pct + '%</button>';
+      action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '" disabled>' + esc(tr('下载中 {pct}%', { pct: dl.pct })) + '</button>';
     } else if (dl && dl.status === 'error') {
       action = '<button type="button" class="tool-btn" data-download="' + esc(item.id) + '" data-engine="' + esc(engine) + '">重试</button>';
     } else {
@@ -355,7 +360,7 @@
       '    ' + action,
       '  </div>',
       '  <div class="catalog-row-progress' + (running ? '' : ' hidden') + '"><div class="catalog-row-fill" style="width:' + ((dl && dl.pct) || 0) + '%"></div></div>',
-      '  <div class="catalog-row-error' + (failed ? '' : ' hidden') + '">' + (failed ? esc(dl.error || '下载失败') : '') + '</div>',
+      '  <div class="catalog-row-error' + (failed ? '' : ' hidden') + '">' + (failed ? esc(tr(dl.error || '下载失败')) : '') + '</div>',
       '</div>'
     ].join('\n');
   }
@@ -387,18 +392,18 @@
       if (fill) fill.style.width = dl.pct + '%';
       if (err) {
         err.classList.toggle('hidden', !failed);
-        if (failed) err.textContent = dl.error || '下载失败';
+        if (failed) err.textContent = tr(dl.error || '下载失败');
       }
       if (btn) {
         if (running) {
           btn.disabled = true;
-          btn.textContent = '下载中 ' + dl.pct + '%';
+          btn.textContent = tr('下载中 {pct}%', { pct: dl.pct });
         } else if (failed) {
           btn.disabled = false;
-          btn.textContent = '重试';
+          btn.textContent = tr('重试');
         } else {
           btn.disabled = false;
-          btn.textContent = btn.getAttribute('data-engine') === 'uvr' ? '在 UVR6 安装' : '下载';
+          btn.textContent = tr(btn.getAttribute('data-engine') === 'uvr' ? '在 UVR6 安装' : '下载');
         }
       }
     });
@@ -412,7 +417,7 @@
       return;
     }
     if (state.catalog.error) {
-      body.innerHTML = '<div class="catalog-empty">' + esc(state.catalog.error) + '</div>';
+      body.innerHTML = '<div class="catalog-empty">' + esc(tr(state.catalog.error)) + '</div>';
       return;
     }
     var keyword = state.search.trim().toLowerCase();
@@ -427,7 +432,7 @@
     var groups = groupModels(items, state.catalog.engine);
     var html = [];
     groups.forEach(function (group) {
-      html.push('<h3 class="catalog-group-title">' + esc(group.title) + ' · ' + group.models.length + '</h3>');
+      html.push('<h3 class="catalog-group-title">' + esc(tr(group.title)) + ' · ' + group.models.length + '</h3>');
       html.push('<div class="catalog-list">');
       group.models.forEach(function (item) { html.push(modelRow(item, state.catalog.engine)); });
       html.push('</div>');
@@ -453,20 +458,21 @@
     var labels = { queued: '排队中', running: '进行中', done: '完成', error: '失败', cancelled: '已取消' };
     var status = task && task.status ? task.status : 'running';
     if (message) {
-      message.textContent = (task && (task.message || task.error)) || (state.busy ? state.busy.label : '');
-      if (labels[status] && status !== 'running') message.textContent += ' · ' + labels[status];
+      var baseMsg = (task && (task.message || task.error)) || (state.busy ? state.busy.label : '');
+      message.textContent = tr(baseMsg);
+      if (labels[status] && status !== 'running') message.textContent += ' · ' + tr(labels[status]);
     }
     if (pctEl) pctEl.textContent = pct + '%';
     if (fill) fill.style.width = pct + '%';
     if (log) {
-      log.textContent = (task && task.log) || (state.busy ? state.busy.label : '');
+      log.textContent = tr((task && task.log) || (state.busy ? state.busy.label : ''));
       log.scrollTop = log.scrollHeight;
     }
     var busy = Boolean(state.busy || state.installQueue);
     state.root.querySelectorAll('[data-install]').forEach(function (button) {
       button.disabled = busy;
       if (busy && state.activeInstallId && button.getAttribute('data-install') === state.activeInstallId) {
-        button.textContent = '安装中…';
+        button.textContent = tr('安装中…');
       }
     });
     var installAll = state.root.querySelector('#toolsInstallAll');
@@ -486,8 +492,8 @@
       : 0;
     var gpu = state.gpu || {};
     var gpuText = gpu.cuda
-      ? '已检测到 ' + (gpu.name || 'NVIDIA GPU') + ' · 优先安装 GPU 版本'
-      : (gpu.name ? '检测到 ' + gpu.name + '，但没有可用的 CUDA · 安装 CPU 版本' : '未检测到可用 GPU · 安装 CPU 版本');
+      ? tr('已检测到 {gpu} · 优先安装 GPU 版本', { gpu: gpu.name || 'NVIDIA GPU' })
+      : (gpu.name ? tr('检测到 {gpu}，但没有可用的 CUDA · 安装 CPU 版本', { gpu: gpu.name }) : tr('未检测到可用 GPU · 安装 CPU 版本'));
     state.root.innerHTML = [
       '<div class="tools-head">',
       '  <div>',
@@ -499,7 +505,7 @@
       '  </div>',
       '  <div class="tools-head-actions">',
       missingInstallable > 0
-        ? '<button type="button" class="tool-btn primary" id="toolsInstallAll">一键安装 / 升级（' + missingInstallable + '）</button>'
+        ? '<button type="button" class="tool-btn primary" id="toolsInstallAll">' + esc(tr('一键安装 / 升级（{n}）', { n: missingInstallable })) + '</button>'
         : '',
       '    <button type="button" class="tool-btn" id="toolsRefresh">重新检测</button>',
       '  </div>',
@@ -670,15 +676,15 @@
     options = options || {};
     if (state.busy) return;
     state.activeInstallId = toolId;
-    state.busy = { label: options.label || ('正在安装 ' + toolId + '…') };
-    state.task = { status: 'running', message: '正在启动安装…', progress: 0.01, log: '' };
+    state.busy = { label: options.label || tr('正在安装 {tool}…', { tool: toolId }) };
+    state.task = { status: 'running', message: tr('正在启动安装…'), progress: 0.01, log: '' };
     renderTask();
     api('/api/tools/install', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ id: toolId })
     }).then(function (data) {
-      pollTask(data.task_id, options.label || ('正在安装 ' + toolId + '…'), function (success) {
+      pollTask(data.task_id, options.label || tr('正在安装 {tool}…', { tool: toolId }), function (success) {
         if (!options.silent) loadTools(true);
         if (options.onDone) options.onDone(success);
       });
@@ -720,14 +726,14 @@
     state.batchIndex += 1;
     installTool(toolId, {
       silent: true,
-      label: '一键安装 ' + state.batchIndex + '/' + state.batchTotal + '：' + toolId,
+      label: tr('一键安装 {i}/{n}：{tool}', { i: state.batchIndex, n: state.batchTotal, tool: toolId }),
       onDone: function () { runNextInstall(); }
     });
   }
 
   function downloadModel(engine, model) {
     if (state.download && state.download.status === 'running') {
-      setTaskError('正在下载「' + state.download.model + '」，等它完成再下一个');
+      setTaskError(tr('正在下载「{model}」，等它完成再下一个', { model: state.download.model }));
       return;
     }
     state.download = {
@@ -735,10 +741,10 @@
       model: model,
       status: 'running',
       pct: 0,
-      message: '正在启动下载 ' + model + '…',
+      message: tr('正在启动下载 {model}…', { model: model }),
       error: ''
     };
-    state.task = { status: 'running', message: '正在启动下载 ' + model + '…', progress: 0.01, log: '' };
+    state.task = { status: 'running', message: tr('正在启动下载 {model}…', { model: model }), progress: 0.01, log: '' };
     renderCatalogBody();
     renderTask();
     api('/api/models/download', {
