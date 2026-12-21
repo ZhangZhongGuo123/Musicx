@@ -11,6 +11,14 @@
   <link rel="stylesheet" href="/static/css/ui-prefs.css">
   <script src="/static/js/theme-boot.js"></script>
   <script type="module" src="/static/js/theme.js"></script>
+  <!-- setup.css 把 body 锁成 overflow:hidden；这里在页面内覆盖，保证小视口下配置内容能滚到底 -->
+  <style>
+    html, body {
+      overflow-y: auto;
+      height: auto;
+      min-height: 100%;
+    }
+  </style>
 </head>
 <body>
   <canvas id="waveCanvas" aria-hidden="true"></canvas>

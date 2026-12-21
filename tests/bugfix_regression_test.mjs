@@ -138,3 +138,28 @@ test("bugfix 2：歌词轨点击不 seek，波形/时间尺仍可 seek", () => {
     "歌词轨 marquee 结束时的无条件 seek 已移除",
   );
 });
+
+test("bugfix 3：首次配置页覆盖 body 的 overflow:hidden", () => {
+  const setupCss = source("static/css/setup.css");
+  const setupHtml = source("static/setup.html");
+
+  assert.match(
+    setupCss,
+    /body\s*\{[^}]*overflow:\s*hidden/s,
+    "setup.css 原本把 body 锁成不可滚动",
+  );
+  const inlineStyle = setupHtml.match(/<style>([\s\S]*?)<\/style>/);
+  assert.ok(inlineStyle, "setup.html 带内联覆盖样式");
+  assert.match(inlineStyle[1], /html,\s*body\s*\{[^}]*overflow-y:\s*auto/s, "允许纵向滚动");
+  assert.match(inlineStyle[1], /height:\s*auto/, "高度随内容增长");
+  assert.match(inlineStyle[1], /min-height:\s*100%/, "内容不足一屏时仍铺满视口");
+  assert.ok(
+    setupHtml.indexOf("<style>") > setupHtml.indexOf("/static/css/setup.css"),
+    "内联覆盖位于 setup.css 之后，级联顺序正确",
+  );
+  assert.doesNotMatch(
+    setupHtml,
+    /<body[^>]*class=["'][^"']*tools-page/,
+    "setup 页没有 tools-page 类，不能依赖 tools.css 的覆盖",
+  );
+});

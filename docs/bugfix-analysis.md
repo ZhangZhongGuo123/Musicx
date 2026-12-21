@@ -62,3 +62,39 @@ const snapped = Math.round(raw * scale) / scale;
 ### 影响范围
 
 只改时间线点击行为；歌词选句、拖动、框选逻辑不变。
+
+## 3. 首次启动配置界面无法向下滚动
+
+### 现象
+
+小视口下首次配置页内容超出一屏，页面滚不到底部，“完成”按钮不可达。
+
+### 代码位置
+
+`static/setup.html`（页面头部的样式引入）与 `static/css/setup.css`。
+
+### 根因
+
+`setup.css` 设置 `html, body { height: 100% }` 与 `body { overflow: hidden }`。`setup.html` 虽然还加载了 `tools.css`，但 `tools.css` 的滚动覆盖只作用于 `body.tools-page`，首次配置页的 `<body>` 没有这个类，因此覆盖不生效。页面级滚动被锁住，配置内容无法到达底部。
+
+### 修复
+
+在 `setup.html` 的 `<head>` 中、`setup.css` 之后加入内联覆盖：
+
+```css
+html, body {
+  overflow-y: auto;
+  height: auto;
+  min-height: 100%;
+}
+```
+
+级联顺序保证它覆盖 `setup.css` 的规则；`height:auto` 让 `.setup-wrap` 随内容增长，body 成为滚动容器。
+
+### 验证
+
+`tests/bugfix_regression_test.mjs` 检查覆盖规则存在且位于 `setup.css` 之后，并检查 `<body>` 没有 `tools-page` 类（避免误以为已有覆盖）。另用无头 Chrome 在 800×600 视口实测滚动到底（结果见 `docs/regression-checklist.md`）。
+
+### 影响范围
+
+只改首次配置页的滚动样式，不改配置字段、保存格式或工具页样式。
