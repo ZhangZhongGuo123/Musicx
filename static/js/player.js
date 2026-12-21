@@ -1,5 +1,6 @@
 // Web Audio 多轨播放引擎
 import { AUDIO_SPEC, clampValue, eqBandStages, trackEqBands } from "./audio-spec.js";
+import { timeStretchBuffer } from "./time-stretch.js";
 
 // 轨道 EQ 实时频谱：8192 点 FFT（48 kHz 下 5.9 Hz/bin，4096 个频点）
 // 与常用显示动态范围；平滑系数比原来更低，频谱起落更跟手。
@@ -12,6 +13,8 @@ export class Player {
   constructor() {
     this.ctx = null;
     this.buffers = new Map();
+    // 变速不变调拉伸缓冲：key = `${assetId}@${rate}`，按源缓冲缓存复用
+    this.stretched = new Map();
     this.pendingDecodes = new Map();
     this.bufferSizes = new Map();
     this.bufferOrder = [];
@@ -116,15 +119,29 @@ export class Player {
       this.bufferBytes -= this.bufferSizes.get(id) || 0;
       this.bufferSizes.delete(id);
     }
+    // 源缓冲被淘汰后，对应拉伸结果也失效
+    for (const key of this.stretched.keys()) {
+      if (!this.buffers.has(key.slice(0, key.lastIndexOf("@")))) this.stretched.delete(key);
+    }
   }
 
   clearBuffers() {
     this.bufferGeneration += 1;
     this.buffers.clear();
+    this.stretched.clear();
     this.bufferSizes.clear();
     this.bufferOrder = [];
     this.bufferBytes = 0;
     this.pendingDecodes.clear();
+  }
+
+  // 变速不变调：按素材 + 倍率缓存 WSOLA 拉伸结果，避免每次点播放重新计算
+  async _stretchedBuffer(id, buffer, rate) {
+    const key = `${id}@${rate}`;
+    if (this.stretched.has(key)) return this.stretched.get(key);
+    const result = timeStretchBuffer(this.ensureContext(), buffer, rate);
+    this.stretched.set(key, result);
+    return result;
   }
 
   // 启动阶段把时间线用到的素材预先取回并解码，避免第一次点播放时整段卡住
@@ -224,6 +241,16 @@ export class Player {
         reason: decodeErrors.get(clip.asset_id).message || "无法读取素材",
       }));
 
+    // 非 1× 普通播放：先做 WSOLA 时间拉伸，保证变速不变调。
+    // 试听（fast）要求按下即出声，不等待拉伸，但如果缓存里已有结果仍会复用。
+    const pitchPreserved = Math.abs(rate - 1) > 1e-6 && !options.fast;
+    if (pitchPreserved) {
+      await Promise.all(assetIds
+        .filter((id) => !decodeErrors.has(id) && this.buffers.has(id))
+        .map((id) => this._stretchedBuffer(id, this.buffers.get(id), rate)));
+      if (generation !== this.playGeneration) return;
+    }
+
     // 排程提前量：普通播放留一点余量防卡顿；试听压到最短，做到按下即出声
     const lead = Number.isFinite(options.lead) ? options.lead : 0.06;
     const now = ctx.currentTime + Math.max(0.005, lead);
@@ -291,22 +318,25 @@ export class Player {
       }
 
       this._touchBuffer(clip.asset_id);
+      const stretched = this.stretched.get(`${clip.asset_id}@${rate}`);
       const source = ctx.createBufferSource();
-      source.buffer = buffer;
-      // AudioBufferSourceNode 没有 preservesPitch（那是 HTMLMediaElement 的属性）。
-      // playbackRate 直接改重采样率，监听变速必然变调；导出链路的 rubberband /
-      // atempo 是独立的 FFmpeg 处理，不受这里影响。
-      source.playbackRate.value = rate;
+      // AudioBufferSourceNode 没有 preservesPitch，所以非 1× 时先用 WSOLA
+      // 把缓冲拉伸到 素材秒 / rate 并保持音高，再以 playbackRate = 1 播放；
+      // 未拉伸的试听路径仍用 playbackRate 直接变速（按下即出声）。
+      // 导出链路的 rubberband / atempo 是独立的 FFmpeg 处理，不受这里影响。
+      source.buffer = stretched || buffer;
+      source.playbackRate.value = stretched ? 1 : rate;
+      const bufferScale = stretched ? 1 / rate : 1;
 
       const gainNode = ctx.createGain();
       const clipGain = ctx.createGain();
       clipGain.gain.value = Math.max(0, clip.gain ?? 1);
       this.clipGains.set(clip.id, clipGain);
-      // 素材时间 → AudioContext 时间要除以 rate；playbackRate 同时改变时长与音高，
-      // 单独设它不会让 offset / duration 的意思保持一致
+      // 素材时间 → AudioContext 时间要除以 rate；若使用拉伸缓冲，
+      // 素材时间映射进拉伸缓冲时要再除以 rate（拉伸后 1 秒缓冲 = rate 秒素材）
       const when = clip.start > from ? now + (clip.start - from) / rate : now;
-      const offset = clip.src_in + Math.max(0, from - clip.start);
-      const playLength = end - Math.max(from, clip.start);
+      const offset = (clip.src_in + Math.max(0, from - clip.start)) * bufferScale;
+      const playLength = (end - Math.max(from, clip.start)) * bufferScale;
       // 从片段内部开始播放时，已经消耗掉的时间
       const elapsed = Math.max(0, from - clip.start);
 
@@ -355,7 +385,7 @@ export class Player {
       source.connect(gainNode);
       gainNode.connect(clipGain);
       clipGain.connect(this.trackGains.get(track.id));
-      // 第三个参数是"素材里要播多长"，按素材秒给；实际耗时由 playbackRate 决定
+      // 第三个参数是缓冲里要播多长；拉伸缓冲按 1/rate 换算成缓冲秒，实际耗时仍是 素材秒 / rate
       source.start(when, offset, playLength);
       this.nodes.push(source);
     }

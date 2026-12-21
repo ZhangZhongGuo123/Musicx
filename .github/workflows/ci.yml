@@ -63,7 +63,7 @@ jobs:
       - name: Run frontend module tests
         run: |
           node --version
-          node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs tests/project_picker_test.mjs
+          node --test tests/player_rate_test.mjs tests/time_stretch_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs tests/project_picker_test.mjs
 
   e2e:
     name: E2E appearance smoke (headless Chrome / CDP)
@@ -115,6 +115,10 @@ jobs:
           node --version
           python --version
           node tests/e2e/appearance_smoke.mjs
+
+      - name: Run Pages trial E2E smoke
+        run: |
+          node tests/e2e/pages_smoke.mjs
 
   lint:
     name: Lint (ruff)

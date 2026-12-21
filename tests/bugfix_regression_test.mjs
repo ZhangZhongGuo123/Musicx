@@ -166,51 +166,67 @@ test("bugfix 3：首次配置页覆盖 body 的 overflow:hidden", () => {
   );
 });
 
-test("bugfix 4：监听变速如实标注会变调，不声称已实现 preservesPitch", () => {
+test("bugfix 4：监听变速用 WSOLA 真正实现不变调，文案与实现一致", () => {
   const player = source("static/js/player.js");
+  const stretch = source("static/js/time-stretch.js");
   const index = source("static/index.html");
   const app = source("static/js/app.js");
   const readme = source("README.md");
 
   assert.match(
     player,
-    /AudioBufferSourceNode 没有 preservesPitch/,
-    "播放器注释指出 AudioBufferSourceNode 没有该属性",
+    /import \{ timeStretchBuffer \} from "\.\/time-stretch\.js"/,
+    "播放器引入 WSOLA 时间拉伸模块",
+  );
+  assert.match(
+    player,
+    /source\.playbackRate\.value = stretched \? 1 : rate/,
+    "拉伸缓冲以 1× 播放，避免 playbackRate 变调",
+  );
+  assert.match(
+    stretch,
+    /export function timeStretchBuffer/,
+    "时间拉伸模块导出 timeStretchBuffer",
   );
   assert.doesNotMatch(
     player,
     /preservesPitch 默认 true/,
-    "错误的“默认不变调”注释已移除",
+    "错误的“默认 preservesPitch”注释已移除",
   );
   assert.match(
     index,
-    /id="playRate"[^>]*title="[^"]*监听会改变音调[^"]*"/,
-    "速度下拉框提示监听会改变音调",
+    /id="playRate"[^>]*title="[^"]*变速不变调[^"]*"/,
+    "速度下拉框提示变速不变调",
   );
   assert.doesNotMatch(
     index,
-    /id="playRate"[^>]*title="[^"]*变速不变调/,
-    "速度下拉框不再标称变速不变调",
+    /id="playRate"[^>]*title="[^"]*监听会改变音调/,
+    "速度下拉框不再提示会变调",
   );
   assert.match(
     app,
-    /监听速度 \$\{rate\}×（不改变工程与导出；监听会改变音调）/,
-    "状态栏提示变速会变调",
+    /监听速度 \$\{rate\}×（不改变工程与导出；变速不变调）/,
+    "状态栏提示变速不变调",
   );
-  assert.doesNotMatch(
+  assert.match(
     readme,
     /\*\*变速不变调\*\*/,
-    "README 不再把监听速度描述成变速不变调",
+    "README 说明监听变速不变调",
+  );
+  assert.match(
+    readme,
+    /WSOLA 时间拉伸/,
+    "README 说明使用 WSOLA 时间拉伸",
   );
   assert.match(
     readme,
     /rubberband \/ `atempo`[\s\S]*?不受监听速度影响/,
     "README 说明导出链路不受监听速度影响",
   );
-  assert.match(
+  assert.doesNotMatch(
     readme,
     /尚未实现，属于后续项/,
-    "时间拉伸保持音高明确列为后续项",
+    "README 不再把变速不变调列为后续项",
   );
 });
 
@@ -290,7 +306,14 @@ test("bug 2（新一轮）：采样级缩放时采样窗口未到仍用已缓存
     assert.equal(ensureSamplesCalls.length, 1, "采样级渲染发起了 PCM 窗口预取");
     assert.equal(detailCalls.length, 0, "采样窗口未到时还没有采样级细节");
     assert.equal(fillColumnsCalls.length, 1, "采样窗口未到时用已缓存金字塔数据画出波形");
-    assert.equal(fillColumnsCalls[0][4], 800, "整段可见宽度都被填充，没有空白");
+    // 波形列现在锚定在素材内容桶上：每列宽 columnWidth（此处一个 1 采样桶跨 41.7px），
+    // 列数 × 列宽 必须盖满 800px 视口，不能留空白。
+    const columnCount = fillColumnsCalls[0][4];
+    const columnWidth = fillColumnsCalls[0][6];
+    assert.ok(
+      columnCount * columnWidth >= 800,
+      `列数 × 列宽 覆盖整段可见宽度（${columnCount} × ${columnWidth} = ${columnCount * columnWidth}）`,
+    );
     assert.equal(placeholderCalls.length, 0, "没有退回占位虚线");
 
     // 采样窗口到位后切回采样级细节（此缩放下是折线 + 采样点，不再画粗金字塔）
@@ -304,5 +327,97 @@ test("bug 2（新一轮）：采样级缩放时采样窗口未到仍用已缓存
     timeline.fillColumns = originalFillColumns;
     timeline.drawSampleDetail = originalSampleDetail;
     timeline.drawWavePlaceholder = originalPlaceholder;
+  }
+});
+
+test("bug 3（新一轮）：低缩放跟随每帧推进时，同一内容列的波形高度不变（不抖动）", () => {
+  // 构造一个稳定的金字塔素材：4 级桶大小 16/128/1024/8192，覆盖 300 秒。
+  // 每列锚定在素材内容桶组上（group = round(samplesPerPixel / bucket)），
+  // 因此同一内容桶组在不同视图原点下必须得到完全相同的 top/bottom。
+  const rate = 48000;
+  const duration = 300;
+  const buckets = [16, 128, 1024, 8192];
+  const levels = buckets.map((bucket) => ({ bucket, count: Math.ceil((rate * duration) / bucket) }));
+
+  function buildEntry() {
+    const blocks = new Map();
+    for (let levelIndex = 0; levelIndex < levels.length; levelIndex += 1) {
+      const { bucket, count } = levels[levelIndex];
+      const mins = new Int16Array(count);
+      const maxs = new Int16Array(count);
+      for (let index = 0; index < count; index += 1) {
+        const t = (index * bucket) / rate;
+        const beat = Math.max(0, Math.sin(t * 2 * Math.PI)) ** 12;
+        const amp = Math.round(25000 * beat + 7000 * (0.6 + 0.4 * Math.sin(t * 0.91)));
+        mins[index] = -amp;
+        maxs[index] = amp;
+      }
+      const BLOCK = 1024;
+      for (let start = 0; start < count; start += BLOCK) {
+        const n = Math.min(BLOCK, count - start);
+        const pairs = new Int16Array(n * 2);
+        for (let k = 0; k < n; k += 1) {
+          pairs[k * 2] = mins[start + k];
+          pairs[k * 2 + 1] = maxs[start + k];
+        }
+        blocks.set(`${levelIndex}:${Math.floor(start / BLOCK)}`, pairs);
+      }
+    }
+    return {
+      meta: { rate, total: rate * duration, duration, gain: 1, levels },
+      metaState: "ready", retryTimer: null, blocks, samples: new Map(), inflight: new Set(),
+    };
+  }
+
+  for (const pxPerSec of [2, 10, 60, 240]) {
+    const { timeline, state } = makeTimeline({ pxPerSec, viewOrigin: 0, viewDuration: duration + 100 });
+    timeline.width = 800;
+    timeline.height = 400;
+    timeline.waves.assets.set("a1", buildEntry());
+    timeline.waves.ensureLevel = () => {};
+    timeline.waves.ensureSamples = () => {};
+
+    const clip = { id: "c1", asset_id: "a1", start: 0, src_in: 0, src_out: duration };
+    const asset = { id: "a1", name: "a1" };
+    let capture = null;
+    timeline.fillColumns = (ctx, xs, tops, bots, count, color, columnWidth) => {
+      capture = {
+        xs: Array.from(xs.slice(0, count)),
+        tops: Array.from(tops.slice(0, count)),
+        bots: Array.from(bots.slice(0, count)),
+        columnWidth,
+      };
+    };
+    const render = (origin) => {
+      state.viewOrigin = origin;
+      capture = null;
+      timeline.drawClipWave(timeline.ctxWave, clip, asset, 0, 800, 8, 84, false, "#22d3ee");
+      return capture;
+    };
+
+    // 列的中心对应“素材内容时间”（片段从 0 开始、无偏移），用它当列的身份：
+    // 同一内容时间在不同帧里必须是同一个桶组，所以 top/bottom 必须逐位相等。
+    const baseOrigin = 0.5;
+    const base = render(baseOrigin);
+    assert.ok(base && base.xs.length > 0, `pxPerSec=${pxPerSec} 应至少画出一列`);
+    const baseByTime = new Map();
+    base.xs.forEach((x, index) => {
+      baseByTime.set((baseOrigin + x / pxPerSec).toFixed(9), base.tops[index]);
+    });
+
+    for (let frame = 1; frame <= 60; frame += 1) {
+      const origin = baseOrigin + frame * 0.003;
+      const current = render(origin);
+      assert.ok(current && current.xs.length > 0, `pxPerSec=${pxPerSec} 第 ${frame} 帧应画出波形`);
+      current.xs.forEach((x, index) => {
+        const key = (origin + x / pxPerSec).toFixed(9);
+        if (!baseByTime.has(key)) return;
+        assert.equal(
+          current.tops[index],
+          baseByTime.get(key),
+          `pxPerSec=${pxPerSec} 第 ${frame} 帧内容列 ${key} 的波峰不应随原点变化`,
+        );
+      });
+    }
   }
 });

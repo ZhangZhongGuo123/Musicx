@@ -1,0 +1,26 @@
+/* 浏览器试用版提示条 */
+.pages-demo-notice {
+  position: fixed;
+  left: 50%;
+  bottom: 34px;
+  transform: translateX(-50%);
+  z-index: 9999;
+  max-width: calc(100vw - 24px);
+  padding: 7px 16px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(12, 18, 26, 0.88);
+  color: #d8e3ee;
+  font-size: 12px;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+  backdrop-filter: blur(8px);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pages-demo-notice strong { color: #ff5a5a; font-weight: 600; }
+.pages-demo-notice a { color: #7ad4ff; text-decoration: none; }
+.pages-demo-notice a:hover { text-decoration: underline; }
+.pages-demo-notice.hidden { display: none; }

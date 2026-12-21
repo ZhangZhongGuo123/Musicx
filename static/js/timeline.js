@@ -1471,7 +1471,7 @@ export class Timeline {
         // 采样窗口异步到达前，先用已缓存的金字塔级顶上。
         // 逐步放大时旧波形不会被清空成一条虚线，避免“空白一下再加载出来”。
         if (this.drawLevelWave(ctx, {
-          asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt,
+          asset, clip, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt,
           levelIndex: 0,
         })) {
           ctx.restore();
@@ -1490,81 +1490,94 @@ export class Timeline {
     }
 
     if (!this.drawLevelWave(ctx, {
-      asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex,
+      asset, clip, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex,
     })) {
       this.drawWavePlaceholder(ctx, x0, x1, centerY);
     }
     ctx.restore();
   }
 
-  // 金字塔级：按像素聚合 min/max。目标级别未到位时从粗到细找已缓存数据顶上，
+  // 金字塔级：按内容桶聚合 min/max。目标级别未到位时从粗到细找已缓存数据顶上，
   // 返回是否真的画出了波形（false 表示只能画占位虚线）。
   drawLevelWave(ctx, options) {
-    const { asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex } = options;
+    const { asset, clip, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex } = options;
     const store = this.waves;
-    let activeLevel = levelIndex;
+    const contentStart = clip ? clip.start - clip.src_in : 0;
     const tA = srcAt(leftX);
     const tB = srcAt(rightX);
-    let level = meta.levels[activeLevel];
-    let fromBucket = Math.floor((tA * rate) / level.bucket);
-    let toBucket = Math.max(fromBucket + 1, Math.ceil((tB * rate) / level.bucket));
-    const pad = Math.max(64, Math.round((toBucket - fromBucket) * 0.5));
-    store.ensureLevel(asset.id, activeLevel, fromBucket - pad, toBucket + pad);
-    let slice = store.levelSlice(asset.id, activeLevel, fromBucket, toBucket);
+    const samplesPerPixel = rate / this.pxPerSec;
+    // 每列合并多少个金字塔桶，使一列约 1px 宽。只在缩放改变时变，与视图原点无关。
+    const groupFor = (levelInfo) => Math.max(1, Math.round(samplesPerPixel / levelInfo.bucket));
 
+    // 读取一个金字塔级别：按“整列（桶组）”对齐请求范围并留出一列余量，
+    // 保证桶组不会被 slice 边界截断（截断会让同一列在不同原点下拿到不同 min/max）。
+    const readLevel = (index) => {
+      const levelInfo = meta.levels[index];
+      if (!levelInfo) return null;
+      const group = groupFor(levelInfo);
+      const firstBucket = Math.floor((tA * rate) / levelInfo.bucket);
+      const lastBucket = Math.max(firstBucket + 1, Math.ceil((tB * rate) / levelInfo.bucket));
+      const from = Math.max(0, Math.floor(firstBucket / group) * group - group);
+      const to = Math.min(levelInfo.count, Math.ceil(lastBucket / group) * group + group);
+      if (to - from > 600000) return null;
+      const pad = Math.max(64, group);
+      store.ensureLevel(asset.id, index, from - pad, to + pad);
+      const slice = store.levelSlice(asset.id, index, from, to);
+      return slice ? { index, level: levelInfo, group, slice, bucket: levelInfo.bucket } : null;
+    };
+
+    let found = readLevel(levelIndex);
     // 目标级别还没到位时，先用更粗的已缓存级别顶上（仍是同一段素材的真实数据）
-    if (!slice) {
-      for (let index = activeLevel + 1; index < meta.levels.length; index += 1) {
-        const coarse = meta.levels[index];
-        const coarseFrom = Math.floor((tA * rate) / coarse.bucket);
-        const coarseTo = Math.max(coarseFrom + 1, Math.ceil((tB * rate) / coarse.bucket));
-        if (coarseTo - coarseFrom > 400000) break;
-        store.ensureLevel(asset.id, index, coarseFrom - 32, coarseTo + 32);
-        const coarseSlice = store.levelSlice(asset.id, index, coarseFrom, coarseTo);
-        if (coarseSlice) {
-          activeLevel = index;
-          level = coarse;
-          fromBucket = coarseFrom;
-          toBucket = coarseTo;
-          slice = coarseSlice;
-          break;
-        }
-      }
+    for (let index = levelIndex + 1; !found && index < meta.levels.length; index += 1) {
+      found = readLevel(index);
     }
+    if (!found) return false;
 
-    if (!slice) return false;
-
-    const bucket = slice.bucket;
+    // 列锚定在“素材内容桶组”上，而不是屏幕整数像素列。
+    // 旧写法对每个整数屏幕列取 srcAt(x)..srcAt(x+1) 再 floor/ceil 成桶号：
+    // 播放头跟随每帧把 viewOrigin 推进一个很小的量（低缩放时 <0.01px），
+    // 小数跨过桶边界时整列会把一个大振幅桶算进来/踢出去，波峰就整块跳一下。
+    // 现在列的分组只由素材内容决定（group 个桶一列），滚动/缩放只改变列的浮点 x。
+    const { group, slice, bucket } = found;
+    const level = found.level;
     const scale = half / (32768 * gain);
-    const count = rightX - leftX;
-    const xs = new Float32Array(count);
-    const tops = new Float32Array(count);
-    const bots = new Float32Array(count);
+    const totalGroups = Math.ceil(level.count / group);
+    // 该桶组落在片段可见内容内的范围由 tA/tB（已按片段裁剪）决定；再多取首尾各一组
+    // 覆盖列半宽，保证边缘列也完整。
+    const firstGroup = Math.max(0, Math.floor(Math.floor((tA * rate) / bucket) / group) - 1);
+    const lastGroup = Math.min(totalGroups - 1, Math.floor(Math.floor((tB * rate) / bucket) / group) + 1);
+    const groupCount = lastGroup - firstGroup + 1;
+    if (groupCount <= 0) return false;
+    const xs = new Float32Array(groupCount);
+    const tops = new Float32Array(groupCount);
+    const bots = new Float32Array(groupCount);
     let used = 0;
-    for (let x = leftX; x < rightX; x += 1) {
-      const a = (srcAt(x) * rate) / bucket - slice.from;
-      const b = (srcAt(x + 1) * rate) / bucket - slice.from;
-      let index0 = Math.floor(a);
-      let index1 = Math.ceil(b);
-      if (index1 <= index0) index1 = index0 + 1;
-      index0 = clamp(index0, 0, slice.count - 1);
-      index1 = clamp(index1, index0 + 1, slice.count);
+    for (let g = firstGroup; g <= lastGroup; g += 1) {
+      const bucketFrom = g * group;
+      const bucketTo = Math.min(level.count, bucketFrom + group);
+      const r0 = clamp(bucketFrom - slice.from, 0, slice.count);
+      const r1 = clamp(bucketTo - slice.from, 0, slice.count);
+      if (r1 <= r0) continue;
       let lo = 32767;
       let hi = -32768;
-      for (let index = index0; index < index1; index += 1) {
+      for (let index = r0; index < r1; index += 1) {
         const min = slice.mins[index];
         const max = slice.maxs[index];
         if (min < lo) lo = min;
         if (max > hi) hi = max;
       }
       if (hi < lo) continue;
-      xs[used] = x;
+      // 桶组中心对应的素材时间 -> 屏幕 x（浮点，不取整）
+      const bucketCenterSeconds = ((bucketFrom + bucketTo) / 2) * bucket / rate;
+      xs[used] = this.timeToX(contentStart + bucketCenterSeconds);
       tops[used] = centerY - hi * scale;
       bots[used] = centerY - lo * scale;
       used += 1;
     }
-    if (used) this.fillColumns(ctx, xs, tops, bots, used, color);
-    return used > 0;
+    if (!used) return false;
+    const columnWidth = Math.max(1, (group * bucket / rate) * this.pxPerSec);
+    this.fillColumns(ctx, xs, tops, bots, used, color, columnWidth);
+    return true;
   }
 
   // 采样级：折线 + 采样点（放大到采样明显分开时）
@@ -1656,14 +1669,22 @@ export class Timeline {
     ctx.lineWidth = 1;
   }
 
-  // 一次 fill 画出所有像素列，避免上千次 fillRect
-  fillColumns(ctx, xs, tops, bots, count, color) {
+  // 一次 fill 画出所有列，避免上千次 fillRect。
+  // 列锚定在素材内容上；columnWidth 是每列的像素宽（金字塔级约 1px，
+  // 采样级回退时一个采样就是一列、更宽）。统一用矩形：相邻列同向重叠
+  // 0.5px，避免浮点坐标在设备像素上留发丝缝；同一路径一次 fill，重叠不会叠色。
+  fillColumns(ctx, xs, tops, bots, count, color, columnWidth = 1) {
+    if (!count) return;
+    const width = Math.max(1, columnWidth);
+    const half = width / 2;
     ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.moveTo(xs[0], tops[0]);
-    for (let index = 1; index < count; index += 1) ctx.lineTo(xs[index], tops[index]);
-    for (let index = count - 1; index >= 0; index -= 1) ctx.lineTo(xs[index], bots[index]);
-    ctx.closePath();
+    for (let index = 0; index < count; index += 1) {
+      const top = tops[index];
+      const bottom = bots[index];
+      if (bottom < top) continue;
+      ctx.rect(xs[index] - half, top, width + 0.5, Math.max(1, bottom - top));
+    }
     ctx.fill();
   }
 

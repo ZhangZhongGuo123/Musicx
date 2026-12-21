@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>选择工程 · Musicx</title>
+  <link rel="icon" href="./static/assets/MusicxLogo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./static/css/theme.css">
+  <link rel="stylesheet" href="./static/css/projects.css">
+  <link rel="stylesheet" href="./static/css/ui-prefs.css">
+  <link rel="stylesheet" href="./static/css/polish.css">
+  <script src="./static/js/theme-boot.js"></script>
+  <script src="./static/locales/index.js"></script>
+  <script src="./static/js/i18n.js"></script>
+  <script type="module" src="./static/js/theme.js"></script>
+  <script src="./static/js/pages-shim.js"></script>
+  <link rel="stylesheet" href="./static/css/pages-demo.css">
+</head>
+<body>
+  <header class="picker-top">
+    <div class="brand">
+      <img src="./static/assets/MusicxLogo.svg" alt="" width="22" height="22">
+      <span class="mark">MUSICX</span>
+      <span class="sub">工程选择</span>
+    </div>
+    <div class="picker-links">
+      <select id="langSelect" class="lang-select" data-i18n-lang-switcher title="界面语言" aria-label="界面语言"></select>
+      <a class="top-link" href="./tools.html">工具与模型</a>
+    </div>
+  </header>
+
+  <main class="picker-wrap">
+    <div class="picker-head">
+      <h1>选择一个工程开始</h1>
+      <p>新建工程，或从最近打开的工程继续。进入编辑器后可在顶栏随时返回这里。</p>
+    </div>
+
+    <div id="pickerStatus" class="status-line hidden" role="alert"></div>
+
+    <div class="picker-grid">
+      <section class="card create-card" aria-labelledby="createTitle">
+        <h2 id="createTitle">新建工程</h2>
+        <p class="card-desc">创建一个空白工程，包含 4 条默认音轨，随后进入编辑器。</p>
+        <label class="field-label" for="newProjectName">工程名称</label>
+        <input id="newProjectName" class="name-input" type="text" maxlength="80"
+               placeholder="例如：翻唱混音" autocomplete="off">
+        <button id="btnCreateProject" class="primary-btn" type="button">新建并进入</button>
+        <p class="card-hint">留空时使用「新项目」作为名称。</p>
+      </section>
+
+      <div class="picker-lists">
+        <section id="recentSection" class="card" aria-labelledby="recentTitle">
+          <h2 id="recentTitle">最近工程</h2>
+          <p id="recentEmpty" class="card-hint hidden">还没有最近打开记录，打开任意工程后会出现在这里。</p>
+          <div id="recentList" class="project-list"></div>
+        </section>
+
+        <section id="allSection" class="card" aria-labelledby="allTitle">
+          <h2 id="allTitle">全部工程</h2>
+          <div id="emptyState" class="empty-state hidden">
+            <div class="empty-title">还没有工程</div>
+            <p>在左侧输入名称，创建第一个工程吧。</p>
+            <button id="btnFocusCreate" class="ghost-btn" type="button">去新建工程</button>
+          </div>
+          <div id="allList" class="project-list"></div>
+        </section>
+      </div>
+    </div>
+  </main>
+
+  <script type="module" src="./static/js/projects.js"></script>
+  <div id="pagesDemoNotice" class="pages-demo-notice" role="status"><strong>浏览器试用版</strong> · 音频仅在本机浏览器处理，不上传服务器 · <a href="https://github.com/ZhangZhongGuo123/Musicx" target="_blank" rel="noopener">下载完整版</a></div>
+</body>
+</html>

@@ -1,0 +1,952 @@
+/* Musicx 界面优化层：字体替换、控件放大与可读性提升
+   在原有样式之后加载，只覆盖尺寸 / 字体 / 焦点态，不改动任何画布与坐标逻辑。 */
+
+/* ---------------- 语言切换器 ---------------- */
+.lang-select {
+  height: 30px;
+  min-width: 62px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel-2);
+  color: var(--muted);
+  font-family: var(--font-ui);
+  font-size: 12px;
+  font-weight: 500;
+  outline: none;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+
+.lang-select:hover {
+  border-color: #3a464d;
+  color: var(--text);
+  background: var(--panel-3);
+}
+
+.lang-select:focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.25);
+}
+
+.setup-top .top-end,
+.tools-top .top-end {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  pointer-events: auto;
+}
+
+.setup-top .lang-select,
+.tools-top .lang-select {
+  height: 30px;
+  font-size: 12px;
+  pointer-events: auto;
+}
+
+:root {
+  --left-w: 268px;
+  --right-w: 336px;
+}
+
+/* ---------------- 基础排版 ---------------- */
+body {
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.45;
+  letter-spacing: 0.005em;
+  font-feature-settings: "cv05", "cv08", "ss01";
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+}
+
+::selection {
+  background: rgba(var(--accent-rgb), 0.28);
+  color: var(--text);
+}
+
+/* 全局键盘焦点可见，但不干扰鼠标点击 */
+:focus-visible {
+  outline: 2px solid rgba(var(--accent-rgb), 0.65);
+  outline-offset: 1px;
+}
+
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+}
+
+/* 深色细滚动条，避免系统默认白条破坏整体观感 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: #2a343b transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: #2a343b;
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background: #3b4851;
+  background-clip: padding-box;
+}
+
+/* ---------------- 顶栏 ---------------- */
+.topbar {
+  background: linear-gradient(180deg, #171c20 0%, var(--panel) 100%);
+  box-shadow: 0 1px 0 rgba(0, 0, 0, 0.4);
+}
+
+.tb-main {
+  min-height: 52px;
+  padding: 6px 12px;
+  gap: 7px 9px;
+}
+
+.tb-tools {
+  min-height: 42px;
+  padding: 5px 12px;
+  background: #111518;
+  gap: 6px 9px;
+}
+
+.tb-sep {
+  height: 22px;
+  margin: 0 2px;
+}
+
+.tb-group {
+  gap: 5px;
+}
+
+.brand {
+  font-family: var(--font-display);
+  font-size: 13.5px;
+  font-weight: 700;
+  letter-spacing: 2.4px;
+}
+
+.brand-logo {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.project-select {
+  height: 32px;
+  max-width: 190px;
+  padding: 0 24px 0 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.tempo-item {
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.4px;
+}
+
+.tempo-input {
+  width: 60px;
+  height: 32px;
+  padding: 0 5px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.tempo-sig {
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.follow-select {
+  min-width: 100px;
+  font-size: 11.5px;
+}
+
+.rate-select {
+  min-width: 58px;
+}
+
+.sr-badge {
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+}
+
+/* 顶栏按钮统一放大到 34px 高，但仍保持紧凑；分组可换行，不会溢出 */
+.icon-btn,
+.chip,
+.primary,
+.mini {
+  height: 32px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.icon-btn {
+  width: 34px;
+  font-size: 13px;
+}
+
+.icon-btn .ui-icon {
+  width: 17px;
+  height: 17px;
+}
+
+.play-btn .ui-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.primary {
+  padding: 0 16px;
+  letter-spacing: 0.01em;
+}
+
+.text-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.glyph-btn {
+  min-width: 34px;
+  font-size: 14px;
+}
+
+.text-btn-badge {
+  right: 3px;
+  bottom: 3px;
+  width: 10px;
+  height: 10px;
+}
+
+/* 仅限工作区顶栏的工具栏；工具页 / Setup 页里的 .tool-btn 是文字按钮，不能被压成 36px 方块 */
+.topbar .tool-btn {
+  width: 36px;
+  height: 32px;
+  border-radius: 6px;
+}
+
+.topbar .tool-btn .ui-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.tools {
+  gap: 3px;
+}
+
+/* 时间码与定位器 */
+.timecode {
+  gap: 2px;
+  min-width: 132px;
+  padding: 3px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.15);
+}
+
+.tc-seg {
+  min-width: 14px;
+  padding: 1px 3px;
+  font-size: 11.5px;
+}
+
+.tc-sep {
+  font-size: 10px;
+}
+
+.locator-readout {
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+}
+
+.locator-row {
+  height: 20px;
+  padding: 0 4px 0 3px;
+  font-size: 10.5px;
+}
+
+.locator-tag {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  font-size: 9px;
+}
+
+.locator-val {
+  min-width: 68px;
+}
+
+/* 状态栏 */
+.statusbar {
+  font-size: 12px;
+}
+
+/* ---------------- 侧栏与面板 ---------------- */
+.panel-head {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.7px;
+}
+
+.panel-head-actions {
+  gap: 6px;
+}
+
+.mini {
+  height: 27px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
+.asset-tools {
+  padding: 2px 10px 8px;
+}
+
+.asset-search {
+  height: 32px;
+  padding: 0 30px;
+  border-radius: 7px;
+  font-size: 12.5px;
+}
+
+.asset-search-wrap > .ui-icon {
+  left: 10px;
+  width: 14px;
+  height: 14px;
+}
+
+.asset-search-clear {
+  right: 4px;
+  width: 26px;
+  height: 26px;
+  font-size: 15px;
+}
+
+.asset-subhead {
+  font-size: 11.5px;
+}
+
+.asset-item {
+  font-size: 12.5px;
+}
+
+.asset-name {
+  font-size: 12.5px;
+}
+
+.asset-empty {
+  font-size: 12px;
+}
+
+.empty {
+  font-size: 12px;
+}
+
+.library-rail-text,
+.inspector-rail-text {
+  font-size: 12px;
+}
+
+/* 检查器标签页 */
+.panel-head.tabs {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  height: 38px;
+  padding: 0 4px;
+  overflow: hidden;
+}
+
+.tab {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  padding: 0 3px;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+.tab-collapse {
+  flex: 0 0 24px;
+  font-size: 17px;
+}
+
+.inspector,
+.processor {
+  padding: 10px 12px 14px;
+  font-size: 12.5px;
+}
+
+.inspector .field,
+.processor .field {
+  margin-bottom: 10px;
+}
+
+.field label {
+  margin-bottom: 4px;
+  font-size: 11px;
+  letter-spacing: 0.2px;
+  color: var(--muted);
+}
+
+.field select,
+.field input[type="text"],
+.field input[type="number"],
+.field input[type="search"] {
+  height: 32px;
+  padding: 0 9px;
+  border-radius: 6px;
+  font-size: 12.5px;
+}
+
+.field input[type="text"],
+.field input[type="number"] {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.field .static {
+  height: 32px;
+  line-height: 32px;
+  font-size: 12.5px;
+}
+
+.op-desc {
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.inspector .hint,
+.hint {
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.primary.block,
+.danger-outline {
+  height: 34px;
+  font-size: 12.5px;
+  border-radius: 6px;
+}
+
+.engine-item {
+  padding: 9px 8px;
+}
+
+.engine-name {
+  font-size: 12.5px;
+}
+
+.engine-desc {
+  font-size: 11px;
+}
+
+.engine-hint {
+  font-size: 10.5px;
+}
+
+.engine-state {
+  font-size: 10.5px;
+}
+
+/* 通用 badge / 小标签 */
+.mini-command {
+  font-size: 10.5px;
+}
+
+/* ---------------- 弹窗 ---------------- */
+.modal-head {
+  height: 44px;
+  padding: 0 10px 0 16px;
+  font-family: var(--font-display);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.3px;
+  color: var(--text);
+}
+
+.modal-head .icon-btn {
+  width: 30px;
+  height: 30px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.modal-body {
+  padding: 16px;
+}
+
+.modal .field {
+  margin-bottom: 12px;
+}
+
+.modal .field > span {
+  margin-bottom: 5px;
+  font-size: 11px;
+  letter-spacing: 0.3px;
+  color: var(--muted);
+}
+
+.modal .field input,
+.modal .field select {
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.modal .field input[type="number"] {
+  font-family: var(--font-mono);
+}
+
+.modal .field input::placeholder,
+.field input::placeholder {
+  color: var(--muted-2);
+}
+
+.modal .static {
+  height: 34px;
+  font-size: 12.5px;
+}
+
+.modal-meta {
+  font-size: 11.5px;
+}
+
+.modal-foot {
+  gap: 8px;
+  padding: 12px 16px;
+}
+
+.modal-foot .chip,
+.modal .chip {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  border-radius: 6px;
+}
+
+.checkbox-row {
+  font-size: 12.5px;
+  gap: 8px;
+}
+
+.checkbox-row input[type="checkbox"],
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+}
+
+textarea {
+  font-size: 13px;
+}
+
+.link-hint,
+.bili-login-note,
+.prompt-message {
+  font-size: 12px;
+  line-height: 1.65;
+}
+
+/* 外观弹窗 */
+.appearance-head h4 {
+  font-size: 13px;
+}
+
+.appearance-hint,
+.lp-demo-caption,
+.lp-control-label,
+.appearance-foot-hint {
+  font-size: 11.5px;
+}
+
+.lp-control-val {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.appearance-foot .chip {
+  height: 32px;
+  font-size: 12px;
+}
+
+/* 歌词弹窗 */
+.lyrics-panel .modal-head {
+  font-size: 12.5px;
+}
+
+.lyrics-actions .mini {
+  height: 30px;
+  font-size: 12px;
+}
+
+.lyrics-meta .field input {
+  font-size: 12.5px;
+}
+
+/* ---------------- EQ 浮窗 ---------------- */
+.eq-dialog-head {
+  font-size: 12.5px;
+}
+
+.eq-dialog-head button,
+.eq-dialog-actions button {
+  font-size: 12px;
+}
+
+.eq-dialog-sub {
+  font-size: 11px;
+}
+
+.teq-field,
+.teq-band-head,
+.teq-band select {
+  font-size: 12px;
+}
+
+/* ---------------- 提示 / 状态 ---------------- */
+#statusText {
+  font-size: 12px;
+  color: var(--muted);
+  padding-left: 2px;
+}
+
+.output-slot {
+  font-size: 12px;
+}
+
+/* ---------------- Setup / Tools 共享页 ---------------- */
+.setup-card {
+  width: min(560px, 100%);
+  padding: 24px 26px;
+  border-radius: 14px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.45);
+}
+
+.setup-top,
+.tools-top {
+  font-size: 13px;
+}
+
+.brand .mark {
+  font-family: var(--font-display);
+  letter-spacing: 0.16em;
+}
+
+.step-label {
+  font-size: 12px;
+}
+
+.node {
+  width: 20px;
+  height: 20px;
+  font-size: 11px;
+}
+
+.step-node + .step-node::before {
+  top: 10px;
+}
+
+.row {
+  padding: 9px 0;
+}
+
+.name {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.meta {
+  font-size: 12.5px;
+  line-height: 18px;
+}
+
+.pill {
+  padding: 3px 10px;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.hint {
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+
+.field-label {
+  font-size: 12.5px;
+}
+
+.path {
+  padding: 10px 12px;
+  font-size: 13px;
+}
+
+.setup-log {
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.btn {
+  padding: 9px 18px;
+  border-radius: 9px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.btn:hover {
+  border-color: rgba(var(--accent-rgb), 0.55);
+}
+
+.mini-btn {
+  padding: 4px 11px;
+  font-size: 12px;
+}
+
+.skip {
+  font-size: 12.5px;
+}
+
+.tools-top .back {
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+}
+
+/* 小屏时顶栏允许换行，语言选择器不挤压主按钮 */
+@media (max-width: 1180px) {
+  .tb-main {
+    padding: 6px 8px;
+  }
+  .tb-tools {
+    padding: 5px 8px;
+  }
+  .brand {
+    letter-spacing: 1.6px;
+  }
+  .follow-select {
+    min-width: 88px;
+  }
+}
+
+/* 英文标签比中文长，窄面板下标签页用更紧凑的字距，避免相互重叠 */
+html[lang="en"] .tab {
+  font-size: 11px;
+  letter-spacing: -0.01em;
+  padding: 0 2px;
+}
+
+html[lang="en"] .topbar .text-btn,
+html[lang="en"] .tb-main .primary {
+  white-space: nowrap;
+}
+
+/* 英文标签更长：外观弹窗的字号滑块标签加宽，避免中文两三个字就换行 */
+html[lang="en"] .lp-control-label {
+  width: 116px;
+}
+
+html[lang="en"] .lp-control {
+  gap: 7px;
+}
+
+/* 窄桌面（1280 / 1366）：收紧顶栏留白，保证英文界面同样单行不溢出 */
+@media (max-width: 1340px) {
+  .tb-main {
+    gap: 6px 6px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .tb-tools {
+    gap: 5px 6px;
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .tb-group {
+    gap: 4px;
+  }
+
+  .tb-main .text-btn,
+  .tb-main .primary {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .project-select {
+    max-width: 150px;
+  }
+
+  .follow-select {
+    min-width: 88px;
+  }
+
+  .lang-select {
+    min-width: 56px;
+    padding: 0 6px;
+  }
+}
+
+/* 更窄（约 1180 以下）：隐藏品牌文字与项目下拉的最大宽度，把空间留给传输控制 */
+@media (max-width: 1180px) {
+  .project-select {
+    max-width: 112px;
+  }
+
+  .brand {
+    font-size: 0;
+    gap: 0;
+    letter-spacing: 0;
+  }
+}
+
+
+/* 工具页 / Setup 页：文字按钮随内容伸展，英文长文案不裁切、不竖排 */
+.tools-page .tool-btn,
+#setupTools .tool-btn,
+#toolsRoot .tool-btn {
+  width: auto;
+  height: auto;
+  min-height: 30px;
+  padding: 6px 12px;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.tools-page .tools-head-actions .tool-btn {
+  min-height: 32px;
+  padding: 6px 14px;
+}
+
+
+/* 歌词轨标签：英文 "Original · 0" 比中文长，禁止换行导致下半行被高度裁掉 */
+.lyric-lane-tab {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* 导出弹窗：「仅导出循环区间」说明文字在标签内换行，不再把复选框和括号挤成瀑布 */
+.checkbox-row .cb-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.55;
+}
+
+.checkbox-row .cb-hint {
+  color: var(--muted);
+  opacity: 0.85;
+}
+
+/* 工程选择页：顶栏右侧语言下拉 + 工具入口 */
+.picker-top .picker-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.picker-top .lang-select {
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.picker-top .top-link {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.picker-top .top-link:hover {
+  background: var(--panel-2);
+}
+
+/* 外观 v2（主题色 / 歌词预览 / 方案与界面）：新控件沿用统一放大后的字号与点击高度 */
+.theme-custom,
+.theme-hex,
+.scheme-name,
+.lp-select,
+.lp-preset,
+.scheme-chip,
+.scheme-delete {
+  font-size: 12.5px;
+}
+
+.theme-custom,
+.theme-hex,
+.scheme-name,
+.lp-select {
+  height: 30px;
+}
+
+.lp-preset {
+  padding: 5px 10px 5px 5px;
+}
+
+.scheme-chip {
+  padding: 6px 10px 6px 7px;
+}
+
+.scheme-text b {
+  font-size: 12px;
+}
+
+.scheme-text small {
+  font-size: 10.5px;
+}
+
+.scheme-delete {
+  width: 28px;
+  height: 30px;
+  font-size: 15px;
+}
+
+.appearance-subhead {
+  font-size: 12px;
+}
+
+.lp-check-inline {
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.lp-check-inline input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+}

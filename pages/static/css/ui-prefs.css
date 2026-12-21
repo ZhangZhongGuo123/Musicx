@@ -1,0 +1,401 @@
+/* Musicx · 界面偏好（紧凑密度 / 减少动效 / 窄桌面“更多”入口）
+   加载顺序：
+     主工作台：theme → app → boot → appearance → ui-prefs
+     设置 / 工具页：theme → setup → tools → ui-prefs
+   本文件始终最后加载，配合 theme-boot.js（首屏）与 theme.js（applyUiPrefs）写到
+   <html> 上的两个属性：
+     data-density="comfortable" | "compact"
+     data-motion="auto" | "reduce"
+   注意：
+   1) 紧凑密度只压缩界面 chrome（顶栏、按钮、左右侧栏 / 检查器、状态栏等）。
+      不改 --track-h（72px）、--ruler-h（28px）、轨道头 / 工作区等与时间轴画布
+      对齐相关的几何值；--topbar-main-h / --topbar-tools-h / --status-h 收缩后，
+      timeline.js 的 ResizeObserver 会自动重新布局画布。
+      --topbar-h 目前没有任何样式直接使用，这里保持原值 74px，避免影响潜在引用。
+   2) 减少动效只按 [data-motion="reduce"] 生效，不单独使用
+      @media (prefers-reduced-motion)。系统偏好由 JS 判定并写入属性；用户显式
+      关闭时 data-motion="auto"，动效可以恢复。
+   3) 901–1100px 仅把「外观 / 工具与模型 / 导出」收进「更多」按钮；≥1101px 与
+      ≤900px 保持原入口。1280px 仍显示全部入口。
+   4) 紧凑模式的侧栏默认宽度只作用于“没有拖动记忆”的情况：用户拖过侧栏后
+      app.js 会把 --left-w / --right-w 写到 #app 的内联样式上，优先于这里的
+      240/280 默认值（避免破坏拖拽记忆）；其余 chrome 压缩仍然生效。 */
+
+/* ============================================================
+   1. 顶栏“更多”入口（901–1100px）
+   ============================================================ */
+
+/* 宽屏（≥1101px）与移动端（≤900px）不显示“更多”按钮 */
+#btnMore {
+  display: none;
+}
+
+@media (max-width: 1100px) and (min-width: 901px) {
+  #btnMore {
+    display: inline-flex;
+  }
+
+  /* 这三项收进「更多」菜单；ID / 双类选择器足以盖过 .text-btn / .primary 的 display */
+  .tb-main .appearance-entry,
+  #btnTools,
+  #btnExport {
+    display: none;
+  }
+
+  /* 窄桌面小幅收紧顶栏间距：1100 / 1024px 下可完整放下；
+     更窄（约 1000px 及以下）仍放不下时由 app.css 的 .tb-main { overflow-x: auto }
+     兜底，保持单行、不换行、不撑破 #app 布局。 */
+  /* 1024 下原本只剩 3px 余量；Linux runner 没有 Inter/微软雅黑，DejaVu 字体更宽，
+     这里把间距再收 1px 并把项目下拉上限收到 112px，给跨平台字体留出 ~20px 余量。 */
+  .tb-main {
+    gap: 2px 2px;
+    padding-left: 2px;
+    padding-right: 2px;
+  }
+
+  .tb-tools {
+    gap: 3px 5px;
+    padding-left: 5px;
+    padding-right: 5px;
+  }
+
+  .tb-main .project-select {
+    max-width: 112px;
+  }
+
+  .tb-main .tb-group {
+    gap: 2px;
+  }
+
+  .tb-main .tempo-item {
+    gap: 3px;
+  }
+
+  .tb-sep {
+    height: 16px;
+  }
+}
+
+/* ============================================================
+   2. 紧凑密度（html[data-density="compact"]）
+      只影响 chrome；移动端（≤900px）保留原有触控尺寸与布局
+   ============================================================ */
+
+html[data-density="compact"] {
+  --topbar-main-h: 36px;
+  --topbar-tools-h: 28px;
+  --status-h: 22px;
+}
+
+/* 侧栏宽度只覆盖桌面：≤900px 时 app.css 会把 --right-w 归零，
+   这里不能把它改回 280px。1201–1400 用 240/280；901–1200 沿用 app.css 的
+   220/250，避免窄桌面工作区被挤得太小。 */
+@media (min-width: 901px) {
+  html[data-density="compact"] {
+    --left-w: 240px;
+    --right-w: 280px;
+  }
+}
+
+@media (max-width: 1200px) and (min-width: 901px) {
+  html[data-density="compact"] {
+    --left-w: 220px;
+    --right-w: 250px;
+  }
+}
+
+@media (min-width: 901px) {
+  /* ---- 顶栏高度与走带读数 ---- */
+  html[data-density="compact"] .tb-main {
+    min-height: var(--topbar-main-h);
+  }
+
+  html[data-density="compact"] .tb-tools {
+    min-height: var(--topbar-tools-h);
+  }
+
+  html[data-density="compact"] .tb-sep {
+    height: 16px;
+  }
+
+  /* 走带 L/R 读数原本两行 16px 是主行里最高的元素；紧凑模式压到 14px，
+     让 36px 的主行能真正落地（仍保持数字可读、可点击）。 */
+  html[data-density="compact"] .locator-readout {
+    gap: 0;
+    padding: 1px;
+  }
+
+  html[data-density="compact"] .locator-row {
+    height: 14px;
+  }
+
+  html[data-density="compact"] #app .project-select {
+    height: 22px;
+  }
+
+  html[data-density="compact"] #app .tempo-input,
+  html[data-density="compact"] #app .tempo-sig {
+    height: 24px;
+  }
+
+  html[data-density="compact"] #app .sr-badge {
+    padding: 2px 5px;
+  }
+
+  /* ---- 按钮高度（26→24；.text-btn 28→26；.mini 实际基准是 20，压到 18） ---- */
+  html[data-density="compact"] :is(#app, .modal) .icon-btn,
+  html[data-density="compact"] :is(#app, .modal) .chip,
+  html[data-density="compact"] :is(#app, .modal) .primary {
+    height: 24px;
+  }
+
+  html[data-density="compact"] :is(#app, .modal) .icon-btn {
+    width: 26px;
+  }
+
+  html[data-density="compact"] :is(#app, .modal) .mini {
+    height: 18px;
+  }
+
+  html[data-density="compact"] :is(#app, .modal) .text-btn,
+  html[data-density="compact"] :is(#app, .modal) .appearance-entry {
+    height: 26px;
+  }
+
+  /* 只压主工作台顶栏里的工具按钮；tools 页面也有 .tool-btn（文字按钮），
+     不能全局改宽高，所以用 #app .tools 限定。 */
+  html[data-density="compact"] #app .tools .tool-btn {
+    width: 28px;
+    height: 24px;
+  }
+
+  /* ---- 侧栏：素材库 / 检查器 ---- */
+  html[data-density="compact"] #app .panel-head {
+    height: 26px;
+    padding: 0 8px;
+  }
+
+  html[data-density="compact"] #app .panel-head.tabs {
+    height: 28px;
+    /* 上面的 .panel-head 会把 tabs 的左右 4px padding 改成 8px，这里还原，
+       否则 6 个标签 + 收起按钮在 280px 侧栏里更挤。 */
+    padding: 0 4px;
+  }
+
+  html[data-density="compact"] #app .asset-tools {
+    padding: 0 7px 4px;
+  }
+
+  html[data-density="compact"] #app .asset-subhead {
+    padding: 0 8px 4px;
+  }
+
+  html[data-density="compact"] #app .asset-list {
+    padding: 2px 0 6px;
+  }
+
+  html[data-density="compact"] #app .asset-item {
+    min-height: 40px;
+    padding-top: 4px;
+    padding-bottom: 4px;
+    column-gap: 6px;
+  }
+
+  html[data-density="compact"] #app .asset-ext {
+    height: 22px;
+  }
+
+  html[data-density="compact"] #app .asset-search {
+    height: 24px;
+  }
+
+  html[data-density="compact"] #app .asset-search-clear {
+    width: 20px;
+    height: 20px;
+  }
+
+  html[data-density="compact"] #app .asset-act {
+    width: 20px;
+    height: 20px;
+  }
+
+  html[data-density="compact"] #app .inspector,
+  html[data-density="compact"] #app .processor {
+    padding: 4px 8px 8px;
+  }
+
+  html[data-density="compact"] #app .inspector .field,
+  html[data-density="compact"] #app .processor .field {
+    margin-bottom: 6px;
+  }
+
+  html[data-density="compact"] #app .op-desc {
+    margin: -2px 0 6px;
+  }
+
+  html[data-density="compact"] #app .statusbar {
+    gap: 10px;
+    padding: 0 10px;
+  }
+
+  /* 弹窗里的输入控件随按钮一起略收紧（弹窗本身不压缩，保证长表单可读） */
+  html[data-density="compact"] :is(#app, .modal) .field select {
+    height: 24px;
+  }
+
+  html[data-density="compact"] :is(#app, .modal) .field input[type="text"],
+  html[data-density="compact"] :is(#app, .modal) .field input[type="number"] {
+    height: 22px;
+  }
+
+  html[data-density="compact"] :is(#app, .modal) .field .static {
+    height: 22px;
+    line-height: 22px;
+  }
+}
+
+/* ≥1101px：宽屏下紧凑模式再收一点 gap / padding；1101–1400 的间距仍以
+   app.css 的 1400 断点为基础，由下面的 1101–1200 / 1201–1400 规则继续微调。 */
+@media (min-width: 1101px) {
+  html[data-density="compact"] .tb-main {
+    gap: 4px 4px;
+    padding: 2px 6px;
+  }
+
+  html[data-density="compact"] .tb-tools {
+    gap: 3px 6px;
+    padding: 2px 6px;
+  }
+
+  html[data-density="compact"] #app .tb-main .tb-group {
+    gap: 3px;
+  }
+
+  html[data-density="compact"] #app .tb-main .transport {
+    gap: 3px;
+  }
+
+  html[data-density="compact"] #app .tb-main .tempo {
+    gap: 3px;
+  }
+
+  html[data-density="compact"] #app .tb-tools .tools {
+    gap: 1px;
+  }
+}
+
+/* 901–1100px 的紧凑模式：顶栏上下 padding 也收一行，避免只压按钮不压行高。
+   选择器带 html[data-density] 才能盖过上面的 901–1100 通用规则。 */
+@media (max-width: 1100px) and (min-width: 901px) {
+  html[data-density="compact"] .tb-main {
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+
+  html[data-density="compact"] .tb-tools {
+    padding-top: 2px;
+    padding-bottom: 2px;
+  }
+}
+
+/* 1101–1200 仍显示三个入口（不出现“更多”）。项目名较长时 1200 也会略挤：
+   沿用 1200 断点“品牌只留图标 / 项目下拉 124px”的思路，再收一点间距与下拉宽度，
+   让 1200 能完整放下；1101–1190 左右仍可能进入横向滚动，见文件末尾说明。 */
+@media (min-width: 1101px) and (max-width: 1200px) {
+  .tb-main {
+    gap: 4px 4px;
+    padding-left: 5px;
+    padding-right: 5px;
+  }
+
+  .tb-main .tb-group {
+    gap: 2px;
+  }
+
+  .tb-main .tempo {
+    gap: 2px;
+  }
+
+  .tb-main .project-select {
+    max-width: 116px;
+  }
+}
+
+/* 1280 宽 + 项目名较长时，顶栏余量很小；把 1201–1400 的列间距再收 1px，
+   保证 1280 下「外观 / 工具与模型 / 导出」仍全部可见且不换行。
+   （紧凑模式在 ≥1101px 有自己的更紧间距，不受这条影响。） */
+@media (min-width: 1201px) and (max-width: 1400px) {
+  /* 1280 下原本只剩 5px 余量；Linux runner 的 DejaVu/Liberation 字体更宽，
+     列间距 4→3px、左内边距 5→4px、项目下拉上限 124→112px，留出 ~25px 余量。 */
+  .tb-main {
+    gap: 3px 3px;
+    padding-left: 4px;
+    padding-right: 4px;
+  }
+
+  .tb-main .tb-group {
+    gap: 3px;
+  }
+
+  /* app.css 的 1400 断点已把 .tb-main .tempo 的 gap 收到 2px；
+     上面的 .tb-group 规则优先级相同会盖掉它，这里显式还原，避免 BPM 区反而变宽。 */
+  .tb-main .tempo {
+    gap: 2px;
+  }
+
+  /* 长项目名时 132px 的下拉会顶到“导出”右侧；与 1200 断点统一用 124px，
+     保证 1280 下全部入口可见（短项目名不受影响）。 */
+  .tb-main .project-select {
+    max-width: 112px;
+  }
+}
+
+/* ============================================================
+   3. 减少动效（html[data-motion="reduce"]）
+   ============================================================ */
+
+html[data-motion="reduce"] *,
+html[data-motion="reduce"] *::before,
+html[data-motion="reduce"] *::after {
+  animation-duration: 0.001ms !important;
+  animation-delay: 0s !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  transition-delay: 0s !important;
+  scroll-behavior: auto !important;
+}
+
+/* 无限循环 / 关键帧动画在 0.001ms 下会停在末帧；这些类直接停用动画更干净，
+   且不涉及 canvas 绘制（timeline.js 自己用 requestAnimationFrame 画波形）。 */
+html[data-motion="reduce"] .icon-btn.busy .ui-icon,
+html[data-motion="reduce"] .sep-spinner,
+html[data-motion="reduce"] .rack-status[data-state="rendering"],
+html[data-motion="reduce"] .sep-model-loading,
+html[data-motion="reduce"] .tools-progress-fill,
+html[data-motion="reduce"] .lp-swap {
+  animation: none !important;
+}
+
+/* ============================================================
+   4. 键盘焦点小修（只补主工作台 / 弹窗内的按钮与链接；
+      输入框、下拉框、.theme-hex 等已有各自的 :focus / :focus-visible 样式，
+      这里不重复。:where() 不提高特异性，已有规则可覆盖。）
+   ============================================================ */
+
+:where(#app, .modal) :where(button, a, [role="button"]):focus-visible {
+  outline: 1px solid var(--accent-text);
+  outline-offset: 1px;
+}
+
+/* ============================================================
+   5. 已知边界（按最长项目名、comfortable 密度估算；紧凑模式约再省 20–30px）
+   - 901–1000px：顶栏（含“更多”）总宽约 1000–1020px，会进入 app.css 已有的
+     横向滚动；约 1000px 以下“更多”落在可视区外，需要横向滚动才能看到。
+     若要 901 起就能直接点“更多”，可把折叠范围扩到 1000/1200，或再收
+     品牌 logo / 采样率角标等次要元素（本次未做，避免隐藏信息）。
+   - 1101–1180px：“更多”隐藏、三个入口全部显示，长项目名时仍可能横向滚动；
+     1200px 起可完整放下。若 1101–1200 也要完整可见，建议把折叠范围扩到 1200。
+   - 1201–~1270px：长项目名时可能横向滚动；1280px 已验证可完整放下。
+   - 1401–~1450px：app.css 的 1400 断点结束、恢复默认大间距，长项目名时顶栏
+     会回到两行（既有行为，本文件未改）。
+   ============================================================ */

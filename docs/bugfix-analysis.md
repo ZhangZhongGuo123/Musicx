@@ -107,30 +107,28 @@ html, body {
 
 ### 代码位置
 
-`static/js/player.js` 的 `Player.play()`；`static/index.html` 的 `#playRate` 提示；`static/js/app.js` 的 `applyPlayRate()` 状态提示；`README.md` 的“监听速度”小节。
+`static/js/time-stretch.js`（新增 WSOLA 时间拉伸）；`static/js/player.js` 的 `Player.play()` 与拉伸缓存；`static/index.html` 的 `#playRate` 提示；`static/js/app.js` 的 `applyPlayRate()` 状态提示；`README.md` 的“监听速度”小节。
 
 ### 根因
 
-`player.js` 原注释写着“preservesPitch 默认 true：变速不变调”，但 `preservesPitch` 是 `HTMLMediaElement`（`<audio>` / `<video>`）的属性，`AudioBufferSourceNode` 没有这个属性。代码只设置了 `source.playbackRate.value = rate`，Web Audio 源节点变速必然改变音调。界面和 README 也据此写了错误的“变速不变调”承诺。
+`player.js` 原注释写着“preservesPitch 默认 true：变速不变调”，但 `preservesPitch` 是 `HTMLMediaElement`（`<audio>` / `<video>`）的属性，`AudioBufferSourceNode` 没有这个属性。代码只设置了 `source.playbackRate.value = rate`，Web Audio 源节点变速必然改变音调。此前 `2a565b9` 只修正了错误声明（把文案改成“会改变音调”），没有真正实现不变调。
 
 ### 修复
 
-- 修正 `player.js` 注释，明确 `AudioBufferSourceNode` 无 `preservesPitch`、监听变速必然变调。
-- `#playRate` 的 `title` 与 `applyPlayRate()` 的状态栏改为“监听会改变音调”。
-- README 把“变速不变调”改成“画面与歌词仍同步”，并明确导出链路的 rubberband / `atempo` 是独立 FFmpeg 处理，不受监听速度影响。
-- 时间拉伸保持音高（SoundTouch / Rubber Band WASM 等）列为后续项，本次不实现，也不声称已修复。
+- 新增 `static/js/time-stretch.js`：纯 JS 的 WSOLA（Waveform Similarity Overlap-Add）时间拉伸。按 1:1 采样率重排波形、不重采样，因此频率成分与音高完全不变；输出长度 = 输入长度 / rate，多声道共用同一偏移以保持立体声像。
+- `Player` 增加 `stretched` 缓存（key = `assetId@rate`），非 1× 普通播放前先拉伸素材并缓存；排程时 `source.buffer` 用拉伸结果、`playbackRate = 1`，`offset` 与 `playLength` 按 `1 / rate` 换算回拉伸缓冲秒。试听（`fast`）要求按下即出声，不等待拉伸，但命中缓存时同样复用。
+- 播放头时钟（`currentTime()` 按 `rate` 推进）、`when` 调度、包络 ramp、歌词与节拍器同步逻辑全部不变；`clearBuffers()` / `_trimBufferCache()` 同步清理失效的拉伸缓存。
+- `#playRate` 的 `title`、状态栏与 README 恢复“变速不变调”的准确描述，并说明导出链路的 rubberband / `atempo` 仍是独立 FFmpeg 处理。
 
 ### 验证
 
-`tests/bugfix_regression_test.mjs` 检查播放器注释、UI 文案、README 表述，断言没有残留的“默认 preservesPitch / 变速不变调”承诺，并确认后续项被如实标注。
+- `tests/time_stretch_test.mjs`：440 Hz 正弦波在 0.25×–4× 下输出时长精确为 `1 / rate`、主频保持 440 Hz、幅度不衰减。
+- `tests/player_rate_test.mjs`：非 1× 播放时 `playbackRate === 1`、缓冲时长 = 原时长 / rate、offset/duration 按 `1 / rate` 换算、片段起点调度和播放头时钟保持原换算。
+- `tests/bugfix_regression_test.mjs`：校验 UI / README 文案与真实不变调实现一致，无残留“监听会改变音调”的旧描述。
 
 ### 影响范围
 
-只改注释与文案，不改播放时钟、调度算法、音频导出链路或配置格式。现有 `tests/player_rate_test.mjs` 关于速率换算的行为保持不变。
-
-### 后续项（未实现）
-
-在 Web Audio 监听路径引入时间拉伸算法，使监听变速也能保持音高；实现前请按当前文案理解监听行为。
+只改监听播放路径与文案，不改播放时钟、导出链路、工程数据格式或配置格式。首次非 1× 播放会多一次拉伸计算（1 秒 48 kHz 音频约 2–12 ms，按素材与倍率缓存后后续零开销）。
 
 ## 5. 极大缩放（接近采样级）时歌词片段消失
 
@@ -231,3 +229,42 @@ html, body {
 ### 未完成项
 
 代理层（nginx / Caddy / 云负载均衡）无法由应用代码修改，需部署者按 `docs/RUNTIME.md` 第 16.3 节配置。
+
+## 8. 播放头跟随 + 低缩放波形抖动没有修好（`viewOrigin` 之外的真实原因）
+
+### 现象
+
+PR #5 的 `b986e6e`（“低缩放播放头跟随抖动：`viewOrigin` 改为浮点保存”）合并后，开启播放头跟随并缩小时间线，波形仍然随播放推进持续轻微跳动；放大时较轻、低缩放最明显。
+
+### 为什么上次没修好
+
+上次只把 `viewOrigin` 从设备像素网格吸附改成浮点保存，解决了“原点被量化成 0.25 秒台阶”这一层；但 `drawClipWave → drawLevelWave` 实际画波形时仍然按**屏幕整数像素列**重采样：
+
+```js
+for (let x = leftX; x < rightX; x += 1) {
+  const a = (srcAt(x) * rate) / bucket - slice.from;
+  const b = (srcAt(x + 1) * rate) / bucket - slice.from;
+  let index0 = Math.floor(a);
+  let index1 = Math.ceil(b);
+  // 取 index0..index1 的 min/max 画一列
+}
+```
+
+每个屏幕列的 min/max 取决于 `floor(srcAt(x))..ceil(srcAt(x+1))` 的桶号。播放头连续跟随时每帧只推进 1/60 秒，低缩放（如 `pxPerSec=2`）下视口原点每帧只移动 0.033 像素，但只要小数点跨过桶边界，这一列就会把旁边一个大振幅桶**算进来或踢出去**，列高整块跳一下；下一帧又跳回去。缩放越小，一个桶跨的像素越多、受边界翻转影响越大，所以低缩放最明显。
+
+### 修复
+
+- 波形列改为以**素材内容的桶组**为身份（`group = max(1, round(samplesPerPixel / bucket))` 个金字塔桶合并一列，列宽约 1px），列的分组只在缩放改变时变化，与视图原点无关；滚动/跟随只改变列的浮点屏幕 x（`timeToX(contentStart + 桶组中心时间)`），不再取整。
+- 读取金字塔区间时按整桶组对齐并多留一组余量，避免 `levelSlice` 的 slice 边界把同一桶组截成不同范围。
+- `fillColumns` 改为接收 `columnWidth`（列宽 = 一个桶组的像素宽）：低缩放时列宽可能大于 1px，采样级回退时一列就是一个采样（几十像素宽）；统一用同向重叠 0.5px 的矩形在同一条路径里一次 `fill`，既无发丝缝也不会因半透明叠色。
+- 采样级分支（`sampleOverrides` 拖动点、`drawSampleDetail` 的逐像素分支）保持不变。
+
+### 验证
+
+- `tests/bugfix_regression_test.mjs` 新增 bug 3：合成 4 级金字塔素材，在 `pxPerSec=2/10/60/240` 下让原点每帧推进 0.003 秒（相当于连续跟随），断言同一内容时间对应的列在不同帧里 `tops` 逐位相等（无跳变）；并断言列数 × 列宽覆盖整个 800px 视口。
+- 同一探针里旧实现（按屏幕列 `floor/ceil` 取桶）在 `pxPerSec=2` 时 300 个采样点里有 21 个跳变、最大 29.48px；`pxPerSec=60` 时 230/300 跳变、最大 7.4px。修复后四个缩放下均为 0 变化。
+- `node --test tests/bugfix_regression_test.mjs`：7 项全过。
+
+### 影响范围
+
+只改 `static/js/timeline.js` 的波形列聚合与 `fillColumns` 填充方式；不改波形缓存格式、后端接口、音频导出链路、工程数据或配置格式。

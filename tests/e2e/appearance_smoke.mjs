@@ -690,9 +690,20 @@ async function main() {
       await sleep(waitMs);
     }
 
+    // 当前界面语言下的文案（中文原文 → 当前 locale 的显示文本），
+    // 让 E2E 在中文与英文浏览器下都能断言/定位，不依赖固定界面语言。
+    async function tr(text) {
+      return evaluate(`(() => (window.MusicxI18n ? window.MusicxI18n.t(${JSON.stringify(text)}) : ${JSON.stringify(text)}))()`);
+    }
+
     async function clickMenuButton(textPart, waitMs = 320) {
       const ok = await evaluate(`(() => {
-        const button = Array.from(document.querySelectorAll("#contextMenu button")).find((item) => item.textContent.includes(${JSON.stringify(textPart)}));
+        const raw = ${JSON.stringify(textPart)};
+        const localized = window.MusicxI18n ? window.MusicxI18n.t(raw) : raw;
+        const button = Array.from(document.querySelectorAll("#contextMenu button")).find((item) => {
+          const label = item.textContent || "";
+          return label.includes(localized) || label.includes(raw);
+        });
         if (!button) return false;
         button.click();
         return true;
@@ -998,11 +1009,16 @@ async function main() {
       })()`);
     }
 
+    // polish.css 控件放大后顶栏主行实测约 61px（Windows 字体）；
+    // Linux/Noto CJK 行高更高，放宽到 80px，换行成两行仍会超过 100px。
+    // 同时检查子项垂直中心分散度，确保仍是单行。
+    const TOPBAR_SINGLE_ROW_MAX_H = 80;
+
     function topbarSingleRow(bar) {
       if (!bar) return false;
       const centers = bar.centers || [];
       const spread = centers.length ? Math.max(...centers) - Math.min(...centers) : 0;
-      return bar.main.height <= 50 && spread <= 12;
+      return bar.main.height <= TOPBAR_SINGLE_ROW_MAX_H && spread <= 12;
     }
 
     async function dragPoint(startX, startY, dx, dy, steps = 6) {
@@ -1121,7 +1137,7 @@ async function main() {
         process.stdout.write(`[diag] 1280 topbar main=${fmt({ ...bar.main, fill: bar.fillWidth })} items=${fmt(compact)}\n`);
         process.stdout.write(`[diag] 1280 children=${fmt(bar.children.map((item) => `${item.id || item.cls || item.tag}:${item.width}`))}\n`);
       }
-      t.check("1280 顶栏单行（高度 <= 50px）", bar && bar.main.height <= 50, fmt(bar && bar.main));
+      t.check(`1280 顶栏单行（高度 <= ${TOPBAR_SINGLE_ROW_MAX_H}px）`, bar && bar.main.height <= TOPBAR_SINGLE_ROW_MAX_H, fmt(bar && bar.main));
       t.check("1280 顶栏子项垂直居中同一行", bar && topbarSingleRow(bar), fmt(bar && { main: bar.main, centers: bar.centers }));
       t.check("1280 顶栏无横向溢出", bar && bar.main.overflowX <= 2, `overflowX=${bar && bar.main.overflowX}`);
       for (const id of ["btnAppearance", "btnTools", "btnExport"]) {
@@ -1147,7 +1163,7 @@ async function main() {
       t.eq("弹窗 role=dialog", d.role, "dialog");
       t.eq("弹窗 aria-modal=true", d.ariaModal, "true");
       t.eq("弹窗 aria-labelledby=appearanceTitle", d.labelledby, "appearanceTitle");
-      t.eq("弹窗标题文本为“外观”", d.labelText, "外观");
+      t.eq("弹窗标题文本为“外观”", d.labelText, await tr("外观"));
       t.check("焦点在弹窗内", d.activeInDialog && d.hasFocus, `active=${d.activeId} inDialog=${d.activeInDialog} hasFocus=${d.hasFocus}`);
       t.eq("弹窗打开后 aria-expanded=true", d.expanded, "true");
       t.check("弹窗打开后入口按钮 active", d.btnActive === true, "btnAppearance 未高亮");
@@ -1571,9 +1587,10 @@ async function main() {
         t.eq("浮窗背景 rgba(7, 11, 14, 0.6)", floating.bg, "rgba(7, 11, 14, 0.6)");
         t.check("浮窗带 .lp-headless", floating.headless, "缺少 lp-headless");
         t.eq("浮窗标题栏隐藏", floating.handleDisplay, "none");
+        const previewTitlePrefix = await tr("歌词预览");
         t.check(
           "浮窗标题含“歌词预览”与项目名",
-          typeof floating.title === "string" && floating.title.startsWith("歌词预览") && floating.title.includes("未命名项目"),
+          typeof floating.title === "string" && floating.title.startsWith(previewTitlePrefix) && floating.title.includes("未命名项目"),
           `title=${floating.title}`,
         );
 
@@ -2354,9 +2371,10 @@ async function main() {
         t.check("“更多”菜单可打开", menu.visible, "contextMenu 隐藏");
         t.check("“更多”菜单位于视口内", menu.withinViewport, "菜单超出视口");
         t.eq("“更多”菜单 3 项", menu.labels.length, 3);
+        const menuLabelsNeeded = [await tr("外观"), await tr("工具"), await tr("导出")];
         t.check(
           "“更多”菜单含外观/工具/导出",
-          menu.labels.some((label) => label.includes("外观")) && menu.labels.some((label) => label.includes("工具")) && menu.labels.some((label) => label.includes("导出")),
+          menuLabelsNeeded.every((needed) => menu.labels.some((label) => label.includes(needed))),
           fmt(menu.labels),
         );
         await clickMenuButton("外观", 650);
@@ -2375,7 +2393,12 @@ async function main() {
         t.eq("“更多”菜单导出：菜单隐藏", await evaluate(`window.__e2e.visible("#contextMenu")`), false);
         t.eq("“更多”菜单导出：空工程不打开导出弹窗", await evaluate(`window.__e2e.visible("#exportDialog")`), false);
         const statusText = await evaluate(`window.__e2e.txt("#statusText") || ""`);
-        t.check("“更多”菜单导出：空工程给出提示", /时间线为空|无法导出/.test(statusText), `status=${statusText}`);
+        const emptyExportHint = await tr("时间线为空，无法导出");
+        t.check(
+          "“更多”菜单导出：空工程给出提示",
+          statusText.includes(emptyExportHint) || /时间线为空|无法导出/.test(statusText),
+          `status=${statusText}`,
+        );
 
         // 回到 1280
         await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
@@ -2489,6 +2512,11 @@ async function main() {
       }
     }
     if (fatal || failed.length) {
+      // 输出 GitHub Actions annotation，便于无日志权限时直接定位失败项
+      const detail = failed.slice(0, 8)
+        .map((item) => `${item.name}${item.detail ? ` (${item.detail})` : ""}`)
+        .join(" | ");
+      process.stdout.write(`::error::E2E 失败 ${failed.length} 项${fatal ? " + FATAL" : ""}${detail ? `：${detail}` : ""}\n`);
       process.exitCode = 1;
     } else {
       process.exitCode = 0;

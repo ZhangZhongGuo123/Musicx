@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>工具与模型 · Musicx</title>
+  <link rel="icon" href="./static/assets/MusicxLogo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./static/css/theme.css">
+  <link rel="stylesheet" href="./static/css/setup.css">
+  <link rel="stylesheet" href="./static/css/tools.css">
+  <link rel="stylesheet" href="./static/css/ui-prefs.css">
+  <link rel="stylesheet" href="./static/css/polish.css">
+  <script src="./static/js/theme-boot.js"></script>
+  <script src="./static/locales/index.js"></script>
+  <script src="./static/js/i18n.js"></script>
+  <script type="module" src="./static/js/theme.js"></script>
+  <script src="./static/js/pages-shim.js"></script>
+  <link rel="stylesheet" href="./static/css/pages-demo.css">
+</head>
+<body class="tools-page">
+  <div class="tools-top">
+    <div class="brand">
+      <img src="./static/assets/MusicxLogo.svg" alt="" width="20" height="20">
+      <span class="mark">MUSICX</span>
+      <span class="sub">工具与模型</span>
+    </div>
+    <div class="top-end">
+      <select class="lang-select" data-i18n-lang-switcher title="界面语言" aria-label="界面语言"></select>
+      <a class="back" href="./index.html">返回工作区</a>
+    </div>
+  </div>
+
+  <main class="tools-wrap">
+    <section class="tools-card">
+      <div id="toolsRoot"></div>
+    </section>
+  </main>
+
+  <script src="./static/js/tools.js"></script>
+  <script>
+    MusicxTools.mount(document.getElementById('toolsRoot'), { compact: false });
+  </script>
+  <div id="pagesDemoNotice" class="pages-demo-notice" role="status"><strong>浏览器试用版</strong> · 音频仅在本机浏览器处理，不上传服务器 · <a href="https://github.com/ZhangZhongGuo123/Musicx" target="_blank" rel="noopener">下载完整版</a></div>
+</body>
+</html>

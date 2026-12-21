@@ -61,6 +61,16 @@ class FakeContext {
     return node;
   }
   createBiquadFilter() { return new FakeNode(); }
+  createBuffer(channels, length, sampleRate) {
+    const data = Array.from({ length: channels }, () => new Float32Array(length));
+    return {
+      numberOfChannels: channels,
+      length,
+      sampleRate,
+      get duration() { return length / sampleRate; },
+      getChannelData(index) { return data[index]; },
+    };
+  }
   createOscillator() {
     const node = new FakeSource();
     node.frequency = new FakeParam();
@@ -71,7 +81,7 @@ class FakeContext {
     this.sources.push(source);
     return source;
   }
-  async decodeAudioData() { return { duration: 60 }; }
+  async decodeAudioData() { return this.createBuffer(1, 80000, 8000); }
 }
 
 globalThis.window = { AudioContext: FakeContext };
@@ -111,12 +121,13 @@ assert(clampRate(-2) === 1, "clampRate 负数回落到 1");
 assert(clampRate(99) === 4, "clampRate 上限 4");
 assert(clampRate("1.5") === 1.5, "clampRate 接受字符串");
 
-// 2) 2x 时片段调度时间要减半
+// 2) 2x / 0.5x 时片段调度时间减半，并用 WSOLA 拉伸缓冲保持音高
 for (const rate of [1, 2, 0.5]) {
   const player = new Player();
   const ctx = new FakeContext();
   player.ctx = ctx;
-  player.buffers.set("a1", { duration: 60 });
+  const original = ctx.createBuffer(1, 80000, 8000); // 10 秒
+  player.buffers.set("a1", original);
   const state = makeState(rate);
   ctx.currentTime = 0;
   await player.play(0, state);
@@ -131,7 +142,21 @@ for (const rate of [1, 2, 0.5]) {
     Math.abs(source.started.offset - 0) < 1e-6,
     `rate=${rate}：整个片段从头播`,
   );
-  assert(source.playbackRate.value === rate, `rate=${rate}：playbackRate 已设置`);
+  assert(source.playbackRate.value === 1, `rate=${rate}：源节点以 1× 播放（不变调）`);
+  assert(
+    Math.abs(source.buffer.duration - 10 / rate) < 1e-4,
+    `rate=${rate}：缓冲时长拉伸为 ${(10 / rate).toFixed(2)}s`,
+  );
+  assert(
+    Math.abs(source.started.duration - 10 / rate) < 1e-4,
+    `rate=${rate}：缓冲裁切长度按 1/rate 换算`,
+  );
+  if (rate === 1) {
+    assert(source.buffer === original, "1× 直接复用原缓冲，不做拉伸");
+  } else {
+    assert(source.buffer !== original, `rate=${rate}：使用拉伸后的缓冲`);
+    assert(player.stretched.has(`a1@${rate}`), `rate=${rate}：拉伸结果已缓存`);
+  }
 }
 
 // 片段音量与轨道音量在播放期间直接改现有增益节点

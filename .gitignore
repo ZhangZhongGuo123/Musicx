@@ -13,3 +13,6 @@ data/
 .tmp-fxtest/
 temp/
 .workbuddy/
+
+# 彩蛋沙盒（本地测试，不提交）
+_4f44_4444_it_watches/
