@@ -313,10 +313,10 @@ Windows 防火墙弹提示时，只允许在可信的**专用网络**放行；�
 前端模块和播放器的 Node 测试需要 Node 18+（CI 使用 Node 24；浏览器 E2E 依赖 Node 24 内置的 WebSocket）：
 
 ```powershell
-node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
+node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs
 ```
 
-当前实测 **80 项全部通过**（本机 Node v24）：35 项为既有模块/播放器测试，45 项为主题色与桌面歌词预览/外观 v2 覆盖（v2 新增 17 项：可读文字色 `readableAccentText`、轨道调色板、UI 偏好、方案与导入导出校验、`theme-boot.js` 首屏变量/偏好一致性、`initTheme` 浏览器式环境等）。
+当前实测 **84 项全部通过**（本机 Node v24）：35 项为既有模块/播放器测试，45 项为主题色与桌面歌词预览/外观 v2 覆盖（v2 新增 17 项：可读文字色 `readableAccentText`、轨道调色板、UI 偏好、方案与导入导出校验、`theme-boot.js` 首屏变量/偏好一致性、`initTheme` 浏览器式环境等），4 项为交互 bug 回归（`tests/bugfix_regression_test.mjs`：低缩放跟随抖动、歌词轨点击 seek、首次配置页滚动、监听变调文案）。
 
 ### 浏览器 E2E 与 lint
 
@@ -336,13 +336,13 @@ node tests/e2e/appearance_smoke.mjs
 `.github/workflows/ci.yml` 在 `ubuntu-latest` 上跑四路任务：
 
 - **Python 3.11 / 3.12**：安装 `ffmpeg` 与 `requirements.txt` 依赖后执行完整 `unittest`。ubuntu 上会执行 POSIX 文件权限断言；apt 安装的 FFmpeg 通常带 `libx264`，若某个 runner 的 FFmpeg 不含该编码器，对应视频用例会自动跳过，不会让流水线失败。
-- **Node 24（前端单测）**：执行 `node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs`（当前 80 项）。
+- **Node 24（前端单测）**：执行 `node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs`（当前 84 项）。
 - **E2E（headless Chrome / CDP）**：安装 Python 依赖后运行 `node tests/e2e/appearance_smoke.mjs`（strict，`MUSICX_E2E_ALLOW_PARTIAL=0`），Chrome/Chromium 由 runner 镜像提供并自动探测；失败即流水线失败。
 - **Lint（ruff）**：安装 `ruff==0.17.8` 后执行 `ruff check .`。
 
 Actions 版本升级到 `actions/checkout@v7`、`actions/setup-python@v7`、`actions/setup-node@v7`（均运行在 Node 24 runtime），消除了 Node 20 弃用警告；未引入任何第三方浏览器 action 或 npm 依赖。
 
-2026-12-20 首次推送后的 Actions 实跑（[run 50639277521](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50639277521)，提交 `fc9ee86`）：当时 Python 3.11、Python 3.12 与 Node 20 三个 job 全部通过。本轮外观 v2 的四路 CI 实跑（[run 50644889010](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50644889010)，提交 `e2b5bfa`）：Python 3.11、Python 3.12、Node 24、E2E（headless Chrome strict）与 Lint（ruff 0.17.8）全部通过。CI 的具体用例计数以 Actions 日志为准。
+2026-12-20 首次推送后的 Actions 实跑（[run 50639277521](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50639277521)，提交 `fc9ee86`）：当时 Python 3.11、Python 3.12 与 Node 20 三个 job 全部通过。本轮外观 v2 的四路 CI 实跑（[run 50644889010](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50644889010)，提交 `e2b5bfa`）：Python 3.11、Python 3.12、Node 24、E2E（headless Chrome strict）与 Lint（ruff 0.17.8）全部通过。2026-12-21 PR #5 合并后（[run 50808296401](https://github.com/ZhangZhongGuo123/Musicx/actions/runs/50808296401)，提交 `c1c585b`）：四路 CI 同样全绿，Node 单测增至 84 项。CI 的具体用例计数以 Actions 日志为准。
 
 需要无交互启动时可运行 `.\.venv\Scripts\python.exe -m musicx.launcher --non-interactive`；可通过 `MUSICX_HOST`、`MUSICX_PORT` 和 `MUSICX_NO_BROWSER=1` 配置访问范围、端口与浏览器行为。
 

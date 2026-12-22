@@ -63,13 +63,13 @@ Musicx 仍以 `app.py` 作为应用装配入口、`static/js/app.js` 作为工�
 
 `app.js` 继续保留 DOM 事件绑定和尚未迁出的面板。新增面板应把数据转换与 HTML 生成放到独立模块，通过参数接收 `state`、DOM 节点和小型格式化函数，避免模块反向引用 `app.js` 全局变量。
 
-项目切换和机架响应都必须保留代次保护：旧请求可以完成，但不能覆盖较新的项目或效果参数。轨道模型、轨道头、时间换算、EQ 模型与混音面板不反向依赖 `app.js`，由 `tests/frontend_modules_test.mjs` 直接测试。相关行为（含主题/外观纯逻辑）集中在该文件中覆盖；外观弹窗的浏览器级回归由 `tests/e2e/appearance_smoke.mjs` 覆盖。
+项目切换和机架响应都必须保留代次保护：旧请求可以完成，但不能覆盖较新的项目或效果参数。轨道模型、轨道头、时间换算、EQ 模型与混音面板不反向依赖 `app.js`，由 `tests/frontend_modules_test.mjs` 直接测试。相关行为（含主题/外观纯逻辑）集中在该文件中覆盖；交互 bug 回归（低缩放跟随、歌词轨点击、Setup 滚动、监听变调文案）在 `tests/bugfix_regression_test.mjs`；外观弹窗的浏览器级回归由 `tests/e2e/appearance_smoke.mjs` 覆盖。
 
 ## 验证
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
-node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs
+node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs
 node tests/e2e/appearance_smoke.mjs
 ```
 

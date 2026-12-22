@@ -83,6 +83,6 @@
 
 ## 6. 验证
 
-- Node 纯逻辑单测：`node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs`（覆盖主题派生/对比度、歌词样式归一化与 `--lp-*`、UI 偏好、轨道色板、方案/导入导出、`theme-boot.js` 一致性）。
+- Node 纯逻辑单测：`node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs`（覆盖主题派生/对比度、歌词样式归一化与 `--lp-*`、UI 偏好、轨道色板、方案/导入导出、`theme-boot.js` 一致性，以及 4 项交互 bug 回归）。
 - 浏览器冒烟（零依赖 CDP）：`node tests/e2e/appearance_smoke.mjs`，自动起临时服务/临时 DB 与 headless Chrome；CI 中独立 `e2e` job 执行。
 - CI 另有 Python 3.11/3.12 全量 `unittest` 与 ruff lint；具体计数与 Actions 实跑结果见 [README](../README.md#开发与测试) 与 [REVIEW-FIXES](REVIEW-FIXES.md)。
