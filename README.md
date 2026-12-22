@@ -28,8 +28,7 @@ Musicx 跑在自己的电脑上：网页只是操作界面，工程与素材存�
 - [界面预览](#界面预览)
 - [功能概览](#功能概览)
 - [快速开始](#快速开始)
-- [新用户试用路线](#新用户试用路线)
-- [首次配置](#首次配置)
+- [新用户试用路线](#新用户试用路线)- [首次配置](#首次配置)
 - [基本使用](#基本使用)
 - [外观与歌词预览样式](#外观与歌词预览样式)
 - [编辑技巧](#编辑技巧)
@@ -79,6 +78,36 @@ py -3.10 -m venv .venv
 
 默认地址 `http://127.0.0.1:5000`，按 `Ctrl+C` 停止服务。
 手动运行 `app.py` 时默认仅监听本机；想使用启动选项菜单，请运行 `start.bat`。
+
+### Linux / macOS 一键启动
+
+```bash
+chmod +x start.sh
+./start.sh
+```
+
+`start.sh` 与 `start.bat` 行为一致：首次运行创建 `.venv`、安装依赖，之后启动启动选项菜单；缺少 FFmpeg 时会给出提示。也可以用 `PYTHON=python3.12 ./start.sh` 指定解释器，用 `MUSICX_PORT` / `MUSICX_HOST` 指定端口与绑定地址。
+
+### Docker（可选）
+
+适合不想在宿主机装 Python/FFmpeg，或想跑在 NAS/服务器上的情况。容器只映射到 `127.0.0.1:5000`，默认不对局域网暴露。
+
+```bash
+cp .env.example .env
+# 编辑 .env，填入至少 12 个字符的 MUSICX_ACCESS_PASSWORD（容器内监听 0.0.0.0，必须设密码）
+docker compose up -d --build
+```
+
+打开 `http://127.0.0.1:5000`，用户名 `musicx`，密码为 `.env` 中的值。工程与素材保存在命名卷 `musicx-data`（容器内 `/app/data`），重建容器不会丢；备份方式见 [数据与备份](#数据与备份)。只想单跑镜像也可以：
+
+```bash
+docker build -t musicx:local .
+docker run --rm -p 127.0.0.1:5000:5000 \
+  -e MUSICX_ACCESS_PASSWORD=换成至少12位密码 \
+  -v musicx-data:/app/data musicx:local
+```
+
+CI 的 `docker` job 会构建镜像、启动容器并访问 `/api/health` 做冒烟，确保 Dockerfile 可用。
 
 ## 新用户试用路线
 
@@ -349,12 +378,13 @@ node tests/e2e/appearance_smoke.mjs
 
 ### 持续集成
 
-`.github/workflows/ci.yml` 在 `ubuntu-latest` 上跑四路任务：
+`.github/workflows/ci.yml` 在 `ubuntu-latest` 上跑五路任务：
 
 - **Python 3.11 / 3.12**：安装 `ffmpeg` 与 `requirements.txt` 依赖后执行完整 `unittest`。ubuntu 上会执行 POSIX 文件权限断言；apt 安装的 FFmpeg 通常带 `libx264`，若某个 runner 的 FFmpeg 不含该编码器，对应视频用例会自动跳过，不会让流水线失败。
-- **Node 24（前端单测）**：执行 `node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs`（当前 84 项）。
+- **Node 24（前端单测）**：执行 `node --test tests/player_rate_test.mjs tests/frontend_modules_test.mjs tests/bugfix_regression_test.mjs`（当前 85 项）。
 - **E2E（headless Chrome / CDP）**：安装 Python 依赖后运行 `node tests/e2e/appearance_smoke.mjs`（strict，`MUSICX_E2E_ALLOW_PARTIAL=0`），Chrome/Chromium 由 runner 镜像提供并自动探测；失败即流水线失败。
 - **Lint（ruff）**：安装 `ruff==0.17.8` 后执行 `ruff check .`。
+- **Docker**：校验 `docker-compose.yml`、构建镜像、启动容器并带基础认证访问 `/api/health`，确认容器内 FFmpeg 可用；Dockerfile 或 compose 改坏会直接失败。
 
 Actions 版本升级到 `actions/checkout@v7`、`actions/setup-python@v7`、`actions/setup-node@v7`（均运行在 Node 24 runtime），消除了 Node 20 弃用警告；未引入任何第三方浏览器 action 或 npm 依赖。
 

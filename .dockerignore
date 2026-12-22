@@ -1,0 +1,14 @@
+.git
+.gitignore
+.github
+.venv
+.venv-*
+.uv-cache
+__pycache__
+*.py[cod]
+*.log
+data
+temp
+.idea
+.vscode
+docs/screenshots
