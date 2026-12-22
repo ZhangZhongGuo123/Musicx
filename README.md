@@ -1,5 +1,8 @@
 # Musicx
 
+[![CI](https://github.com/ZhangZhongGuo123/Musicx/actions/workflows/ci.yml/badge.svg)](https://github.com/ZhangZhongGuo123/Musicx/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **面向本地音频创作的网页多轨工作站**
 
 在浏览器里剪辑多轨音频、处理素材、写歌词，并可按需接入本机的 AI 音频引擎。
@@ -8,8 +11,21 @@ Musicx 跑在自己的电脑上：网页只是操作界面，工程与素材存�
 
 > Musicx 仍在持续开发。AI 引擎、模型和硬件是否可用取决于本机环境；重要工程建议先复制一份再试，并定期备份 `data/`。
 
+## 界面预览
+
+| 多轨工作区：波形、歌词轨与片段检查器 | 桌面歌词预览浮窗（霓虹预设） |
+|---|---|
+| ![多轨工作区](docs/screenshots/01-workspace.png) | ![桌面歌词预览](docs/screenshots/02-lyrics-preview.png) |
+
+| 外观设置：主题色、歌词样式与方案 | 混音面板 | 工具与模型中心 |
+|---|---|---|
+| ![外观设置](docs/screenshots/03-appearance.png) | ![混音面板](docs/screenshots/04-mixer.png) | ![工具与模型](docs/screenshots/05-tools.png) |
+
+> 截图来自仓库内置的临时演示数据（`tests/e2e/server.py` 隔离环境），不包含任何真实工程内容。
+
 ## 目录
 
+- [界面预览](#界面预览)
 - [功能概览](#功能概览)
 - [快速开始](#快速开始)
 - [新用户试用路线](#新用户试用路线)
@@ -346,7 +362,7 @@ Actions 版本升级到 `actions/checkout@v7`、`actions/setup-python@v7`、`act
 
 需要无交互启动时可运行 `.\.venv\Scripts\python.exe -m musicx.launcher --non-interactive`；可通过 `MUSICX_HOST`、`MUSICX_PORT` 和 `MUSICX_NO_BROWSER=1` 配置访问范围、端口与浏览器行为。
 
-路由、前端状态和异步控制器的模块边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；测试夹具、跳过策略与首轮 CI 说明见 [docs/REVIEW-FIXES.md](docs/REVIEW-FIXES.md)；外观存储键、主题化范围与窄屏边界见 [docs/APPEARANCE.md](docs/APPEARANCE.md)；2026-12-18 审计遗留项状态见 [docs/AUDIT-2026-12-18.md](docs/AUDIT-2026-12-18.md)。
+路由、前端状态和异步控制器的模块边界见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；测试夹具、跳过策略与首轮 CI 说明见 [docs/REVIEW-FIXES.md](docs/REVIEW-FIXES.md)；外观存储键、主题化范围与窄屏边界见 [docs/APPEARANCE.md](docs/APPEARANCE.md)；2026-12-18 审计遗留项状态见 [docs/AUDIT-2026-12-18.md](docs/AUDIT-2026-12-18.md)；各模块对应提交与贡献记录见 [docs/CONTRIBUTIONS.md](docs/CONTRIBUTIONS.md)，协作约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 常见问题
 
