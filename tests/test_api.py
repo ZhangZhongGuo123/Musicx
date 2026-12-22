@@ -671,7 +671,11 @@ class AssetApiTest(ApiCase):
         self.assertFalse(target.exists())
 
         spectrum = self.client.get(f"/api/assets/{asset['id']}/spectrum?width=1024&height=512")
-        self.assertEqual(spectrum.status_code, 200, spectrum.get_data(as_text=True)[:200])
+        self.assertEqual(
+            spectrum.status_code,
+            200,
+            f"status={spectrum.status_code} body={spectrum.data[:120]!r}",
+        )
         self.assertEqual(spectrum.mimetype, "image/png")
         self.assertTrue(target.exists())
         self.assertGreater(spectrum.data[:8], b"\x89PNG\r\n\x1a\n")
