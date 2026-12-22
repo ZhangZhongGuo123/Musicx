@@ -678,7 +678,7 @@ class AssetApiTest(ApiCase):
         )
         self.assertEqual(spectrum.mimetype, "image/png")
         self.assertTrue(target.exists())
-        self.assertGreater(spectrum.data[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(spectrum.data[:8], b"\x89PNG\r\n\x1a\n")
 
         # 第二次请求直接命中缓存（不再调用 FFmpeg 也能返回同一张图）
         cached = self.client.get(f"/api/assets/{asset['id']}/spectrum?width=1024&height=512")
