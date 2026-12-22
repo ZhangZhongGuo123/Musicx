@@ -140,3 +140,49 @@ jobs:
         run: |
           ruff --version
           ruff check .
+
+  docker:
+    name: Docker image build & smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MUSICX_ACCESS_PASSWORD: ci-password-123456
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validate compose file
+        run: docker compose -f docker-compose.yml config > /dev/null
+
+      - name: Build image
+        run: docker build -t musicx:ci .
+
+      # 容器内监听 0.0.0.0，因此必须带访问密码；这里同时验证了基础认证可用。
+      # 注意：job 级 env 只作用于 runner 步骤，必须显式 -e 传进容器。
+      - name: Run container and check /api/health
+        run: |
+          set -euo pipefail
+          docker run -d --name musicx-ci \
+            -e MUSICX_ACCESS_PASSWORD="${MUSICX_ACCESS_PASSWORD}" \
+            -p 127.0.0.1:5000:5000 musicx:ci
+          for i in $(seq 1 60); do
+            if curl -fsS -u "musicx:${MUSICX_ACCESS_PASSWORD}" http://127.0.0.1:5000/api/health > /tmp/musicx-health.json; then
+              break
+            fi
+            sleep 2
+          done
+          cat /tmp/musicx-health.json
+          python3 - <<'PY'
+          import json
+          data = json.load(open("/tmp/musicx-health.json", encoding="utf-8"))
+          assert data.get("ok") is True, data
+          assert data.get("ffmpeg_ready") is True, data
+          print("docker smoke ok:", data)
+          PY
+
+      - name: Container logs (on failure)
+        if: failure()
+        run: docker logs musicx-ci || true
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f musicx-ci || true
