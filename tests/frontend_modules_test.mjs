@@ -33,7 +33,7 @@ import {
   vocalModelsFromEngines,
 } from "../static/js/separation-model.js";
 import { TaskRunner } from "../static/js/task-runner.js";
-import { locatorTimesOf } from "../static/js/timeline.js";
+import { SPECTRUM_HEIGHT, locatorTimesOf, spectrumPreviewSize } from "../static/js/timeline.js";
 import {
   beatsPerBarFor,
   formatBarsFor,
@@ -3066,4 +3066,27 @@ test("外观方案 id 去重与导入校验：自动 id 不撞、缺 app/坏版�
   assert.throws(() => parseAppearanceExport({ app: "Musicx", accent: "#a78bfa", version: "1" }), /不支持的外观文件版本/);
   assert.throws(() => parseAppearanceExport({ app: "Musicx", accent: "#a78bfa", lyricsPreviewStyle: "x" }), /歌词样式格式无效/);
   assert.equal(parseAppearanceExport({ app: "Musicx", accent: "#a78bfa", version: 1 }).lyricsPreviewStyle.preset, "classic");
+});
+
+test("spectrumPreviewSize：与后端 musicx/features/spectra.py 使用同一套频谱缓存尺寸", () => {
+  assert.equal(SPECTRUM_HEIGHT, 512);
+  // 与 tests/test_spectra.py 的用例表保持一致：60px/秒，夹在 1024–8192，对齐 256
+  const cases = {
+    0: [1024, 512],
+    0.5: [1024, 512],
+    12: [1024, 512],
+    20: [1280, 512],
+    30: [1792, 512],
+    60: [3584, 512],
+    120: [7168, 512],
+    300: [8192, 512],
+    9999: [8192, 512],
+  };
+  for (const [duration, [width, height]] of Object.entries(cases)) {
+    assert.deepEqual(spectrumPreviewSize(Number(duration)), { width, height }, `duration=${duration}`);
+  }
+  // 非法/负数时长回落到最小尺寸，不会返回 null 或 NaN
+  for (const value of [null, undefined, "", "abc", -5]) {
+    assert.deepEqual(spectrumPreviewSize(value), { width: 1024, height: 512 }, `value=${value}`);
+  }
 });

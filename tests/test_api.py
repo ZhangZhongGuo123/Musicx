@@ -25,6 +25,25 @@ from tests import fixtures
 FFMPEG_READY = fixtures.ffmpeg_available()
 
 
+def png_encoder_available() -> bool:
+    """频谱图需要 PNG 编码器；部分精简版 FFmpeg 不含 libpng，相关用例跳过。"""
+    if not FFMPEG_READY:
+        return False
+    import re
+    import subprocess
+
+    try:
+        out = subprocess.run(
+            [musicx.FFMPEG, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return re.search(r"\bpng\b", out) is not None
+
+
 class ApiCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="musicx-api-"))
@@ -547,6 +566,124 @@ class AssetApiTest(ApiCase):
         self.assertIsNotNone(stored)
         self.assertTrue((peaks / f"{asset['id']}.json").exists())
         self.assertTrue((assets / f"{asset['id']}.wav").exists())
+
+    @unittest.skipUnless(FFMPEG_READY, "需要 ffmpeg 与 ffprobe")
+    def test_upload_prewarms_spectrum_cache(self):
+        import io
+        import wave
+
+        from musicx.core import media as media_module
+        from musicx.audio import waveform_cache
+
+        assets = self.tmp / "assets"
+        spec = self.tmp / "spectra"
+        peaks = self.tmp / "peaks"
+        for folder in (assets, spec, peaks):
+            folder.mkdir(parents=True, exist_ok=True)
+
+        original = (media_module.ASSET_DIR, media_module.SPEC_DIR, waveform_cache.PEAK_DIR)
+        original_app_asset_dir = musicx.ASSET_DIR
+        original_spec_dir = musicx.SPEC_DIR
+
+        def restore():
+            media_module.configure(original[0], original[1], "ffmpeg", lambda: musicx.DB_PATH)
+            waveform_cache.configure(original[2], "ffmpeg", "ffprobe")
+            musicx.ASSET_DIR = original_app_asset_dir
+            musicx.SPEC_DIR = original_spec_dir
+
+        self.addCleanup(restore)
+        media_module.configure(assets, spec, "ffmpeg", lambda: musicx.DB_PATH)
+        waveform_cache.configure(peaks, "ffmpeg", "ffprobe")
+        musicx.ASSET_DIR = assets
+        musicx.SPEC_DIR = spec
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(48000)
+            handle.writeframes(b"\x00\x00" * 4800)
+        buffer.seek(0)
+        with patch("musicx.web.assets.spectra.start_spectrum_prewarm", return_value=True) as prewarm:
+            response = self.client.post(
+                "/api/assets",
+                data={"file": (buffer, "tiny.wav")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(response.status_code, 201, response.get_json())
+        asset = response.get_json()
+        prewarm.assert_called_once()
+        kwargs = prewarm.call_args.kwargs
+        self.assertEqual(kwargs["asset_id"], asset["id"])
+        self.assertEqual(Path(kwargs["spec_dir"]), spec)
+        self.assertAlmostEqual(float(kwargs["duration"]), 0.1, places=1)
+
+    @unittest.skipUnless(FFMPEG_READY, "需要 ffmpeg 与 ffprobe")
+    def test_spectrum_endpoint_serves_cached_png(self):
+        import io
+        import wave
+
+        from musicx.core import media as media_module
+        from musicx.audio import waveform_cache
+
+        if not musicx.has_filter("showspectrumpic"):
+            self.skipTest("当前 FFmpeg 不含 showspectrumpic")
+        if not png_encoder_available():
+            self.skipTest("当前 FFmpeg 不含 PNG 编码器")
+
+        assets = self.tmp / "assets"
+        spec = self.tmp / "spectra"
+        peaks = self.tmp / "peaks"
+        for folder in (assets, spec, peaks):
+            folder.mkdir(parents=True, exist_ok=True)
+
+        original = (media_module.ASSET_DIR, media_module.SPEC_DIR, waveform_cache.PEAK_DIR)
+        original_app_asset_dir = musicx.ASSET_DIR
+        original_spec_dir = musicx.SPEC_DIR
+
+        def restore():
+            media_module.configure(original[0], original[1], "ffmpeg", lambda: musicx.DB_PATH)
+            waveform_cache.configure(original[2], "ffmpeg", "ffprobe")
+            musicx.ASSET_DIR = original_app_asset_dir
+            musicx.SPEC_DIR = original_spec_dir
+
+        self.addCleanup(restore)
+        media_module.configure(assets, spec, "ffmpeg", lambda: musicx.DB_PATH)
+        waveform_cache.configure(peaks, "ffmpeg", "ffprobe")
+        musicx.ASSET_DIR = assets
+        musicx.SPEC_DIR = spec
+
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(48000)
+            handle.writeframes(b"\x00\x00" * 4800)
+        buffer.seek(0)
+        with patch("musicx.web.assets.spectra.start_spectrum_prewarm", return_value=False):
+            response = self.client.post(
+                "/api/assets",
+                data={"file": (buffer, "tiny.wav")},
+                content_type="multipart/form-data",
+            )
+        asset = response.get_json()
+        target = spec / f"{asset['id']}_1024x512.png"
+        self.assertFalse(target.exists())
+
+        spectrum = self.client.get(f"/api/assets/{asset['id']}/spectrum?width=1024&height=512")
+        self.assertEqual(
+            spectrum.status_code,
+            200,
+            f"status={spectrum.status_code} body={spectrum.data[:120]!r}",
+        )
+        self.assertEqual(spectrum.mimetype, "image/png")
+        self.assertTrue(target.exists())
+        self.assertEqual(spectrum.data[:8], b"\x89PNG\r\n\x1a\n")
+
+        # 第二次请求直接命中缓存（不再调用 FFmpeg 也能返回同一张图）
+        cached = self.client.get(f"/api/assets/{asset['id']}/spectrum?width=1024&height=512")
+        self.assertEqual(cached.status_code, 200)
+        self.assertEqual(cached.data, spectrum.data)
 
 
 class LyricsApiTest(ApiCase):
