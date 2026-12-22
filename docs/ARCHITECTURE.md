@@ -33,7 +33,7 @@ Musicx 仍以 `app.py` 作为应用装配入口、`static/js/app.js` 作为工�
 
 新增后端功能应遵循以下顺序：
 
-1. 优先把纯业务逻辑放入 `musicx/audio`、`musicx/core`、`musicx/features` 或对应领域包。
+1. 优先把纯业务逻辑放入 `musicx/audio`、`musicx/core`、`musicx/features` 或对应领域包。频谱缓存是典型例子：尺寸换算、FFmpeg 命令与后台预热状态机都在 `musicx/features/spectra.py`，路由只传入运行时路径与 FFmpeg 可执行文件；素材上传后的预热与按需生成共用同一份实现和锁。
 2. 只有 HTTP 校验和响应编排留在 `musicx/web/*.py`。
 3. 新路由通过 Blueprint 注册到 `app.app`，不继续增加 `app.py` 中的路由定义。
 4. 后台任务在启动参数中固定 `project_id`，不要在任务结束时读取全局当前项目。

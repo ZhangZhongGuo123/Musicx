@@ -8,6 +8,7 @@ from pathlib import Path
 
 from flask import Blueprint, Response, abort, jsonify, request, send_file
 
+from musicx.features import spectra
 from musicx.web.runtime import runtime
 
 
@@ -42,7 +43,30 @@ def api_upload_asset():
     except Exception as exc:  # noqa: BLE001
         path.unlink(missing_ok=True)
         return runtime.json_error(f"无法读取音频：{exc}")
+    _prewarm_spectrum(asset, path)
     return jsonify(asset), 201
+
+
+def _prewarm_spectrum(asset: dict, path: Path) -> None:
+    """上传成功后后台预热频谱图，切到频谱视图时通常已命中缓存。
+
+    预热失败不能影响上传结果：所有异常都在这里吞掉，页面仍会在首次请求
+    频谱时按原逻辑同步生成（失败则显示“频谱不可用”）。
+    """
+    if not asset or not asset.get("id"):
+        return
+    try:
+        if not runtime.has_filter("showspectrumpic"):
+            return
+        spectra.start_spectrum_prewarm(
+            asset_id=str(asset["id"]),
+            source=path,
+            spec_dir=runtime.SPEC_DIR,
+            ffmpeg=runtime.FFMPEG,
+            duration=float(asset.get("duration") or 0),
+        )
+    except Exception:  # noqa: BLE001 - 预热是尽力而为
+        return
 
 
 @bp.get("/api/assets/<asset_id>/file")
@@ -167,37 +191,22 @@ def api_asset_spectrum(asset_id: str):
     if not runtime.has_filter("showspectrumpic"):
         return runtime.json_error("当前 FFmpeg 不支持频谱图生成", 501)
 
-    duration = float(row["duration"]) or 0.0
-    width = request.args.get("width", type=int) or int(
-        min(8192, max(1024, duration * 60))
+    width, height = spectra.spectrum_size(
+        float(row["duration"]) or 0.0,
+        request.args.get("width", type=int),
+        request.args.get("height", type=int) or 240,
     )
-    width = max(256, min(8192, int(round(width / 256.0)) * 256))
-    height = request.args.get("height", type=int) or 240
-    height = max(64, min(512, int(round(height / 16.0)) * 16))
-
-    target = runtime.SPEC_DIR / f"{asset_id}_{width}x{height}.png"
-    if not target.exists():
-        command = [
-            runtime.FFMPEG, "-v", "error", "-y", "-i", row["path"],
-            "-lavfi",
-            f"showspectrumpic=s={width}x{height}:legend=0:scale=log:color=intensity",
-            "-frames:v", "1", str(target),
-        ]
-        try:
-            result = runtime.subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=180,
-            )
-            ok = result.returncode == 0 and target.exists()
-        except runtime.subprocess.TimeoutExpired:
-            ok = False
-        if not ok:
-            target.unlink(missing_ok=True)
-            return runtime.json_error("频谱图生成失败", 500)
+    target = spectra.spectrum_image_path(runtime.SPEC_DIR, asset_id, width, height)
+    ok = spectra.ensure_spectrum_image(
+        runtime.FFMPEG,
+        row["path"],
+        target,
+        width,
+        height,
+        run=runtime.subprocess.run,
+    )
+    if not ok:
+        return runtime.json_error("频谱图生成失败", 500)
     return send_file(target, mimetype="image/png", conditional=True)
 
 

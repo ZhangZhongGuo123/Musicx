@@ -21,6 +21,17 @@ export const MAX_ZOOM = 2000000;
 // 保留导出：新实现不再依赖 DOM 宽度上限
 export const MAX_TIMELINE_WIDTH = 32000000;
 
+// 频谱缓存的尺寸约定，必须与后端 musicx/features/spectra.py 的 spectrum_size 一致：
+//   宽度按素材时长取 60 像素/秒，夹在 1024–8192，再对齐到 256 的倍数；高度固定 512。
+// 后端上传后会按同一尺寸预热，切到频谱视图时通常直接命中缓存。
+export const SPECTRUM_HEIGHT = 512;
+export function spectrumPreviewSize(duration) {
+  const seconds = Math.max(0, Number(duration) || 0);
+  const desired = Math.min(8192, Math.max(1024, Math.ceil(seconds * 60)));
+  const width = Math.max(256, Math.min(8192, Math.round(desired / 256) * 256));
+  return { width, height: SPECTRUM_HEIGHT };
+}
+
 // 自绘滚动条与视口边缘的内缩，和 .tl-hbar{right:12px} / .tl-vbar{top:ruler-h;bottom:12px} 对应
 const SCROLLBAR_INSET = 12;
 const EMPTY_SET = new Set();
@@ -1705,23 +1716,36 @@ export class Timeline {
 
   spectrumEntry(asset) {
     if (!asset) return null;
-    const duration = Number(asset.duration) || 0;
-    const desired = Math.max(1024, Math.min(8192, Math.ceil(duration * 60)));
-    const width = Math.max(256, Math.round(desired / 256) * 256);
-    const spectrumHeight = 512;
+    const { width, height: spectrumHeight } = spectrumPreviewSize(asset.duration);
     const key = `${asset.id}:${width}:${spectrumHeight}`;
     let entry = this._spectra.get(key);
     if (!entry) {
       const img = new Image();
-      entry = { img, loaded: false, failed: false };
+      const url = `/api/assets/${asset.id}/spectrum?width=${width}&height=${spectrumHeight}`;
+      entry = { img, loaded: false, failed: false, retried: false, url };
       img.onload = () => {
         entry.loaded = true;
+        entry.failed = false;
         this.requestDraw("wave");
       };
       img.onerror = () => {
         entry.failed = true;
+        // 后端上传后会在后台预热频谱图；首次请求若刚好撞上 FFmpeg 生成失败/超时，
+        // 这里延迟重试一次，避免一次偶发失败就把频谱视图永久标成“不可用”。
+        if (!entry.retried && !entry.loaded) {
+          entry.retried = true;
+          this._spectrumRetryTimers = this._spectrumRetryTimers || new Set();
+          const timer = setTimeout(() => {
+            this._spectrumRetryTimers.delete(timer);
+            if (entry.loaded) return;
+            entry.failed = false;
+            img.src = `${entry.url}&retry=${Date.now()}`;
+            this.requestDraw("wave");
+          }, 2500);
+          this._spectrumRetryTimers.add(timer);
+        }
       };
-      img.src = `/api/assets/${asset.id}/spectrum?width=${width}&height=${spectrumHeight}`;
+      img.src = url;
       this._spectra.set(key, entry);
     }
     return entry;
