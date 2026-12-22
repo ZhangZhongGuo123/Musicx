@@ -157,10 +157,13 @@ jobs:
         run: docker build -t musicx:ci .
 
       # 容器内监听 0.0.0.0，因此必须带访问密码；这里同时验证了基础认证可用。
+      # 注意：job 级 env 只作用于 runner 步骤，必须显式 -e 传进容器。
       - name: Run container and check /api/health
         run: |
           set -euo pipefail
-          docker run -d --name musicx-ci -p 127.0.0.1:5000:5000 musicx:ci
+          docker run -d --name musicx-ci \
+            -e MUSICX_ACCESS_PASSWORD="${MUSICX_ACCESS_PASSWORD}" \
+            -p 127.0.0.1:5000:5000 musicx:ci
           for i in $(seq 1 60); do
             if curl -fsS -u "musicx:${MUSICX_ACCESS_PASSWORD}" http://127.0.0.1:5000/api/health > /tmp/musicx-health.json; then
               break
