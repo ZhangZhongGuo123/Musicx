@@ -32,7 +32,7 @@ from flask import (
     send_file,
     send_from_directory,
 )
-from werkzeug.exceptions import HTTPException
+from werkzeug.exceptions import HTTPException, RequestEntityTooLarge
 
 from musicx.background.features import (
     _clip_ai_worker,
@@ -312,7 +312,20 @@ tool_status.configure(
 )
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
-app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+# 单次请求体上限（Werkzeug 413）；大文件走 /api/uploads/chunk 分片上传，
+# 每片远小于该上限。部署时可用 MUSICX_MAX_UPLOAD_MB 调整单次上限，
+# 用 MUSICX_MAX_TOTAL_UPLOAD_MB 调整单个文件总大小上限，反向代理也需同步放开。
+def _upload_limit_mb(name: str, default: int) -> int:
+    try:
+        value = float(os.environ.get(name, "") or default)
+        return max(1, min(65536, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+app.config["MAX_CONTENT_LENGTH"] = _upload_limit_mb("MUSICX_MAX_UPLOAD_MB", 500) * 1024 * 1024
+app.config["MAX_TOTAL_UPLOAD_BYTES"] = _upload_limit_mb("MUSICX_MAX_TOTAL_UPLOAD_MB", 4096) * 1024 * 1024
+app.config["UPLOAD_CHUNK_SIZE"] = 16 * 1024 * 1024
 app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 # Keep the access credential out of the environment inherited by child tools.
 app.config["MUSICX_ACCESS_PASSWORD"] = os.environ.pop(
@@ -381,6 +394,23 @@ def protect_local_access():
     )
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.errorhandler(RequestEntityTooLarge)
+def handle_request_too_large(exc):
+    """413 用中文给出可执行的超限原因，不再把 Werkzeug 英文原文透传给用户。"""
+    limit_mb = round(app.config["MAX_CONTENT_LENGTH"] / 1024 / 1024)
+    total_mb = round(app.config["MAX_TOTAL_UPLOAD_BYTES"] / 1024 / 1024)
+    return jsonify({
+        "error": (
+            f"单次请求超过 {limit_mb} MB 上限；大文件请改用分片上传"
+            f"（单文件上限 {total_mb} MB），部署时可调高 MUSICX_MAX_UPLOAD_MB"
+            " 与反向代理的 client_max_body_size"
+        ),
+        "code": "upload_too_large",
+        "max_request_bytes": app.config["MAX_CONTENT_LENGTH"],
+        "max_total_bytes": app.config["MAX_TOTAL_UPLOAD_BYTES"],
+    }), 413
 
 
 @app.errorhandler(Exception)

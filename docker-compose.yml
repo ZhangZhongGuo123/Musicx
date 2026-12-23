@@ -18,6 +18,8 @@ services:
       MUSICX_HOST: "0.0.0.0"
       MUSICX_NO_BROWSER: "1"
       MUSICX_ACCESS_PASSWORD: "${MUSICX_ACCESS_PASSWORD:?请先在 .env 中设置至少 12 个字符的 MUSICX_ACCESS_PASSWORD}"
+      MUSICX_MAX_UPLOAD_MB: "${MUSICX_MAX_UPLOAD_MB:-500}"
+      MUSICX_MAX_TOTAL_UPLOAD_MB: "${MUSICX_MAX_TOTAL_UPLOAD_MB:-4096}"
     volumes:
       - musicx-data:/app/data
     restart: unless-stopped

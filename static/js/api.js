@@ -59,11 +59,7 @@ export const api = {
 
   getRender: () => request("/api/project/render"),
 
-  uploadAsset: (file) => {
-    const form = new FormData();
-    form.append("file", file);
-    return request("/api/assets", { method: "POST", body: form });
-  },
+  uploadAsset: (file, onProgress = null) => uploadAsset(file, onProgress),
 
   createClip: (trackId, assetId, start, extra = {}) => request("/api/clips", {
     method: "POST",
@@ -328,3 +324,81 @@ export const api = {
     body: JSON.stringify(options),
   }),
 };
+
+// ---------------------------------------------------------------------------
+// 上传上限与分片：大视频单个 FormData 请求会撞上 Flask 的 MAX_CONTENT_LENGTH
+// （413 "The data value transmitted exceeds the capacity limit."），
+// 超过 chunk_size 时改为逐片发送，片大小远低于单次请求上限。
+// ---------------------------------------------------------------------------
+
+let uploadConfigCache = null;
+
+export function getUploadConfig() {
+  if (!uploadConfigCache) {
+    uploadConfigCache = request("/api/upload/config").catch((error) => {
+      uploadConfigCache = null;
+      throw error;
+    });
+  }
+  return uploadConfigCache;
+}
+
+function randomUploadId() {
+  if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
+    return globalThis.crypto.randomUUID().replace(/-/g, "");
+  }
+  let id = "";
+  for (let index = 0; index < 32; index += 1) {
+    id += Math.floor(Math.random() * 16).toString(16);
+  }
+  return id;
+}
+
+function formatMb(bytes) {
+  return (bytes / 1024 / 1024).toFixed(1);
+}
+
+async function uploadAsset(file, onProgress) {
+  const config = await getUploadConfig();
+  if (Number.isFinite(file.size) && file.size > config.max_total_bytes) {
+    const error = new Error(
+      `文件大小 ${formatMb(file.size)} MB 超过上限 ${formatMb(config.max_total_bytes)} MB`,
+    );
+    error.status = 413;
+    throw error;
+  }
+  if (file.size <= config.chunk_size) {
+    const form = new FormData();
+    form.append("file", file);
+    return request("/api/assets", { method: "POST", body: form });
+  }
+
+  const uploadId = randomUploadId();
+  const total = Math.ceil(file.size / config.chunk_size);
+  try {
+    for (let index = 0; index < total; index += 1) {
+      const form = new FormData();
+      const start = index * config.chunk_size;
+      const end = Math.min(file.size, start + config.chunk_size);
+      form.append("upload_id", uploadId);
+      form.append("chunk_index", String(index));
+      form.append("total_chunks", String(total));
+      form.append("file", file.slice(start, end));
+      await request("/api/uploads/chunk", { method: "POST", body: form });
+      if (onProgress) onProgress(index + 1, total);
+    }
+    return await request("/api/uploads/complete", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        upload_id: uploadId,
+        filename: file.name,
+        total_chunks: total,
+      }),
+    });
+  } catch (error) {
+    request(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE" })
+      .catch(() => {});
+    throw error;
+  }
+}

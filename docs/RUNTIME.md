@@ -481,3 +481,57 @@ tqdm 的 `%` 行：任务进度从 2% 跟着百分比走，到 100% 后刷新目
   不再使用固定模型总数。
 - 时间轴顶部 L / R 标签仍负责跳转；相邻时间值按播放头相同的单位显示为独立可编辑段，
   Enter 提交、Escape 取消。两端顺序自动保持，定位器范围按项目分别持久化。
+
+
+## 16. 大文件上传：请求体上限与分片上传
+
+### 16.1 现象与定位
+
+上传大视频（如 `VID_20261222_195539.mp4`）时报错 `The data value transmitted exceeds the capacity limit.`。
+这是 Werkzeug 的 `RequestEntityTooLarge`（HTTP 413）默认英文描述，不是数据库字段容量问题
+（SQLite 只存素材路径，不存二进制），也不是前端 FormData/base64 编码问题（上传走 `multipart/form-data`）。
+
+触发点在 Flask 的 `app.config["MAX_CONTENT_LENGTH"]`（原写死 500 MB）；
+若部署在 nginx / Caddy / 反向代理后，代理的 `client_max_body_size`（nginx 默认 1 MB）会先于 Flask 拦截请求，
+此时需要在代理层同步调高，否则分片请求仍会被拒。
+
+### 16.2 可配置上限与分片协议
+
+| 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `MUSICX_MAX_UPLOAD_MB` | `500` | 单次 HTTP 请求体上限（MiB，1–65536），对应 `MAX_CONTENT_LENGTH` |
+| `MUSICX_MAX_TOTAL_UPLOAD_MB` | `4096` | 单个文件总大小上限（MiB），直传和分片上传都校验 |
+
+`UPLOAD_CHUNK_SIZE` 固定为 16 MiB，远低于单次请求上限。前端 `GET /api/upload/config` 读取配置：
+
+- 文件超过 `max_total_bytes`：前端直接给出 413 中文提示，不发请求；
+- 文件 `<= chunk_size`：沿用原 `POST /api/assets` 直传；
+- 文件 `> chunk_size`：逐片 `POST /api/uploads/chunk`（16 MiB/片，支持同序号覆盖重试），
+  完成后 `POST /api/uploads/complete` 流式按序拼接并调用与原直传相同的抽音轨/登记/频谱预热流程；
+  失败时尽力 `DELETE /api/uploads/<upload_id>` 清理 `data/assets/.uploads/` 下的临时分片。
+
+413 响应改为中文可操作 JSON（`code: "upload_too_large"`），带 `max_request_bytes`、`max_total_bytes`，
+并提示调整 `MUSICX_MAX_UPLOAD_MB` 与代理 `client_max_body_size`。
+
+### 16.3 部署配置示例
+
+Docker Compose 已在 `.env` 中透传上述两个变量，按需设置即可：
+
+```env
+MUSICX_MAX_UPLOAD_MB=500
+MUSICX_MAX_TOTAL_UPLOAD_MB=4096
+```
+
+若前置 nginx，需至少允许一个分片加表单开销，例如：
+
+```nginx
+client_max_body_size 64m;
+```
+
+直接提高 `MUSICX_MAX_UPLOAD_MB` 也能让大文件走原直传，但内存与超时压力更大；推荐保持分片上传开启，
+只调大 `MUSICX_MAX_TOTAL_UPLOAD_MB` 以支持更大的单文件。
+
+### 16.4 验证
+
+`tests/test_chunked_upload.py`（5 项）：上传配置接口、413 JSON 提示、分片重传与取消、非法 `upload_id` 拒绝、
+按序拼接后字节逐一比对并登记素材。实际执行结果见 `docs/regression-checklist.md`。

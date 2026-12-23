@@ -5499,7 +5499,9 @@ async function uploadFiles(files) {
   for (const file of mediaFiles) {
     setStatus(`上传中：${file.name}`);
     try {
-      const asset = await api.uploadAsset(file);
+      const asset = await api.uploadAsset(file, (done, total) => {
+        setStatus(`上传中：${file.name}（${done}/${total} 块）`);
+      });
 
       let track = state.tracks.find((item, index) =>
         index >= state.activeTrackIndex && item.clips.length === 0 && !usedTracks.has(item.id)
@@ -5519,7 +5521,10 @@ async function uploadFiles(files) {
         }
       }
     } catch (error) {
-      setStatus(`上传失败（${file.name}）：${error.message}`, "error");
+      const hint = error.status === 413
+        ? "（上传上限与代理配置见 docs/RUNTIME.md）"
+        : "";
+      setStatus(`上传失败（${file.name}）：${error.message}${hint}`, "error");
       return;
     }
   }

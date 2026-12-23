@@ -21,3 +21,9 @@
 |---|------|------|------|----------|------|
 | 5 | 极大缩放歌词块可见 | `pxPerSec=2_000_000`、`viewOrigin=11.5`，句子 10s 起持续 4s | 歌词文字与裁剪矩形绘制；`hitTest` 命中该句 | `node --test tests/bugfix_regression_test.mjs` | 通过 |
 | 6 | 采样级缩放波形不空白 | `pxPerSec=2_000_000`，仅缓存金字塔块、无采样窗口 | 发起 PCM 预取；用缓存金字塔波形填满 800px，不画虚线；窗口到位后切采样级细节 | `node --test tests/bugfix_regression_test.mjs` | 通过 |
+| 7 | 大文件上传与 413 提示 | 超过 `MAX_CONTENT_LENGTH` 的直传；16 MiB 分片重传、取消、拼接登记 | 返回中文 413 JSON；分片可重传/取消；拼接后字节与源文件完全一致 | `python -m unittest discover -s tests -p test_chunked_upload.py -v` | 通过：5 项全部通过 |
+
+## 第二轮实际执行结果
+
+- `node --test tests/bugfix_regression_test.mjs`：6 个测试，6 通过，0 失败。
+- `python -m unittest discover -s tests -p test_chunked_upload.py -v`（仓库根目录，`D:\anaconda3\python.exe`）：5 个测试，5 通过，0 失败（其中 1 项依赖 ffmpeg 的端到端拼接测试实际执行，未跳过）。

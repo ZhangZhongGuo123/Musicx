@@ -187,3 +187,47 @@ html, body {
 ### 影响范围
 
 只改时间线波形渲染的回退策略，不改波形缓存格式、后端采样接口或音频导出链路。
+
+## 7. 大视频上传失败：“The data value transmitted exceeds the capacity limit.”
+
+### 现象
+
+上传 `VID_20261222_195539.mp4` 时前端显示 Werkzeug 的英文默认错误
+`The data value transmitted exceeds the capacity limit.`（HTTP 413）。
+
+### 定位
+
+- 不是数据库字段容量：SQLite `assets` 表只存文件路径与元信息，不存文件二进制。
+- 不是前端 base64 膨胀：`static/js/api.js` 的 `uploadAsset()` 直接把 `File` 放进 `FormData`，走 `multipart/form-data`。
+- 真正触发点是 `app.py` 写死的 `MAX_CONTENT_LENGTH = 500 * 1024 * 1024`，当整个大视频一次请求超过它时，
+  Flask/Werkzeug 抛 `RequestEntityTooLarge`；通用 HTTPException 处理器把 `exc.description` 原样返给前端，所以是英文。
+- 若部署在 nginx 等反向代理后，代理的 `client_max_body_size`（nginx 默认 1 MB）会先拦下请求，
+  因此部署文档必须同时说明代理层配置。
+
+### 修复
+
+- `app.py`：`MAX_CONTENT_LENGTH` 改为 `MUSICX_MAX_UPLOAD_MB` 可配置（默认 500 MiB），
+  新增 `MAX_TOTAL_UPLOAD_BYTES`（`MUSICX_MAX_TOTAL_UPLOAD_MB`，默认 4096 MiB）与 `UPLOAD_CHUNK_SIZE`（16 MiB）；
+  新增 `@app.errorhandler(RequestEntityTooLarge)` 返回中文可操作 JSON（`code: "upload_too_large"`，含上限字节数）。
+- `musicx/web/assets.py`：新增 `GET /api/upload/config`、`POST /api/uploads/chunk`、
+  `POST /api/uploads/complete`、`DELETE /api/uploads/<upload_id>`；抽取 `_register_asset()`，
+  让直传与分片上传共用视频抽音轨、素材登记与频谱预热。分片暂存 `data/assets/.uploads/<upload_id>/`，
+  校验 `upload_id` 格式、分片序号与总大小，完成或取消时清理临时文件。
+- `static/js/api.js` / `static/js/app.js`：上传前先取配置做大小预校验；大文件按 16 MiB 分片发送并显示进度，
+  失败时 best-effort 删除临时分片；413 时追加指向 `docs/RUNTIME.md` 的部署提示。
+- `docs/RUNTIME.md` 第 16 节写清环境变量、分片协议与 nginx `client_max_body_size` 配置；
+  `docker-compose.yml` 透传两个上限变量。
+
+### 验证
+
+`tests/test_chunked_upload.py` 5 项全部通过：配置接口、413 中文 JSON、分片重传与取消、
+非法 `upload_id` 拒绝、按序拼接后字节逐一比对并登记为素材（真实结果见 `docs/regression-checklist.md`）。
+
+### 影响范围
+
+新增上传接口与前端分片分支；小文件仍走原 `POST /api/assets`，音频导出链路与工程配置格式不变。
+新增两个可选环境变量，未设置时保持原有 500 MB 单请求上限。
+
+### 未完成项
+
+代理层（nginx / Caddy / 云负载均衡）无法由应用代码修改，需部署者按 `docs/RUNTIME.md` 第 16.3 节配置。
