@@ -181,12 +181,12 @@ CI 的 `docker` job 会构建镜像、启动容器并访问 `/api/health` 做冒
 
 ## 界面语言、字体与界面优化
 
-- **语言切换**：工作区顶栏、Setup 页、工具页右上角都有语言下拉；默认跟 `localStorage["musicx.locale"]` → 浏览器语言 → 简体中文。切换时整页文案、`document.title`、`<html lang>` 与时间线画布提示同时更新，选择写回 `localStorage`，刷新后保持。
+- **语言切换**：工作区顶栏、工程选择页、Setup 页、工具页右上角都有语言下拉；默认跟 `localStorage["musicx.locale"]` → 浏览器语言 → 简体中文。切换时整页文案（含启动屏、外观 v2 的方案与界面、工程选择页）、`document.title`、`<html lang>` 与时间线画布提示同时更新，选择写回 `localStorage`，刷新后保持。
 - **语言包**：`static/locales/index.js` 是语言清单，`static/locales/en-US.js` 是英文包（精确词条 `dict` + 带 `{name}` 占位符的句式 `patterns`）；`static/js/i18n.js` 自动翻译静态 / 动态 DOM 文本与 `title`、`placeholder`、`aria-label` 等属性，业务代码里的中文原文就是键。
 - **新增语言**：复制 `en-US.js` 为目标语言文件，修改 `registerLocale` 的 `code / label / htmlLang / title` 与词条，再在 `locales/index.js` 的清单里登记一行即可，不改 HTML 和其他脚本。未翻译的词条原样显示中文，不会报错。
-- **动态文案**：带数字、文件名的拼接句在 `tools.js`、`setup.js`、`app.js`、`track-panel.js` 里通过 `MusicxI18n.t()` 处理；画布文字用 `tr()` 并监听 `musicx:localechange` 重绘。项目名、轨道名、歌词标题、素材文件名属于用户数据，不随语言改写。
+- **动态文案**：带数字、文件名的拼接句在 `tools.js`、`setup.js`、`app.js`、`appearance.js`、`track-panel.js` 里通过 `MusicxI18n.t()` 处理；画布文字用 `tr()` 并监听 `musicx:localechange` 重绘。项目名、轨道名、歌词标题、素材文件名属于用户数据，不随语言改写。
 - **字体**：`static/fonts/` 内打包 Inter 与 JetBrains Mono（woff2，离线可用），`theme.css` 提供 `--font-ui / --font-display / --font-mono`；中文回退到系统字体（微软雅黑 UI / 苹方 / Noto Sans SC），全篇 Consolas 等宽栈已替换。
-- **控件放大**：`static/css/polish.css` 在三个页面最后加载，放大顶栏按钮、输入框、弹窗控件与字号，把 BPM / 拍号 / 吸附 / 测速 / 节拍器 / 监听速度放到工具栏第二行；窄屏（≤1340px）自动收紧间距，1440 / 1366 / 1280 宽度下中英文均不溢出。
+- **控件放大**：`static/css/polish.css` 在四个页面（编辑器 / 工程选择 / Setup / 工具）最后加载，放大顶栏按钮、输入框、弹窗控件与字号（含外观 v2 的主题色、歌词预览、方案与界面新控件），把 BPM / 拍号 / 吸附 / 测速 / 节拍器 / 监听速度放到工具栏第二行；窄屏（≤1340px）自动收紧间距，1440 / 1366 / 1280 宽度下中英文均不溢出。
 
 方法、目录结构、词条编写规则、扩展语言步骤与验证清单见 [docs/I18N.md](docs/I18N.md)。
 

@@ -311,7 +311,7 @@
         var label = STEM_LABELS[item.toLowerCase()];
         if (label) return label;
         var negative = item.toLowerCase().match(/^no\s+(.+)$/);
-        if (negative && STEM_LABELS[negative[1]]) return '无' + STEM_LABELS[negative[1]];
+        if (negative && STEM_LABELS[negative[1]]) return tr('无' + STEM_LABELS[negative[1]]);
         return item;
       })
       .filter(Boolean)

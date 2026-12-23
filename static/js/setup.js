@@ -247,9 +247,9 @@
     var byEngine = status.by_engine || {};
     var demucsCount = Number(byEngine.demucs || 0);
     var uvrCount = Number(byEngine.uvr || 0);
-    if (modelTotal) modelTotal.textContent = total + ' 个';
+    if (modelTotal) modelTotal.textContent = tr('{n} 个', { n: total });
     if (modelSplit) modelSplit.textContent = demucsCount + ' / ' + uvrCount;
-    if (summaryModels) summaryModels.textContent = total + ' 个';
+    if (summaryModels) summaryModels.textContent = tr('{n} 个', { n: total });
     if (status.model_root) {
       if (setupModels && !setupModels.value) setupModels.value = status.model_root;
       if (summaryModelRoot) summaryModelRoot.textContent = status.model_root;

@@ -26,6 +26,16 @@
     "pre",
     "[contenteditable='true']"
   ].join(",");
+  // 属性翻译单独排除：textarea 的正文是用户输入不能碰，但它的 placeholder / title 等提示要翻译
+  var ATTR_SKIP_SELECTOR = [
+    "[data-i18n-skip]",
+    "script",
+    "style",
+    "noscript",
+    "code",
+    "pre",
+    "[contenteditable='true']"
+  ].join(",");
 
   var locales = Object.create(null); // code -> { code, label, shortLabel, htmlLang, title, dict, patterns, compiled }
   var current = DEFAULT_LOCALE;
@@ -219,7 +229,11 @@
 
   function translateAttrs(el) {
     if (!el || el.nodeType !== 1) return;
-    if (isSkipped(el)) return;
+    try {
+      if (el.closest(ATTR_SKIP_SELECTOR)) return;
+    } catch (err) {
+      /* 忽略 */
+    }
     var map = appliedAttrs.get(el);
     for (var i = 0; i < TRANSLATABLE_ATTRS.length; i += 1) {
       var name = TRANSLATABLE_ATTRS[i];
@@ -256,7 +270,14 @@
     if (root.nodeType === 1) translateAttrs(root);
     var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
       acceptNode: function (n) {
-        if (n.nodeType === 1 && (n.tagName === "SCRIPT" || n.tagName === "STYLE" || n.tagName === "NOSCRIPT" || n.tagName === "TEXTAREA" || n.tagName === "CODE" || n.tagName === "PRE")) {
+        if (n.nodeType === 3) {
+          // textarea 里的文本是用户输入 / 初始值，不翻译；元素本身仍要接受以便翻译 placeholder 等属性
+          var parentEl = n.parentNode;
+          if (parentEl && parentEl.nodeType === 1 && (parentEl.tagName === "TEXTAREA" || parentEl.tagName === "SCRIPT" || parentEl.tagName === "STYLE" || parentEl.tagName === "NOSCRIPT" || parentEl.tagName === "CODE" || parentEl.tagName === "PRE")) {
+            return NodeFilter.FILTER_REJECT;
+          }
+        }
+        if (n.nodeType === 1 && (n.tagName === "SCRIPT" || n.tagName === "STYLE" || n.tagName === "NOSCRIPT" || n.tagName === "CODE" || n.tagName === "PRE")) {
           return NodeFilter.FILTER_REJECT;
         }
         if (n.nodeType === 1 && n.hasAttribute && n.hasAttribute("data-i18n-skip")) return NodeFilter.FILTER_REJECT;
@@ -312,8 +333,11 @@
     try {
       restoreTextNodes(document.body);
       if (locale && locale.code !== DEFAULT_LOCALE) translateTree(document.body);
-      // 标题单独处理
-      var title = (locale && locale.title) || translateText(originalTitle);
+      // 标题单独处理：优先按页面自身标题查词条（各页标题不同），查不到才回退到语言包默认标题
+      var translatedTitle = translateText(originalTitle);
+      var title = (locale && locale.code !== DEFAULT_LOCALE && translatedTitle === originalTitle && locale.title)
+        ? locale.title
+        : translatedTitle;
       if (title) document.title = title;
       if (locale) document.documentElement.lang = locale.htmlLang || locale.code;
       updateSwitchers();

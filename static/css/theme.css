@@ -27,6 +27,21 @@
   --font-mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", "SFMono-Regular", Menlo, Consolas, "Microsoft YaHei UI", "PingFang SC", monospace;
 
   color-scheme: dark;
+
+  /* 通用深色面板色板：编辑器、Setup、工具页与工程选择页共用 */
+  --bg: #0e1113;
+  --panel: #14181b;
+  --panel-2: #1a1f23;
+  --panel-3: #20272b;
+  --border: #262d32;
+  --border-soft: #1f262b;
+  --text: #e6edf3;
+  --muted: #8b98a5;
+  --muted-2: #5f6b75;
+  --danger: #f87171;
+  --warn: #fbbf24;
+  --ok: #34d399;
+
   --accent: #22d3ee;
   --accent-text: var(--accent);
   --accent-rgb: 34, 211, 238;

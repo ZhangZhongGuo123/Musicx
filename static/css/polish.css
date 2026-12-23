@@ -871,3 +871,82 @@ html[lang="en"] .lp-control {
   color: var(--muted);
   opacity: 0.85;
 }
+
+/* 工程选择页：顶栏右侧语言下拉 + 工具入口 */
+.picker-top .picker-links {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.picker-top .lang-select {
+  height: 32px;
+  font-size: 12.5px;
+}
+
+.picker-top .top-link {
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.picker-top .top-link:hover {
+  background: var(--panel-2);
+}
+
+/* 外观 v2（主题色 / 歌词预览 / 方案与界面）：新控件沿用统一放大后的字号与点击高度 */
+.theme-custom,
+.theme-hex,
+.scheme-name,
+.lp-select,
+.lp-preset,
+.scheme-chip,
+.scheme-delete {
+  font-size: 12.5px;
+}
+
+.theme-custom,
+.theme-hex,
+.scheme-name,
+.lp-select {
+  height: 30px;
+}
+
+.lp-preset {
+  padding: 5px 10px 5px 5px;
+}
+
+.scheme-chip {
+  padding: 6px 10px 6px 7px;
+}
+
+.scheme-text b {
+  font-size: 12px;
+}
+
+.scheme-text small {
+  font-size: 10.5px;
+}
+
+.scheme-delete {
+  width: 28px;
+  height: 30px;
+  font-size: 15px;
+}
+
+.appearance-subhead {
+  font-size: 12px;
+}
+
+.lp-check-inline {
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.lp-check-inline input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+}

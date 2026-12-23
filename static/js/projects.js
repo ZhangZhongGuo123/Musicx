@@ -52,7 +52,7 @@ function projectRow(project, activeId) {
   const badge = id === activeId ? '<span class="project-badge">当前</span>' : "";
   const meta = created ? `创建于 ${escapeHtml(created)}` : "工程";
   return `<button class="project-item" type="button" data-project-id="${id}">`
-    + `<span class="project-info"><span class="project-name">${escapeHtml(project.name)}${badge}</span>`
+    + `<span class="project-info"><span class="project-name"><span data-i18n-skip>${escapeHtml(project.name)}</span>${badge}</span>`
     + `<span class="project-meta">${meta}</span></span>`
     + '<span class="project-action">打开 →</span></button>';
 }

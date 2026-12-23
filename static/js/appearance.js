@@ -137,7 +137,7 @@ export function createAppearanceController(options = {}) {
             `<span class="scheme-saved">`
             + `<button type="button" class="scheme-chip scheme-chip-saved" data-saved-scheme="${escapeHtml(scheme.id)}" title="应用方案：${escapeHtml(scheme.name)}">`
             + `<span class="scheme-dot" aria-hidden="true" style="--scheme-accent:${scheme.accent}"></span>`
-            + `<span class="scheme-text"><b>${escapeHtml(scheme.name)}</b><small>${escapeHtml(scheme.accent)} · ${escapeHtml(presetName)}</small></span>`
+            + `<span class="scheme-text"><b data-i18n-skip>${escapeHtml(scheme.name)}</b><small>${escapeHtml(scheme.accent)} · ${escapeHtml(tr(presetName))}</small></span>`
             + "</button>"
             + `<button type="button" class="scheme-delete" data-scheme-delete="${escapeHtml(scheme.id)}" title="删除方案" aria-label="删除方案 ${escapeHtml(scheme.name)}">×</button>`
             + "</span>"
