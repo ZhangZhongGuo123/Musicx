@@ -30,11 +30,13 @@ function withGlobals(values, fn) {
   }
 }
 
-function fakeCanvas() {
+function fakeCanvas(recorder = null) {
   const ctx = {
     setTransform() {}, clearRect() {}, save() {}, restore() {},
-    fillRect() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
-    arcTo() {}, arc() {}, stroke() {}, fill() {}, fillText() {},
+    fillRect(...args) { if (recorder) recorder.fillRect.push(args); },
+    beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+    arcTo() {}, arc() {}, stroke() {}, fill() {},
+    fillText(...args) { if (recorder) recorder.fillText.push(args); },
     setLineDash() {}, strokeRect() {}, drawImage() {}, clip() {}, rect() {},
     measureText(text) { return { width: String(text).length * 6 }; },
   };
@@ -46,7 +48,7 @@ function fakeCanvas() {
   };
 }
 
-function makeTimeline(stateOverrides = {}) {
+function makeTimeline(stateOverrides = {}, recorder = null) {
   const state = {
     pxPerSec: 2,
     viewOrigin: 0,
@@ -59,7 +61,7 @@ function makeTimeline(stateOverrides = {}) {
     selectedLyrics: new Set(),
     ...stateOverrides,
   };
-  const canvas = fakeCanvas();
+  const canvas = fakeCanvas(recorder);
   const layers = {
     wave: canvas, ruler: canvas, overlay: canvas, viewport: canvas,
     hbar: null, hthumb: null, vbar: null, vthumb: null,
@@ -210,4 +212,97 @@ test("bugfix 4：监听变速如实标注会变调，不声称已实现 preserve
     /尚未实现，属于后续项/,
     "时间拉伸保持音高明确列为后续项",
   );
+});
+
+test("bug 1（新一轮）：极大缩放下跨视口的歌词片段仍绘制且可命中", () => {
+  const recorder = { fillText: [], fillRect: [] };
+  const { timeline } = makeTimeline({
+    pxPerSec: 2_000_000,
+    viewOrigin: 11.5,
+    viewDuration: 30,
+    lyrics: {
+      lanes: [{
+        kind: "original",
+        lines: [
+          { time: 10, duration: 4, text: "跨视口的一句" },
+          { time: 20, duration: 4, text: "远处的下一句" },
+        ],
+      }],
+    },
+  }, recorder);
+
+  const chip = timeline.lyricChip(timeline.state.lyrics.lanes[0], timeline.state.lyrics.lanes[0].lines, 0, timeline.ctxWave);
+  assert.ok(chip.x < -1_000_000 && chip.x + chip.width > 1_000_000,
+    "第一句歌词的左边缘远在视口外，但整块覆盖当前视口");
+
+  timeline.drawLyricsLane(timeline.ctxWave);
+  assert.ok(
+    recorder.fillText.some(([text, x]) => text === "跨视口的一句" && x === 9),
+    "起点滚出左侧后，歌词文字仍贴在视口左边绘制",
+  );
+  const drawn = recorder.fillRect.filter(([x, , width]) => width > 700 && width < 1500);
+  assert.ok(drawn.length > 0, "歌词块按视口范围裁剪绘制，而不是被整块剔除");
+
+  const hit = timeline.hitTest(100, 48);
+  assert.equal(hit.type, "lyric", "点击视口内歌词块仍能命中歌词片段");
+  assert.equal(hit.index, 0, "命中的是第一句歌词");
+});
+
+test("bug 2（新一轮）：采样级缩放时采样窗口未到仍用已缓存金字塔波形", () => {
+  const { timeline } = makeTimeline({
+    pxPerSec: 2_000_000,
+    viewOrigin: 0,
+    viewDuration: 30,
+    tracks: [],
+    assetMap: new Map([["a1", { id: "a1", name: "a1" }]]),
+  });
+  const meta = {
+    rate: 48000, total: 480000, duration: 10, gain: 1,
+    levels: [{ bucket: 1, count: 480000 }, { bucket: 256, count: 1875 }],
+  };
+  const pairs = new Int16Array(1024 * 2);
+  for (let i = 0; i < 1024; i += 1) {
+    pairs[i * 2] = -12000;
+    pairs[i * 2 + 1] = 12000;
+  }
+  const entry = {
+    meta, metaState: "ready", retryTimer: null,
+    blocks: new Map([["0:0", pairs]]), samples: new Map(), inflight: new Set(),
+  };
+  timeline.waves.assets.set("a1", entry);
+  const ensureSamplesCalls = [];
+  timeline.waves.ensureSamples = (...args) => ensureSamplesCalls.push(args);
+  const fillColumnsCalls = [];
+  const originalFillColumns = timeline.fillColumns.bind(timeline);
+  const detailCalls = [];
+  const originalSampleDetail = timeline.drawSampleDetail.bind(timeline);
+  const placeholderCalls = [];
+  const originalPlaceholder = timeline.drawWavePlaceholder.bind(timeline);
+  timeline.fillColumns = (...args) => { fillColumnsCalls.push(args); return originalFillColumns(...args); };
+  timeline.drawSampleDetail = (...args) => { detailCalls.push(args); return originalSampleDetail(...args); };
+  timeline.drawWavePlaceholder = (...args) => placeholderCalls.push(args);
+
+  try {
+    const clip = { id: "c1", asset_id: "a1", start: 0, src_in: 0, src_out: 10 };
+    const asset = { id: "a1", name: "a1" };
+    timeline.drawClipWave(timeline.ctxWave, clip, asset, 0, 800, 8, 56, false, "#22d3ee");
+
+    assert.equal(ensureSamplesCalls.length, 1, "采样级渲染发起了 PCM 窗口预取");
+    assert.equal(detailCalls.length, 0, "采样窗口未到时还没有采样级细节");
+    assert.equal(fillColumnsCalls.length, 1, "采样窗口未到时用已缓存金字塔数据画出波形");
+    assert.equal(fillColumnsCalls[0][4], 800, "整段可见宽度都被填充，没有空白");
+    assert.equal(placeholderCalls.length, 0, "没有退回占位虚线");
+
+    // 采样窗口到位后切回采样级细节（此缩放下是折线 + 采样点，不再画粗金字塔）
+    entry.samples.set("0", new Int16Array(24000).fill(8000));
+    fillColumnsCalls.length = 0;
+    timeline.drawClipWave(timeline.ctxWave, clip, asset, 0, 800, 8, 56, false, "#22d3ee");
+    assert.equal(detailCalls.length, 1, "采样窗口到位后绘制采样级波形");
+    assert.equal(fillColumnsCalls.length, 0, "到位后不再回退到金字塔占位");
+    assert.equal(placeholderCalls.length, 0, "到位后仍无占位虚线");
+  } finally {
+    timeline.fillColumns = originalFillColumns;
+    timeline.drawSampleDetail = originalSampleDetail;
+    timeline.drawWavePlaceholder = originalPlaceholder;
+  }
 });

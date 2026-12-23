@@ -1199,12 +1199,20 @@ export class Timeline {
       lines.forEach((line, index) => {
         if (line.time === null || line.time === undefined) return;
         const chip = this.lyricChip(lane, lines, index, ctx);
-        if (chip.x < -640 || chip.x > width + 320) return;
+        const chipRight = chip.x + chip.width;
+        // 剔除必须看整块的区间：极大缩放下单句歌词可能横跨整个视口，
+        // 而它的左边缘已在视口左侧几百万像素之外，只看 chip.x 会误删。
+        if (chipRight < -640 || chip.x > width + 320) return;
         const selected = this.state.selectedLyrics
           && this.state.selectedLyrics.has(`${laneIndex}:${index}`);
         const boxTop = top + 6;
         const boxHeight = LYRIC_LANE_H - 12;
-        roundRect(ctx, chip.x, boxTop, chip.width, boxHeight, 5);
+        // 只绘制视口附近的一段，避免给画布提交超宽矩形；命中判断仍用完整 chip。
+        const boxLeft = Math.max(chip.x, -640);
+        const boxRight = Math.min(chipRight, width + 320);
+        const boxWidth = boxRight - boxLeft;
+        if (boxWidth <= 0) return;
+        roundRect(ctx, boxLeft, boxTop, boxWidth, boxHeight, 5);
         ctx.fillStyle = selected ? colors.active : colors.fill;
         ctx.fill();
         ctx.strokeStyle = selected ? colors.activeStroke : colors.stroke;
@@ -1214,17 +1222,18 @@ export class Timeline {
         ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;
         ctx.fillRect(chip.x + 1, boxTop + 1, 3, boxHeight - 2);
         ctx.save();
-        roundRect(ctx, chip.x + 5, boxTop, Math.max(0, chip.width - 7), boxHeight, 5);
+        roundRect(ctx, boxLeft + 5, boxTop, Math.max(0, boxWidth - 7), boxHeight, 5);
         ctx.clip();
         ctx.fillStyle = selected ? colors.activeText : colors.text;
-        ctx.fillText(line.text, chip.x + 9, top + LYRIC_LANE_H / 2);
+        // 句子起点滚出左侧后，把文字贴到视口左边，缩放再大也认得出是哪一句
+        ctx.fillText(line.text, Math.max(chip.x + 9, 9), top + LYRIC_LANE_H / 2);
         ctx.restore();
-        // 右边缘的时长抓手：块够宽才画，太窄时右边整个都是边缘，容易误触
-        if (chip.width >= 26) {
+        // 右边缘的时长抓手：块够宽且右边缘在可见范围内才画
+        if (chip.width >= 26 && chipRight >= 0 && chipRight <= width + 320) {
           ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;
           ctx.globalAlpha = selected ? 0.95 : 0.6;
-          ctx.fillRect(chip.x + chip.width - 4, boxTop + 8, 1.5, boxHeight - 16);
-          ctx.fillRect(chip.x + chip.width - 2, boxTop + 8, 1.5, boxHeight - 16);
+          ctx.fillRect(chipRight - 4, boxTop + 8, 1.5, boxHeight - 16);
+          ctx.fillRect(chipRight - 2, boxTop + 8, 1.5, boxHeight - 16);
           ctx.globalAlpha = 1;
         }
       });
@@ -1458,6 +1467,15 @@ export class Timeline {
       store.ensureSamples(asset.id, firstSample - pad, lastSample + pad);
       const slice = store.sampleSlice(asset.id, firstSample, lastSample);
       if (!slice) {
+        // 采样窗口异步到达前，先用已缓存的金字塔级顶上。
+        // 逐步放大时旧波形不会被清空成一条虚线，避免“空白一下再加载出来”。
+        if (this.drawLevelWave(ctx, {
+          asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt,
+          levelIndex: 0,
+        })) {
+          ctx.restore();
+          return;
+        }
         this.drawWavePlaceholder(ctx, x0, x1, centerY);
         ctx.restore();
         return;
@@ -1470,7 +1488,19 @@ export class Timeline {
       return;
     }
 
-    // 金字塔级：按像素聚合 min/max
+    if (!this.drawLevelWave(ctx, {
+      asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex,
+    })) {
+      this.drawWavePlaceholder(ctx, x0, x1, centerY);
+    }
+    ctx.restore();
+  }
+
+  // 金字塔级：按像素聚合 min/max。目标级别未到位时从粗到细找已缓存数据顶上，
+  // 返回是否真的画出了波形（false 表示只能画占位虚线）。
+  drawLevelWave(ctx, options) {
+    const { asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex } = options;
+    const store = this.waves;
     let activeLevel = levelIndex;
     const tA = srcAt(leftX);
     const tB = srcAt(rightX);
@@ -1501,11 +1531,7 @@ export class Timeline {
       }
     }
 
-    if (!slice) {
-      this.drawWavePlaceholder(ctx, x0, x1, centerY);
-      ctx.restore();
-      return;
-    }
+    if (!slice) return false;
 
     const bucket = slice.bucket;
     const scale = half / (32768 * gain);
@@ -1537,7 +1563,7 @@ export class Timeline {
       used += 1;
     }
     if (used) this.fillColumns(ctx, xs, tops, bots, used, color);
-    ctx.restore();
+    return used > 0;
   }
 
   // 采样级：折线 + 采样点（放大到采样明显分开时）

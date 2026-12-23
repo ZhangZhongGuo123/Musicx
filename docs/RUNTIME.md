@@ -481,3 +481,87 @@ tqdm 的 `%` 行：任务进度从 2% 跟着百分比走，到 100% 后刷新目
   不再使用固定模型总数。
 - 时间轴顶部 L / R 标签仍负责跳转；相邻时间值按播放头相同的单位显示为独立可编辑段，
   Enter 提交、Escape 取消。两端顺序自动保持，定位器范围按项目分别持久化。
+
+
+## 16. 大文件上传：请求体上限与分片上传
+
+### 16.1 现象与定位
+
+上传大视频（如 `VID_20261222_195539.mp4`）时报错 `The data value transmitted exceeds the capacity limit.`。
+这是 Werkzeug 的 `RequestEntityTooLarge`（HTTP 413）默认英文描述，不是数据库字段容量问题
+（SQLite 只存素材路径，不存二进制），也不是前端 FormData/base64 编码问题（上传走 `multipart/form-data`）。
+
+触发点在 Flask 的 `app.config["MAX_CONTENT_LENGTH"]`（原写死 500 MB）；
+若部署在 nginx / Caddy / 反向代理后，代理的 `client_max_body_size`（nginx 默认 1 MB）会先于 Flask 拦截请求，
+此时需要在代理层同步调高，否则分片请求仍会被拒。
+
+### 16.2 可配置上限与分片协议
+
+| 环境变量 | 默认值 | 作用 |
+|---|---|---|
+| `MUSICX_MAX_UPLOAD_MB` | `500` | 单次 HTTP 请求体上限（MiB，1–65536），对应 `MAX_CONTENT_LENGTH` |
+| `MUSICX_MAX_TOTAL_UPLOAD_MB` | `4096` | 单个文件总大小上限（MiB），直传和分片上传都校验 |
+
+`UPLOAD_CHUNK_SIZE` 固定为 16 MiB，远低于单次请求上限。前端 `GET /api/upload/config` 读取配置：
+
+- 文件超过 `max_total_bytes`：前端直接给出 413 中文提示，不发请求；
+- 文件 `<= chunk_size`：沿用原 `POST /api/assets` 直传；
+- 文件 `> chunk_size`：逐片 `POST /api/uploads/chunk`（16 MiB/片，支持同序号覆盖重试），
+  完成后 `POST /api/uploads/complete` 流式按序拼接并调用与原直传相同的抽音轨/登记/频谱预热流程；
+  失败时尽力 `DELETE /api/uploads/<upload_id>` 清理 `data/assets/.uploads/` 下的临时分片。
+
+413 响应改为中文可操作 JSON（`code: "upload_too_large"`），带 `max_request_bytes`、`max_total_bytes`，
+并提示调整 `MUSICX_MAX_UPLOAD_MB` 与代理 `client_max_body_size`。
+
+### 16.3 部署配置示例
+
+Docker Compose 已在 `.env` 中透传上述两个变量，按需设置即可：
+
+```env
+MUSICX_MAX_UPLOAD_MB=500
+MUSICX_MAX_TOTAL_UPLOAD_MB=4096
+```
+
+若前置 nginx，需至少允许一个分片加表单开销，例如：
+
+```nginx
+client_max_body_size 64m;
+```
+
+直接提高 `MUSICX_MAX_UPLOAD_MB` 也能让大文件走原直传，但内存与超时压力更大；推荐保持分片上传开启，
+只调大 `MUSICX_MAX_TOTAL_UPLOAD_MB` 以支持更大的单文件。
+
+### 16.4 验证
+
+`tests/test_chunked_upload.py`（5 项）：上传配置接口、413 JSON 提示、分片重传与取消、非法 `upload_id` 拒绝、
+按序拼接后字节逐一比对并登记素材。实际执行结果见 `docs/regression-checklist.md`。
+
+
+## 17. 启动工程选择页
+
+### 17.1 路由与流程
+
+| 路由 | 作用 |
+|---|---|
+| `/` | 首次配置未完成 → `/setup`；否则 → `/projects` |
+| `/projects` | 工程选择页（`static/projects.html`）：新建工程、最近工程、全部工程、空状态 |
+| `/editor` | 编辑器（`static/index.html`），支持 `?project=<id>` 恢复指定工程 |
+
+选择页新建或打开工程时调用既有 `POST /api/projects` / `POST /api/projects/<id>/activate`，
+然后跳转 `/editor?project=<id>`；编辑器启动时按 `?project=<id>` 显式激活一次，再走原有 `syncProject()`。
+编辑器顶栏新增 **工程** 按钮（`href="/projects"`）可随时返回选择页。
+
+### 17.2 最近工程与空状态
+
+- `GET /api/projects` 在原有 `projects` / `active_project_id` 基础上新增 `recent_projects`（最多 8 条，
+  按最近新建/激活顺序）与 `created_at`；这两项仅增字段，不破坏原消费方。
+- 最近工程列表存在 `app_state` 的 `recent_project_ids`，不改数据库表结构或工程配置格式；删除工程时同步清理。
+- 列表为空时只读接口**不自动创建工程**，选择页显示“还没有工程”并引导新建；无最近记录时显示对应提示。
+- `/projects?project=<id>` 可用于恢复指定工程；id 不存在时显示错误并清除查询参数。
+
+### 17.3 验证
+
+- Python：`tests/test_project_picker.py`（6 项）与 `tests/test_api.py` 的 Setup/路由断言。
+- Node：`tests/project_picker_test.mjs`（4 项）覆盖页面入口、返回链接、最近工程去重与跳转地址。
+- 浏览器实测：启动重定向 `/projects` → 新建工程进入 `/editor?project=2` → 顶栏返回后最近工程首位显示新工程 →
+  点击最近工程回到编辑器；全程无控制台/网络错误。结果见 `docs/regression-checklist.md`。

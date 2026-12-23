@@ -5499,7 +5499,9 @@ async function uploadFiles(files) {
   for (const file of mediaFiles) {
     setStatus(`上传中：${file.name}`);
     try {
-      const asset = await api.uploadAsset(file);
+      const asset = await api.uploadAsset(file, (done, total) => {
+        setStatus(`上传中：${file.name}（${done}/${total} 块）`);
+      });
 
       let track = state.tracks.find((item, index) =>
         index >= state.activeTrackIndex && item.clips.length === 0 && !usedTracks.has(item.id)
@@ -5519,7 +5521,10 @@ async function uploadFiles(files) {
         }
       }
     } catch (error) {
-      setStatus(`上传失败（${file.name}）：${error.message}`, "error");
+      const hint = error.status === 413
+        ? "（上传上限与代理配置见 docs/RUNTIME.md）"
+        : "";
+      setStatus(`上传失败（${file.name}）：${error.message}${hint}`, "error");
       return;
     }
   }
@@ -10310,6 +10315,16 @@ function reportBootProgress(value, text) {
 
 async function boot() {
   reportBootProgress(0.04, "正在读取工程与素材");
+  // 从工程选择页跳转过来时带 ?project=<id>；显式激活对应工程，
+  // 编辑器和已有工程打开逻辑仍统一走 syncProject()。
+  const requestedProject = Number(new URLSearchParams(window.location.search).get("project"));
+  if (Number.isInteger(requestedProject) && requestedProject > 0) {
+    try {
+      await api.activateProject(requestedProject);
+    } catch (error) {
+      setStatus(`打开指定工程失败：${error.message}`, "error");
+    }
+  }
   try {
     await syncProject();
     setStatus("就绪");

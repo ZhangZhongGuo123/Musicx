@@ -26,6 +26,23 @@ bp = Blueprint("musicx_tools", __name__)
 
 @bp.get("/")
 def index():
+    """启动入口：首次配置未完成去 /setup，否则先到工程选择页。"""
+    if not runtime.setup_completed():
+        return redirect("/setup")
+    return redirect("/projects")
+
+
+@bp.get("/projects")
+def projects_page():
+    """工程选择页：新建/打开工程后再进入编辑器。"""
+    if not runtime.setup_completed():
+        return redirect("/setup")
+    return send_from_directory(current_app.static_folder, "projects.html")
+
+
+@bp.get("/editor")
+def editor_page():
+    """编辑器页面；已有工程打开逻辑保持不变。"""
     if not runtime.setup_completed():
         return redirect("/setup")
     return send_from_directory(current_app.static_folder, "index.html")
