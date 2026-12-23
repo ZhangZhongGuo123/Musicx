@@ -30,11 +30,13 @@ function withGlobals(values, fn) {
   }
 }
 
-function fakeCanvas() {
+function fakeCanvas(recorder = null) {
   const ctx = {
     setTransform() {}, clearRect() {}, save() {}, restore() {},
-    fillRect() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
-    arcTo() {}, arc() {}, stroke() {}, fill() {}, fillText() {},
+    fillRect(...args) { if (recorder) recorder.fillRect.push(args); },
+    beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+    arcTo() {}, arc() {}, stroke() {}, fill() {},
+    fillText(...args) { if (recorder) recorder.fillText.push(args); },
     setLineDash() {}, strokeRect() {}, drawImage() {}, clip() {}, rect() {},
     measureText(text) { return { width: String(text).length * 6 }; },
   };
@@ -46,7 +48,7 @@ function fakeCanvas() {
   };
 }
 
-function makeTimeline(stateOverrides = {}) {
+function makeTimeline(stateOverrides = {}, recorder = null) {
   const state = {
     pxPerSec: 2,
     viewOrigin: 0,
@@ -59,7 +61,7 @@ function makeTimeline(stateOverrides = {}) {
     selectedLyrics: new Set(),
     ...stateOverrides,
   };
-  const canvas = fakeCanvas();
+  const canvas = fakeCanvas(recorder);
   const layers = {
     wave: canvas, ruler: canvas, overlay: canvas, viewport: canvas,
     hbar: null, hthumb: null, vbar: null, vthumb: null,
@@ -210,4 +212,38 @@ test("bugfix 4：监听变速如实标注会变调，不声称已实现 preserve
     /尚未实现，属于后续项/,
     "时间拉伸保持音高明确列为后续项",
   );
+});
+
+test("bug 1（新一轮）：极大缩放下跨视口的歌词片段仍绘制且可命中", () => {
+  const recorder = { fillText: [], fillRect: [] };
+  const { timeline } = makeTimeline({
+    pxPerSec: 2_000_000,
+    viewOrigin: 11.5,
+    viewDuration: 30,
+    lyrics: {
+      lanes: [{
+        kind: "original",
+        lines: [
+          { time: 10, duration: 4, text: "跨视口的一句" },
+          { time: 20, duration: 4, text: "远处的下一句" },
+        ],
+      }],
+    },
+  }, recorder);
+
+  const chip = timeline.lyricChip(timeline.state.lyrics.lanes[0], timeline.state.lyrics.lanes[0].lines, 0, timeline.ctxWave);
+  assert.ok(chip.x < -1_000_000 && chip.x + chip.width > 1_000_000,
+    "第一句歌词的左边缘远在视口外，但整块覆盖当前视口");
+
+  timeline.drawLyricsLane(timeline.ctxWave);
+  assert.ok(
+    recorder.fillText.some(([text, x]) => text === "跨视口的一句" && x === 9),
+    "起点滚出左侧后，歌词文字仍贴在视口左边绘制",
+  );
+  const drawn = recorder.fillRect.filter(([x, , width]) => width > 700 && width < 1500);
+  assert.ok(drawn.length > 0, "歌词块按视口范围裁剪绘制，而不是被整块剔除");
+
+  const hit = timeline.hitTest(100, 48);
+  assert.equal(hit.type, "lyric", "点击视口内歌词块仍能命中歌词片段");
+  assert.equal(hit.index, 0, "命中的是第一句歌词");
 });

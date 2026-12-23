@@ -1199,12 +1199,20 @@ export class Timeline {
       lines.forEach((line, index) => {
         if (line.time === null || line.time === undefined) return;
         const chip = this.lyricChip(lane, lines, index, ctx);
-        if (chip.x < -640 || chip.x > width + 320) return;
+        const chipRight = chip.x + chip.width;
+        // 剔除必须看整块的区间：极大缩放下单句歌词可能横跨整个视口，
+        // 而它的左边缘已在视口左侧几百万像素之外，只看 chip.x 会误删。
+        if (chipRight < -640 || chip.x > width + 320) return;
         const selected = this.state.selectedLyrics
           && this.state.selectedLyrics.has(`${laneIndex}:${index}`);
         const boxTop = top + 6;
         const boxHeight = LYRIC_LANE_H - 12;
-        roundRect(ctx, chip.x, boxTop, chip.width, boxHeight, 5);
+        // 只绘制视口附近的一段，避免给画布提交超宽矩形；命中判断仍用完整 chip。
+        const boxLeft = Math.max(chip.x, -640);
+        const boxRight = Math.min(chipRight, width + 320);
+        const boxWidth = boxRight - boxLeft;
+        if (boxWidth <= 0) return;
+        roundRect(ctx, boxLeft, boxTop, boxWidth, boxHeight, 5);
         ctx.fillStyle = selected ? colors.active : colors.fill;
         ctx.fill();
         ctx.strokeStyle = selected ? colors.activeStroke : colors.stroke;
@@ -1214,17 +1222,18 @@ export class Timeline {
         ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;
         ctx.fillRect(chip.x + 1, boxTop + 1, 3, boxHeight - 2);
         ctx.save();
-        roundRect(ctx, chip.x + 5, boxTop, Math.max(0, chip.width - 7), boxHeight, 5);
+        roundRect(ctx, boxLeft + 5, boxTop, Math.max(0, boxWidth - 7), boxHeight, 5);
         ctx.clip();
         ctx.fillStyle = selected ? colors.activeText : colors.text;
-        ctx.fillText(line.text, chip.x + 9, top + LYRIC_LANE_H / 2);
+        // 句子起点滚出左侧后，把文字贴到视口左边，缩放再大也认得出是哪一句
+        ctx.fillText(line.text, Math.max(chip.x + 9, 9), top + LYRIC_LANE_H / 2);
         ctx.restore();
-        // 右边缘的时长抓手：块够宽才画，太窄时右边整个都是边缘，容易误触
-        if (chip.width >= 26) {
+        // 右边缘的时长抓手：块够宽且右边缘在可见范围内才画
+        if (chip.width >= 26 && chipRight >= 0 && chipRight <= width + 320) {
           ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;
           ctx.globalAlpha = selected ? 0.95 : 0.6;
-          ctx.fillRect(chip.x + chip.width - 4, boxTop + 8, 1.5, boxHeight - 16);
-          ctx.fillRect(chip.x + chip.width - 2, boxTop + 8, 1.5, boxHeight - 16);
+          ctx.fillRect(chipRight - 4, boxTop + 8, 1.5, boxHeight - 16);
+          ctx.fillRect(chipRight - 2, boxTop + 8, 1.5, boxHeight - 16);
           ctx.globalAlpha = 1;
         }
       });
