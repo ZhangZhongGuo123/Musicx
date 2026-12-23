@@ -153,8 +153,12 @@ class SetupApiTest(ApiCase):
         self.assertEqual(saved.get_json()["engine"], "demucs")
 
         response = self.client.get("/")
-        self.assertEqual(response.status_code, 200)
-        response.close()
+        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.headers["Location"], "/projects")
+        for route in ("/projects", "/editor"):
+            page = self.client.get(route)
+            self.assertEqual(page.status_code, 200)
+            page.close()
 
 
 class ToolsApiTest(ApiCase):

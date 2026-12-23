@@ -6,6 +6,7 @@
 
 ### Added
 
+- 启动工程选择页：`/` 不再直接进入编辑器，先展示新建工程、最近工程与全部工程；选完再进入 `/editor`，顶栏「工程」可随时返回；`GET /api/projects` 增加 `recent_projects` 与 `created_at`（不改表结构或工程配置格式）。
 - 频谱图后台预热：素材上传成功后由后台线程按时间线同一尺寸（60px/秒、1024–8192、256 对齐、高 512）生成 `data/spectra/` 缓存，切到频谱视图时通常直接命中，不再等首次 FFmpeg 渲染。
 - 频谱请求偶发失败（FFmpeg 超时/占用）时前端自动重试一次，避免一次失败后永久显示“频谱不可用”。
 - 一键启动与容器部署：新增 `start.sh`（Linux/macOS，与 `start.bat` 行为一致）、`Dockerfile`、`docker-compose.yml`、`.dockerignore` 与 `.env.example`；容器只监听 127.0.0.1 映射并要求 12 位以上访问密码，数据持久化到命名卷；CI 增加 Docker 构建 + 容器 `/api/health` 冒烟任务。

@@ -347,7 +347,7 @@ app.register_blueprint(export_routes.bp)
 @app.after_request
 def disable_frontend_cache(response):
     """前端资源每次重新校验，避免改完代码后浏览器还在用旧版。"""
-    if request.path in ("/", "/setup", "/tools") or request.path.startswith("/static/"):
+    if request.path in ("/", "/setup", "/projects", "/editor", "/tools") or request.path.startswith("/static/"):
         response.headers["Cache-Control"] = "no-store, max-age=0"
         response.headers.pop("Expires", None)
     return response

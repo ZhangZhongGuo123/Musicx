@@ -10315,6 +10315,16 @@ function reportBootProgress(value, text) {
 
 async function boot() {
   reportBootProgress(0.04, "正在读取工程与素材");
+  // 从工程选择页跳转过来时带 ?project=<id>；显式激活对应工程，
+  // 编辑器和已有工程打开逻辑仍统一走 syncProject()。
+  const requestedProject = Number(new URLSearchParams(window.location.search).get("project"));
+  if (Number.isInteger(requestedProject) && requestedProject > 0) {
+    try {
+      await api.activateProject(requestedProject);
+    } catch (error) {
+      setStatus(`打开指定工程失败：${error.message}`, "error");
+    }
+  }
   try {
     await syncProject();
     setStatus("就绪");

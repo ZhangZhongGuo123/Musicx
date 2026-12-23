@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from contextlib import closing
@@ -37,12 +38,57 @@ def api_project():
     return jsonify(runtime.project_state())
 
 
+RECENT_PROJECTS_KEY = "recent_project_ids"
+RECENT_PROJECTS_LIMIT = 8
+
+
+def _recent_project_ids() -> list[int]:
+    row = runtime.query_one(
+        "SELECT value FROM app_state WHERE key = ?", (RECENT_PROJECTS_KEY,)
+    )
+    if row is None:
+        return []
+    try:
+        parsed = json.loads(row["value"])
+        if not isinstance(parsed, list):
+            return []
+        return [int(item) for item in parsed if isinstance(item, int) and not isinstance(item, bool)]
+    except (TypeError, ValueError):
+        return []
+
+
+def _touch_recent_project(project_id: int) -> None:
+    """最近打开列表存在 app_state，不改数据库表结构或工程配置格式。"""
+    ids = [int(project_id)] + [item for item in _recent_project_ids() if item != int(project_id)]
+    runtime.execute(
+        "INSERT OR REPLACE INTO app_state(key, value) VALUES(?, ?)",
+        (RECENT_PROJECTS_KEY, json.dumps(ids[:RECENT_PROJECTS_LIMIT])),
+    )
+
+
 @bp.get("/api/projects")
 def api_projects():
-    projects = runtime.query_all("SELECT id, name FROM projects ORDER BY id")
+    """只读列出工程与最近打开记录；无工程时不自动创建，交给选择页处理空状态。"""
+    rows = runtime.query_all("SELECT id, name, created_at FROM projects ORDER BY id")
+    projects = [
+        {"id": item["id"], "name": item["name"], "created_at": item["created_at"]}
+        for item in rows
+    ]
+    by_id = {item["id"]: item for item in projects}
+    state = runtime.query_one(
+        "SELECT value FROM app_state WHERE key = 'current_project_id'"
+    )
+    try:
+        active_id = int(state["value"]) if state is not None else None
+    except (TypeError, ValueError):
+        active_id = None
+    if active_id not in by_id:
+        active_id = None
+    recent = [by_id[pid] for pid in _recent_project_ids() if pid in by_id]
     return jsonify({
-        "projects": [{"id": item["id"], "name": item["name"]} for item in projects],
-        "active_project_id": runtime.active_project()["id"],
+        "projects": projects,
+        "recent_projects": recent,
+        "active_project_id": active_id,
     })
 
 
@@ -52,6 +98,7 @@ def api_create_project():
     name = str(data.get("name") or "新项目").strip()[:80] or "新项目"
     project = runtime.create_project(name)
     runtime.set_active_project(project["id"])
+    _touch_recent_project(project["id"])
     return jsonify({"project": {"id": project["id"], "name": project["name"]}}), 201
 
 
@@ -61,6 +108,7 @@ def api_activate_project(project_id: int):
     if project is None:
         return runtime.json_error("项目不存在", 404)
     runtime.set_active_project(project_id)
+    _touch_recent_project(project_id)
     return jsonify({"ok": True, "active_project_id": project_id})
 
 
@@ -235,6 +283,13 @@ def api_delete_project(project_id: int):
                 (str(remaining_id),),
             )
 
+    runtime.execute(
+        "INSERT OR REPLACE INTO app_state(key, value) VALUES(?, ?)",
+        (
+            RECENT_PROJECTS_KEY,
+            json.dumps([pid for pid in _recent_project_ids() if pid != project_id]),
+        ),
+    )
     # 物理文件和缓存延后回收，避免误删被其他项目仍引用的文件。
     runtime.history.drop_project(project_id)
     runtime.reset_rack_history(project_id)

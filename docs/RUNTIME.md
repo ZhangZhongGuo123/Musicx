@@ -535,3 +535,33 @@ client_max_body_size 64m;
 
 `tests/test_chunked_upload.py`（5 项）：上传配置接口、413 JSON 提示、分片重传与取消、非法 `upload_id` 拒绝、
 按序拼接后字节逐一比对并登记素材。实际执行结果见 `docs/regression-checklist.md`。
+
+
+## 17. 启动工程选择页
+
+### 17.1 路由与流程
+
+| 路由 | 作用 |
+|---|---|
+| `/` | 首次配置未完成 → `/setup`；否则 → `/projects` |
+| `/projects` | 工程选择页（`static/projects.html`）：新建工程、最近工程、全部工程、空状态 |
+| `/editor` | 编辑器（`static/index.html`），支持 `?project=<id>` 恢复指定工程 |
+
+选择页新建或打开工程时调用既有 `POST /api/projects` / `POST /api/projects/<id>/activate`，
+然后跳转 `/editor?project=<id>`；编辑器启动时按 `?project=<id>` 显式激活一次，再走原有 `syncProject()`。
+编辑器顶栏新增 **工程** 按钮（`href="/projects"`）可随时返回选择页。
+
+### 17.2 最近工程与空状态
+
+- `GET /api/projects` 在原有 `projects` / `active_project_id` 基础上新增 `recent_projects`（最多 8 条，
+  按最近新建/激活顺序）与 `created_at`；这两项仅增字段，不破坏原消费方。
+- 最近工程列表存在 `app_state` 的 `recent_project_ids`，不改数据库表结构或工程配置格式；删除工程时同步清理。
+- 列表为空时只读接口**不自动创建工程**，选择页显示“还没有工程”并引导新建；无最近记录时显示对应提示。
+- `/projects?project=<id>` 可用于恢复指定工程；id 不存在时显示错误并清除查询参数。
+
+### 17.3 验证
+
+- Python：`tests/test_project_picker.py`（6 项）与 `tests/test_api.py` 的 Setup/路由断言。
+- Node：`tests/project_picker_test.mjs`（4 项）覆盖页面入口、返回链接、最近工程去重与跳转地址。
+- 浏览器实测：启动重定向 `/projects` → 新建工程进入 `/editor?project=2` → 顶栏返回后最近工程首位显示新工程 →
+  点击最近工程回到编辑器；全程无控制台/网络错误。结果见 `docs/regression-checklist.md`。

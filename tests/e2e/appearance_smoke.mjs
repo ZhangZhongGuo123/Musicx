@@ -1034,7 +1034,7 @@ async function main() {
 
     // 启动页面：清空 localStorage 后刷新，确保从默认外观开始 --------------------
     await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false });
-    await send("Page.navigate", { url: `${base}/` });
+    await send("Page.navigate", { url: `${base}/editor` });
     await sleep(800);
     await waitForBoot();
     await evaluate(`(() => { localStorage.clear(); return true; })()`);
