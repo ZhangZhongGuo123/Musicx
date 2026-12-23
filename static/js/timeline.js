@@ -1467,6 +1467,15 @@ export class Timeline {
       store.ensureSamples(asset.id, firstSample - pad, lastSample + pad);
       const slice = store.sampleSlice(asset.id, firstSample, lastSample);
       if (!slice) {
+        // 采样窗口异步到达前，先用已缓存的金字塔级顶上。
+        // 逐步放大时旧波形不会被清空成一条虚线，避免“空白一下再加载出来”。
+        if (this.drawLevelWave(ctx, {
+          asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt,
+          levelIndex: 0,
+        })) {
+          ctx.restore();
+          return;
+        }
         this.drawWavePlaceholder(ctx, x0, x1, centerY);
         ctx.restore();
         return;
@@ -1479,7 +1488,19 @@ export class Timeline {
       return;
     }
 
-    // 金字塔级：按像素聚合 min/max
+    if (!this.drawLevelWave(ctx, {
+      asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex,
+    })) {
+      this.drawWavePlaceholder(ctx, x0, x1, centerY);
+    }
+    ctx.restore();
+  }
+
+  // 金字塔级：按像素聚合 min/max。目标级别未到位时从粗到细找已缓存数据顶上，
+  // 返回是否真的画出了波形（false 表示只能画占位虚线）。
+  drawLevelWave(ctx, options) {
+    const { asset, meta, rate, gain, leftX, rightX, centerY, half, color, srcAt, levelIndex } = options;
+    const store = this.waves;
     let activeLevel = levelIndex;
     const tA = srcAt(leftX);
     const tB = srcAt(rightX);
@@ -1510,11 +1531,7 @@ export class Timeline {
       }
     }
 
-    if (!slice) {
-      this.drawWavePlaceholder(ctx, x0, x1, centerY);
-      ctx.restore();
-      return;
-    }
+    if (!slice) return false;
 
     const bucket = slice.bucket;
     const scale = half / (32768 * gain);
@@ -1546,7 +1563,7 @@ export class Timeline {
       used += 1;
     }
     if (used) this.fillColumns(ctx, xs, tops, bots, used, color);
-    ctx.restore();
+    return used > 0;
   }
 
   // 采样级：折线 + 采样点（放大到采样明显分开时）

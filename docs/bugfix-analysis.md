@@ -161,3 +161,29 @@ html, body {
 ### 影响范围
 
 只改歌词轨绘制，不改变歌词时长计算、点击/拖动/框选与保存格式。
+
+## 6. 逐步放大到采样级缩放时片段波形丢失，过一会才加载出来
+
+### 现象
+
+连续放大到采样级（`pickLevel()` 返回 `-1`）时，波形先变成一条虚线，等待 PCM 采样窗口异步返回后才重新出现。
+
+### 代码位置
+
+`static/js/timeline.js` 的 `drawClipWave()` 与 `static/js/waveform.js` 的 `ensureSamples()` / `sampleSlice()`。
+
+### 根因
+
+金字塔分支在目标级别未到位时，会逐级回退到已缓存的粗级别；但采样级分支只调用 `store.ensureSamples()` 异步取原始 PCM 窗口，`sampleSlice()` 返回 `null` 时直接画 `drawWavePlaceholder()`（虚线零线）。旧波形等于被清空，直到新请求回来才重画。缓存本身没被清空，缺的是“采样数据未到时的真实波形回退”。
+
+### 修复
+
+把金字塔波形绘制抽成 `drawLevelWave()`；采样级分支在 `sampleSlice()` 未命中时，调用 `drawLevelWave(..., levelIndex: 0)` 用已缓存的最细金字塔级（必要时继续回退更粗级）顶上，同时 PCM 窗口继续在后台预取。窗口到位后自动切回 `drawSampleDetail()` 的采样级折线/采样点。
+
+### 验证
+
+`tests/bugfix_regression_test.mjs` 构造 `pxPerSec=2_000_000`、仅缓存金字塔块、无采样窗口的场景：断言发起了 PCM 预取、仍用 800 像素宽的真实波形填满视口且未画占位虚线；采样窗口补齐后断言切到采样级细节。
+
+### 影响范围
+
+只改时间线波形渲染的回退策略，不改波形缓存格式、后端采样接口或音频导出链路。

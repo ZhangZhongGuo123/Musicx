@@ -20,3 +20,4 @@
 | # | 场景 | 步骤 | 预期 | 验证方式 | 结果 |
 |---|------|------|------|----------|------|
 | 5 | 极大缩放歌词块可见 | `pxPerSec=2_000_000`、`viewOrigin=11.5`，句子 10s 起持续 4s | 歌词文字与裁剪矩形绘制；`hitTest` 命中该句 | `node --test tests/bugfix_regression_test.mjs` | 通过 |
+| 6 | 采样级缩放波形不空白 | `pxPerSec=2_000_000`，仅缓存金字塔块、无采样窗口 | 发起 PCM 预取；用缓存金字塔波形填满 800px，不画虚线；窗口到位后切采样级细节 | `node --test tests/bugfix_regression_test.mjs` | 通过 |
