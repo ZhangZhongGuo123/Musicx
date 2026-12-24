@@ -314,7 +314,7 @@ function makeStreamState(trackCount = 3) {
   }
 }
 
-// 5) 速度 2×：窗口按素材秒排程，输出时间除以 rate；playbackRate = 2
+// 5) 速度 2×：流式播放同样走 WSOLA 拉伸，以 playbackRate = 1 播放，音高不变
 {
   fetchCalls.length = 0;
   const player = new Player();
@@ -326,8 +326,28 @@ function makeStreamState(trackCount = 3) {
   await player.play(0, state);
   await flush();
   const source = ctx.sources[0];
-  assert(source.playbackRate.value === 2, "2× 播放：源节点 playbackRate = 2");
-  assert(Math.abs(source.started.duration - 1) < 1e-6, "2× 播放：缓冲秒数不变（素材秒）");
+  assert(source.playbackRate.value === 1, "2× 流式播放：源节点 playbackRate = 1（不平移音高）");
+  assert(Math.abs(source.buffer.duration - 0.5) < 1e-6, "2× 流式播放：切片被拉伸为 0.5 倍时长");
+  assert(Math.abs(source.started.when - player.streamStretchLead) < 1e-6, "2× 流式播放：起播留出首窗拉伸时间");
+  assert(Math.abs(source.started.duration - 0.5) < 1e-6, "2× 流式播放：输出时长 = 素材秒 / rate");
+  assert(player.streamState.stretch === true, "流式状态记录拉伸模式");
+  player.stop();
+}
+
+// 6) 试听（fast）仍直接 playbackRate 变速，保证按下即出声
+{
+  fetchCalls.length = 0;
+  const player = new Player();
+  const ctx = new FakeContext();
+  player.ctx = ctx;
+  player.streamBudgetBytes = 10;
+  const state = makeStreamState(1);
+  state.playRate = 2;
+  await player.play(0, state, { fast: true, lead: 0.012 });
+  await flush();
+  const source = ctx.sources[0];
+  assert(player.streamState.stretch === false, "fast 试听跳过 WSOLA 拉伸");
+  assert(source.playbackRate.value === 2, "fast 试听仍直接 playbackRate 变速");
   player.stop();
 }
 

@@ -20,7 +20,7 @@ Musicx 仍以 `app.py` 作为应用装配入口、`static/js/app.js` 作为工�
 
 `runtime.py` 的存在是为了兼容现有启动方式与测试补丁。路由在请求发生时读取 `app` 模块中的当前配置、路径和查询函数，因此测试把 `musicx.DB_PATH` 或 `musicx.query_one` 临时替换后，Blueprint 仍会使用替换值。
 
-大工程的流式播放由 `musicx/audio/pcm_slice.py` 与 `assets.py` 的 `/api/assets/<id>/pcm` 提供：WAV（含 fact / PEAK 块）按帧号直接 seek 读取并转小端 float32，非 WAV 或采样率不一致时回退 FFmpeg 窗口解码，单次上限 30 秒。前端 `player.js` 只在可发声轨道解码后总字节超预算时进入流式模式，按 4 秒窗排程并保留逐轨音频链（EQ 只把启用频段的 Biquad 接进图）。历史分离记录的分轨名修复在 `separation.repair_stem_metadata()`，由 `init_db()` 幂等执行。
+大工程的流式播放由 `musicx/audio/pcm_slice.py` 与 `assets.py` 的 `/api/assets/<id>/pcm` 提供：WAV（含 fact / PEAK 块）按帧号直接 seek 读取并转小端 float32，非 WAV 或采样率不一致时回退 FFmpeg 窗口解码，单次上限 30 秒。前端 `player.js` 只在可发声轨道解码后总字节超预算时进入流式模式，按 4 秒窗排程并保留逐轨音频链（EQ 只把启用频段的 Biquad 接进图）；非 1× 监听速度同样用 WSOLA 拉伸（`time-stretch-worker.js` 线程池并行处理每个窗口，失败回退主线程），以 `playbackRate = 1` 播放保持音高。历史分离记录的分轨名修复在 `separation.repair_stem_metadata()`，由 `init_db()` 幂等执行。
 
 `musicx/background/` 保存后台 worker，不承担 HTTP 路由：
 

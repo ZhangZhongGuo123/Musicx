@@ -53,7 +53,6 @@ class StemRepairTest(unittest.TestCase):
     """历史 53 轨工程被压成「其他 / 其他_4 / 贝斯_6」后的命名修复。"""
 
     def _make_db(self, tmp: Path):
-        import sqlite3
         from musicx.core import db
 
         path = tmp / "repair.db"

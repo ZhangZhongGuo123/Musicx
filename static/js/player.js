@@ -29,6 +29,8 @@ export class Player {
     this.streamWindow = 4;        // 每个时间窗的时长（素材秒）
     this.streamLookahead = 6.5;   // 提前排程的素材秒数（约 1.6 个窗口）
     this.streamLead = 0.08;       // 流式播放起播提前量
+    this.streamStretchLead = 0.6; // 变速不变调时多留一点起播时间给首窗 WSOLA 拉伸
+    this.stretchPool = null;
     this.streamCacheBytes = 192 * 1024 * 1024;
     this.streaming = false;
     this.streamState = null;
@@ -382,16 +384,23 @@ export class Player {
     return node;
   }
 
-  _scheduleStreamSlice(job, slice, when, tlStart, dur, rate, skip = 0) {
+  _scheduleStreamSlice(job, slice, when, tlStart, dur, rate, skip = 0, stretched = false) {
     if (dur <= 1e-4) return;
     const ctx = this.ctx;
     const source = ctx.createBufferSource();
     source.buffer = slice;
-    source.playbackRate.value = rate;
+    // 拉伸过的缓冲已经按素材秒 / rate 排好波：用 playbackRate = 1 播（音高不变）；
+    // 未拉伸的原始切片直接以 playbackRate = rate 变速（试听/快速路径）。
+    source.playbackRate.value = stretched ? 1 : rate;
+    const bufferScale = stretched ? 1 / rate : 1;
+    const skipBuf = Math.max(0, skip * bufferScale);
+    const durBuf = Math.min(dur * bufferScale, Math.max(0, slice.duration - skipBuf));
+    if (durBuf <= 1e-4) return;
+    const playDur = durBuf / bufferScale;
     const gainNode = ctx.createGain();
     const { valueAt } = job;
     const localStart = tlStart - job.clip.start;
-    const localEnd = localStart + dur;
+    const localEnd = localStart + playDur;
     const marks = new Set([localStart, localEnd]);
     if (job.fadeIn > 1e-4 && job.fadeIn > localStart && job.fadeIn < localEnd) marks.add(job.fadeIn);
     if (job.fadeOut > 1e-4) {
@@ -412,14 +421,167 @@ export class Player {
     }
     source.connect(gainNode);
     gainNode.connect(this._clipGainFor(job));
-    // start() 第三个参数是缓冲秒数（不受 playbackRate 缩放），输出时长 = dur / rate
-    source.start(when, Math.max(0, skip), Math.max(0.0001, dur));
+    // start() 第三参数是缓冲秒数（不受 playbackRate 缩放）
+    source.start(when, skipBuf, Math.max(0.0001, durBuf));
     source.onended = () => {
       this.streamNodes.delete(source);
       try { source.disconnect(); } catch (error) { /* 已断开 */ }
       try { gainNode.disconnect(); } catch (error) { /* 已断开 */ }
     };
     this.streamNodes.add(source);
+  }
+
+  // 流式变速的 WSOLA 拉伸池：把切片重排丢给 Worker，避免 53 轨同时拉伸卡主线程。
+  // 队列按排程截止时间排序（先保证所有轨当前窗，再处理后续窗）；Worker 不可用时回退主线程。
+  _activeStreamToken() {
+    return this.streamState ? this.streamState.token : null;
+  }
+
+  _ensureStretchPool() {
+    if (this.stretchPool !== null) return this.stretchPool;
+    const pool = {
+      ok: typeof Worker !== "undefined",
+      workers: [],
+      idle: [],
+      queue: [],
+      tasks: new Map(),
+      seq: 1,
+    };
+    if (pool.ok) {
+      const count = Math.max(1, Math.min(4, Math.round(
+        (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 2,
+      )));
+      try {
+        const workerUrl = new URL("./time-stretch-worker.js", import.meta.url);
+        for (let index = 0; index < count; index += 1) {
+          const worker = new Worker(workerUrl, { type: "module" });
+          worker.onmessage = (event) => this._onStretchMessage(pool, worker, event);
+          worker.onerror = () => this._failStretchPool(pool);
+          pool.workers.push(worker);
+          pool.idle.push(worker);
+        }
+      } catch (error) {
+        pool.ok = false;
+      }
+    }
+    this.stretchPool = pool;
+    return pool;
+  }
+
+  _pumpStretchPool(pool) {
+    while (pool.ok && pool.idle.length && pool.queue.length) {
+      const task = pool.queue.shift();
+      if (task.token !== this._activeStreamToken()) {
+        task.resolve(null);
+        continue;
+      }
+      const worker = pool.idle.pop();
+      pool.tasks.set(task.id, task);
+      try {
+        worker.postMessage(
+          { id: task.id, rate: task.rate, channels: task.channels },
+          task.channels.map((channel) => channel.buffer),
+        );
+      } catch (error) {
+        pool.tasks.delete(task.id);
+        pool.idle.push(worker);
+        task.resolve(null);
+      }
+    }
+  }
+
+  _onStretchMessage(pool, worker, event) {
+    const data = event.data || {};
+    const task = pool.tasks.get(data.id);
+    pool.tasks.delete(data.id);
+    if (pool.ok && pool.idle.indexOf(worker) < 0) pool.idle.push(worker);
+    if (task) {
+      if (!data.channels || data.error || task.token !== this._activeStreamToken()) {
+        task.resolve(null);
+      } else {
+        task.resolve(data.channels);
+      }
+    }
+    this._pumpStretchPool(pool);
+  }
+
+  _failStretchPool(pool) {
+    if (!pool.ok) return;
+    pool.ok = false;
+    for (const task of pool.tasks.values()) task.resolve(null);
+    pool.tasks.clear();
+    for (const task of pool.queue) task.resolve(null);
+    pool.queue = [];
+    for (const worker of pool.workers) {
+      try { worker.terminate(); } catch (error) { /* 已终止 */ }
+    }
+    pool.workers = [];
+    pool.idle = [];
+  }
+
+  _cancelStretchTasks() {
+    const pool = this.stretchPool;
+    if (!pool) return;
+    for (const task of pool.queue) task.resolve(null);
+    pool.queue = [];
+  }
+
+  // 拉伸窗口缓冲的首尾各做 2 ms 淡入淡出：每个 4 秒窗独立做 WSOLA，
+  // 窗与窗接缝处的相位不保证连续，2 ms 斜坡淡掉即可避免接缝 tick。
+  _applyStretchEdgeFade(buffer) {
+    const sampleRate = Number(buffer.sampleRate) || 48000;
+    const length = Number(buffer.length) || 0;
+    const fade = Math.min(Math.floor(sampleRate * 0.002), Math.floor(length / 4));
+    if (fade <= 1) return buffer;
+    for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+      const data = buffer.getChannelData(channel);
+      for (let index = 0; index < fade; index += 1) {
+        const gain = index / fade;
+        data[index] *= gain;
+        data[length - 1 - index] *= gain;
+      }
+    }
+    return buffer;
+  }
+
+  _stretchSliceMain(slice, rate) {
+    const stretched = timeStretchBuffer(this.ensureContext(), slice, rate);
+    if (!stretched || stretched === slice) return stretched;
+    return this._applyStretchEdgeFade(stretched);
+  }
+
+  _buildStretchedBuffer(slice, channels) {
+    const length = channels[0] ? channels[0].length : 0;
+    if (!length) return null;
+    const buffer = this.ensureContext().createBuffer(channels.length, length, slice.sampleRate);
+    for (let channel = 0; channel < channels.length; channel += 1) {
+      buffer.getChannelData(channel).set(channels[channel]);
+    }
+    return this._applyStretchEdgeFade(buffer);
+  }
+
+  _stretchStreamSlice(slice, rate, token, deadline = 0) {
+    const pool = this._ensureStretchPool();
+    if (!pool.ok) return Promise.resolve(this._stretchSliceMain(slice, rate));
+    const channels = [];
+    for (let channel = 0; channel < slice.numberOfChannels; channel += 1) {
+      channels.push(new Float32Array(slice.getChannelData(channel)));
+    }
+    return new Promise((resolve) => {
+      const task = { id: pool.seq, token, rate, channels, deadline, resolve };
+      pool.seq += 1;
+      // 按截止时间插入，保证所有轨的当前窗先于后续窗拉伸
+      let index = pool.queue.length;
+      while (index > 0 && pool.queue[index - 1].deadline > task.deadline) index -= 1;
+      pool.queue.splice(index, 0, task);
+      this._pumpStretchPool(pool);
+    }).then((data) => {
+      if (data) return this._buildStretchedBuffer(slice, data);
+      if (token === this._activeStreamToken() && this.playing) {
+        return this._stretchSliceMain(slice, rate);
+      }
+      return null;
+    });
   }
 
   // 预取播放头前方的时间窗切片并排程。
@@ -434,21 +596,37 @@ export class Player {
     const current = this.currentTime();
     const horizon = current + this.streamLookahead;
     const generation = this.bufferGeneration;
+    const stretch = Boolean(stream.stretch);
 
     const schedule = (job, key, windowStart, windowEnd, firstFrame, frames) => {
       const when = job.startsAt + (windowStart - job.clipStart) / rate;
-      const startSlice = (slice) => {
+      const finishSlice = (slice, stretched) => {
         if (!slice || !this.streamState || this.streamState.token !== stream.token) return;
         if (!this.playing) return;
-        const dur = Math.min(windowEnd - windowStart, slice.duration);
+        // 拉伸后的缓冲时长是素材秒 / rate，换算回素材秒再裁窗尾
+        const rawDuration = stretched ? slice.duration * rate : slice.duration;
+        const dur = Math.min(windowEnd - windowStart, rawDuration);
         if (dur <= 1e-4) return;
         const at = this.ctx.currentTime + 0.005;
-        // 网络慢导致窗口已经过去一截：从窗内已过去的位置接上；整窗都过期就跳过
+        // 网络/拉伸慢导致窗口已经过去一截：从窗内已过去的位置接上；整窗都过期就跳过
         const skip = Math.max(0, (at - when) * rate);
         if (skip >= dur - 0.005) return;
         this._scheduleStreamSlice(
-          job, slice, Math.max(at, when), windowStart + skip, dur - skip, rate, skip,
+          job, slice, Math.max(at, when), windowStart + skip, dur - skip, rate, skip, stretched,
         );
+      };
+      const startSlice = (slice) => {
+        if (!slice || !this.streamState || this.streamState.token !== stream.token) return;
+        if (!this.playing) return;
+        if (!stretch) {
+          finishSlice(slice, false);
+          return;
+        }
+        this._stretchStreamSlice(slice, rate, stream.token, when)
+          .then((stretched) => {
+            if (stretched) finishSlice(stretched, true);
+          })
+          .catch(() => { /* 单窗拉伸失败跳过，后续窗口继续 */ });
       };
       const cached = this.streamCache.get(key);
       if (cached) {
@@ -509,7 +687,11 @@ export class Player {
     const rate = clampRate(state.playRate);
     this.rate = rate;
     const soloMode = state.tracks.some((track) => track.solo);
-    const lead = Number.isFinite(options.lead) ? options.lead : this.streamLead;
+    // 非 1× 监听走 WSOLA 拉伸（变速不变调）：切片重排成 素材秒 / rate 的缓冲，
+    // 以 playbackRate = 1 播放；试听（fast）仍直接 playbackRate 变速保证按下即出声。
+    const stretch = Math.abs(rate - 1) > 1e-6 && !options.fast;
+    const baseLead = Number.isFinite(options.lead) ? options.lead : this.streamLead;
+    const lead = stretch ? Math.max(baseLead, this.streamStretchLead) : baseLead;
     const now = ctx.currentTime + Math.max(0.005, lead);
 
     const masterGain = ctx.createGain();
@@ -561,6 +743,8 @@ export class Player {
       token: (this.streamState && this.streamState.token ? this.streamState.token : 0) + 1,
       jobs,
       end,
+      stretch,
+      rate,
     };
     this.playing = true;
     this.streaming = true;
@@ -1047,6 +1231,7 @@ export class Player {
       clearInterval(this.streamTimer);
       this.streamTimer = null;
     }
+    this._cancelStretchTasks();
     this.streamState = null;
     if (this.streamAbort) {
       try { this.streamAbort.abort(); } catch (error) { /* 已取消 */ }

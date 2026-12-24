@@ -365,7 +365,6 @@ def api_asset_pcm(asset_id: str):
         return response
 
     payload = b""
-    channels = native_channels
     # 快速路径：目标采样率与声道和素材一致时，直接读磁盘 WAV 的 data 区
     if layout is not None and rate == layout.rate and layout.channels == native_channels:
         payload, frames = pcm_slice.read_wav_frames(Path(row["path"]), layout, first, count)

@@ -1,26 +1,41 @@
+// 分轨角色 → 中文标签与色点。覆盖 UVR / PyMSS 53 stems 模型输出，
+// 未知角色在 assetBadge 里退回素材名，不再笼统显示「分轨」。
 const STEM_ROLE_LABELS = {
-  vocals: "人声",
-  lead: "主唱",
-  backing: "和声",
-  drums: "鼓",
-  bass: "贝斯",
-  other: "其他",
-  guitar: "吉他",
-  piano: "钢琴",
-  instrumental: "伴奏",
+  vocals: "人声", lead: "主唱", backing: "和声",
+  accordion: "手风琴", acoustic_guitar: "原声吉他", banjo: "班卓琴",
+  bass: "贝斯", bassoon: "巴松管", bells: "钟铃", bowed_strings: "弓弦乐",
+  brass: "铜管", cello: "大提琴", clarinet: "单簧管", congas: "康加鼓",
+  digital_piano: "电钢琴", dobro: "多布罗琴", double_bass: "低音提琴",
+  drums: "鼓组", electric_guitar: "电吉他", flute: "长笛", french_horn: "圆号",
+  glockenspiel: "钢片琴", guitar: "吉他", harmonica: "口琴", harp: "竖琴",
+  harpsichord: "羽管键琴", hihat: "踩镲", keys: "键盘", kick: "底鼓",
+  mandolin: "曼陀林", marimba: "马林巴", oboe: "双簧管", organ: "管风琴",
+  percussion: "打击乐", piano: "钢琴", saxophone: "萨克斯", sitar: "西塔琴",
+  snare: "军鼓", strings: "弦乐", synth: "合成器", tambourine: "铃鼓",
+  timpani: "定音鼓", toms: "嗵鼓", triangle: "三角铁", trombone: "长号",
+  trumpet: "小号", tuba: "大号", ukulele: "尤克里里", viola: "中提琴",
+  violin: "小提琴", wind_chimes: "风铃", wind: "管乐", woodwind: "木管",
+  noreverb: "干声", reverb: "混响", dry: "干声", restored: "修复",
+  noise: "噪声", instrumental: "伴奏", other: "其他",
 };
 
 const STEM_DOT_COLORS = {
-  vocals: "#22d3ee",
-  lead: "#f472b6",
-  backing: "#fbbf24",
-  drums: "#60a5fa",
-  bass: "#a78bfa",
-  other: "#fbbf24",
-  guitar: "#34d399",
-  piano: "#fb7185",
-  instrumental: "#8b98a5",
-  mix: "#a78bfa",
+  vocals: "#22d3ee", lead: "#f472b6", backing: "#fbbf24",
+  accordion: "#f9a8d4", acoustic_guitar: "#34d399", banjo: "#fcd34d",
+  bass: "#a78bfa", bassoon: "#c084fc", bells: "#fde047", bowed_strings: "#fb7185",
+  brass: "#fbbf24", cello: "#f472b6", clarinet: "#67e8f9", congas: "#fdba74",
+  digital_piano: "#fb7185", dobro: "#6ee7b7", double_bass: "#818cf8",
+  drums: "#60a5fa", electric_guitar: "#10b981", flute: "#7dd3fc", french_horn: "#f59e0b",
+  glockenspiel: "#fef08a", guitar: "#34d399", harmonica: "#fda4af", harp: "#a5b4fc",
+  harpsichord: "#f9a8d4", hihat: "#93c5fd", keys: "#c4b5fd", kick: "#3b82f6",
+  mandolin: "#86efac", marimba: "#d9f99d", oboe: "#fcd34d", organ: "#c084fc",
+  percussion: "#fb923c", piano: "#fb7185", saxophone: "#fbbf24", sitar: "#facc15",
+  snare: "#60a5fa", strings: "#f472b6", synth: "#22d3ee", tambourine: "#fde047",
+  timpani: "#f97316", toms: "#60a5fa", triangle: "#fef08a", trombone: "#f59e0b",
+  trumpet: "#fbbf24", tuba: "#d97706", ukulele: "#4ade80", viola: "#e879f9",
+  violin: "#f0abfc", wind_chimes: "#a5f3fc", wind: "#7dd3fc", woodwind: "#67e8f9",
+  noreverb: "#94a3b8", reverb: "#818cf8", dry: "#94a3b8", restored: "#34d399",
+  noise: "#64748b", instrumental: "#8b98a5", other: "#fbbf24", mix: "#a78bfa",
 };
 
 function buildRemixAssetIndex(state) {
@@ -45,7 +60,7 @@ function assetBadge(asset, remixAssets) {
   const remixStem = remixAssets.stems.get(asset.id);
   const role = remixStem?.stem?.stem || asset.stem_role;
   if (!role) return "";
-  return STEM_ROLE_LABELS[role] || remixStem?.stem?.label || "分轨";
+  return STEM_ROLE_LABELS[role] || remixStem?.stem?.label || "";
 }
 
 function assetRemixGain(asset, remixAssets) {
