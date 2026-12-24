@@ -22,10 +22,31 @@ export class Player {
     this.bufferGeneration = 0;
     this.maxBufferEntries = 256;
     this.maxBufferBytes = 768 * 1024 * 1024;
+    // 大工程流式播放：解码后总字节超过预算时，不再把整轨 PCM 塞进浏览器
+    // （53 轨 × 3 分钟 ≈ 3.7GB），而是按时间窗向后端取 PCM 切片逐段排程，
+    // 推子 / EQ / 静音 / 独奏 / 电平表仍走逐轨音频图，实时有效。
+    this.streamBudgetBytes = 512 * 1024 * 1024;
+    this.streamWindow = 4;        // 每个时间窗的时长（素材秒）
+    this.streamLookahead = 6.5;   // 提前排程的素材秒数（约 1.6 个窗口）
+    this.streamLead = 0.08;       // 流式播放起播提前量
+    this.streamCacheBytes = 192 * 1024 * 1024;
+    this.streaming = false;
+    this.streamState = null;
+    this.streamJobs = null;
+    this.streamTimer = null;
+    this.streamAbort = null;
+    this.streamNodes = new Set();
+    this.streamCache = new Map();
+    this.streamCacheSizes = new Map();
+    this.streamCacheOrder = [];
+    this.streamCacheTotal = 0;
+    this.streamPending = new Map();
     this.nodes = [];
     this.clipGains = new Map();
     this.trackGains = new Map();
     this.trackEq = new Map();
+    this.trackEqInputs = new Map();
+    this.trackEqActive = new Map();
     this.meters = new Map();
     // 前级（均衡前）频谱分析器：与电平表分开，避免 EQ 增益把频谱一起抬高
     this.spectrumMeters = new Map();
@@ -96,6 +117,464 @@ export class Player {
     this._touchBuffer(id);
   }
 
+  // 估算一条素材解码成 AudioBuffer 后的内存占用（float32 × 声道 × 时长）
+  static decodedBytes(asset) {
+    if (!asset) return 0;
+    return Math.max(0, Number(asset.duration) || 0)
+      * Math.max(8000, Number(asset.sample_rate) || 48000)
+      * Math.max(1, Number(asset.channels) || 2) * 4;
+  }
+
+  // 是否需要流式播放：只统计实际会发声的轨道/片段，整轨解码超过预算才切换。
+  // 用户独奏单轨时字节数回落到预算内，仍走原来的整轨解码路径。
+  shouldStream(state) {
+    const solo = (state.tracks || []).some((track) => track.solo);
+    let bytes = 0;
+    const seen = new Set();
+    for (const track of state.tracks || []) {
+      if (track.muted || (solo && !track.solo)) continue;
+      for (const clip of track.clips || []) {
+        if (seen.has(clip.asset_id)) continue;
+        seen.add(clip.asset_id);
+        bytes += Player.decodedBytes(state.assetMap.get(clip.asset_id));
+        if (bytes > this.streamBudgetBytes) return true;
+      }
+    }
+    return false;
+  }
+
+  // 目标采样率：跟随 AudioContext。素材可能是 44.1k / 48k / 192k，
+  // 切片统一按 ctx.sampleRate 取回，Web Audio 不必再做重采样。
+  _streamRate() {
+    const rate = Number(this.ctx && this.ctx.sampleRate);
+    return Number.isFinite(rate) && rate >= 8000 ? Math.round(rate) : 48000;
+  }
+
+  // 流式播放每条素材的切片采样率：优先取素材原生采样率（≤48k 时），
+  // 这样后端 WAV 可以只按帧号 seek 直读，不必为每个 4 秒窗起一次 FFmpeg。
+  // 48k 以上仍按 ctx 采样率取，避免 96k/192k 素材带宽翻倍。
+  _streamRateFor(assetId, state) {
+    const ctxRate = this._streamRate();
+    const asset = state.assetMap && state.assetMap.get(assetId);
+    const native = Number(asset && asset.sample_rate);
+    const allowed = [8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000, 192000];
+    if (Number.isFinite(native) && allowed.includes(native)
+      && (native <= 48000 || native === ctxRate)) {
+      return native;
+    }
+    return ctxRate;
+  }
+
+  _pcmUrl(assetId, rate, startFrame, count) {
+    return `/api/assets/${encodeURIComponent(assetId)}/pcm?rate=${rate}&start=${startFrame}&count=${count}`;
+  }
+
+  // 正在播的时间窗永远不进 LRU 淘汰范围
+  _touchStream(key) {
+    if (!this.streamCache.has(key)) return;
+    const index = this.streamCacheOrder.indexOf(key);
+    if (index >= 0) this.streamCacheOrder.splice(index, 1);
+    this.streamCacheOrder.push(key);
+  }
+
+  _trimStreamCache(protectedKeys = null) {
+    while (this.streamCacheOrder.length > 96 || this.streamCacheTotal > this.streamCacheBytes) {
+      let index = 0;
+      while (index < this.streamCacheOrder.length && protectedKeys
+        && protectedKeys.has(this.streamCacheOrder[index])) {
+        index += 1;
+      }
+      if (index >= this.streamCacheOrder.length) break;
+      const [key] = this.streamCacheOrder.splice(index, 1);
+      this.streamCache.delete(key);
+      this.streamCacheTotal -= this.streamCacheSizes.get(key) || 0;
+      this.streamCacheSizes.delete(key);
+    }
+  }
+
+  _storeStream(key, buffer) {
+    if (!this.streamCache.has(key)) {
+      this.streamCache.set(key, buffer);
+      this.streamCacheSizes.set(key, this._bufferSize(buffer));
+      this.streamCacheTotal += this.streamCacheSizes.get(key) || 0;
+    }
+    this._touchStream(key);
+    this._trimStreamCache();
+  }
+
+  clearStreamCache() {
+    this.streamCache.clear();
+    this.streamCacheSizes.clear();
+    this.streamCacheOrder = [];
+    this.streamCacheTotal = 0;
+    this.streamPending.clear();
+  }
+
+  // 取一块 PCM 切片并封成 AudioBuffer；同一切片并发请求复用同一个任务。
+  // 响应体是小端 float32 交错采样：直接按声道拆分写入 AudioBuffer（不经过 decodeAudioData，
+  // 避免大工程为几十条素材反复整轨解码）。
+  async _streamBuffer(key, assetId, startFrame, count, rate, generation) {
+    if (this.streamCache.has(key)) {
+      this._touchStream(key);
+      return this.streamCache.get(key);
+    }
+    if (this.streamPending.has(key)) return this.streamPending.get(key);
+    const task = (async () => {
+      const response = await fetch(this._pcmUrl(assetId, rate, startFrame, count), {
+        signal: this.streamAbort ? this.streamAbort.signal : undefined,
+      });
+      if (!response.ok) throw new Error(`读取音频片段失败 (${response.status})`);
+      const channels = Number(response.headers.get("X-Channels")) || 2;
+      const frames = Number(response.headers.get("X-Count"));
+      const raw = await response.arrayBuffer();
+      const ctx = this.ensureContext();
+      const available = Math.floor(raw.byteLength / 4 / channels);
+      const total = Number.isFinite(frames) && frames > 0 ? Math.min(frames, available) : available;
+      if (total <= 0) return null;
+      const data = new Float32Array(raw, 0, total * channels);
+      const buffer = ctx.createBuffer(channels, total, rate);
+      if (channels === 2) {
+        const left = buffer.getChannelData(0);
+        const right = buffer.getChannelData(1);
+        for (let frame = 0, index = 0; frame < total; frame += 1, index += 2) {
+          left[frame] = data[index];
+          right[frame] = data[index + 1];
+        }
+      } else {
+        const target = buffer.getChannelData(0);
+        for (let frame = 0; frame < total; frame += 1) target[frame] = data[frame * channels];
+      }
+      if (generation === this.bufferGeneration) this._storeStream(key, buffer);
+      return buffer;
+    })().finally(() => {
+      if (this.streamPending.get(key) === task) this.streamPending.delete(key);
+    });
+    this.streamPending.set(key, task);
+    return task;
+  }
+
+  // 片段的音量包络：把素材时间映射成增益（与整轨路径同一公式）
+  _clipEnvelope(clip) {
+    const length = clip.src_out - clip.src_in;
+    const fadeIn = Math.min(clip.fade_in || 0, length);
+    const fadeOut = Math.min(clip.fade_out || 0, length);
+    const envelope = Array.isArray(clip.envelope) ? clip.envelope : [];
+    const envelopeAt = (time) => {
+      if (!envelope.length) return 1;
+      if (time <= envelope[0].t) return envelope[0].gain;
+      const last = envelope[envelope.length - 1];
+      if (time >= last.t) return last.gain;
+      for (let index = 0; index < envelope.length - 1; index += 1) {
+        const left = envelope[index];
+        const right = envelope[index + 1];
+        if (time >= left.t && time <= right.t) {
+          const span = Math.max(right.t - left.t, 1e-6);
+          return left.gain + (right.gain - left.gain) * (time - left.t) / span;
+        }
+      }
+      return 1;
+    };
+    const fadeFactor = (time) => {
+      let factor = 1;
+      if (fadeIn > 0 && time < fadeIn) factor *= Math.max(0, time / fadeIn);
+      if (fadeOut > 0 && time > length - fadeOut) {
+        factor *= Math.max(0, (length - time) / fadeOut);
+      }
+      return factor;
+    };
+    return { length, fadeIn, fadeOut, valueAt: (time) => envelopeAt(time) * fadeFactor(time) };
+  }
+
+  // 给一条轨道建音频链（首次出现时）：trackGain → 前级频谱 → 四段 Biquad → 电平表 → master。
+  // 与整轨路径完全一致，所以推子 / EQ / 静音 / 独奏 / 电平 / 频谱在流式播放中照常工作。
+  _ensureTrackChain(track, soloMode, masterGain) {
+    this.ensureTrackChain(track, soloMode, masterGain);
+  }
+
+  ensureTrackChain(track, soloMode, masterGain) {
+    if (this.trackGains.has(track.id)) return;
+    const ctx = this.ctx;
+    const trackGain = ctx.createGain();
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    const audible = !track.muted && (!soloMode || track.solo);
+    trackGain.gain.value = audible ? Math.max(0, track.volume) : 0;
+
+    const spectrumAnalyser = ctx.createAnalyser();
+    spectrumAnalyser.fftSize = SPECTRUM_FFT_SIZE;
+    spectrumAnalyser.smoothingTimeConstant = SPECTRUM_SMOOTHING;
+    spectrumAnalyser.minDecibels = SPECTRUM_MIN_DB;
+    spectrumAnalyser.maxDecibels = SPECTRUM_MAX_DB;
+    const spectrumSink = ctx.createGain();
+    spectrumSink.gain.value = 0;
+    trackGain.connect(spectrumAnalyser);
+    spectrumAnalyser.connect(spectrumSink);
+    spectrumSink.connect(masterGain);
+
+    const bands = trackEqBands(track, { padToMax: true });
+    // 滤波器节点保留 8 频段 × 4 级的完整结构（EQ 面板可随时调），但只把
+    // 真正启用的级联进音频图：53 轨全接 32 个 Biquad 会把音频线程拖慢到
+    // 不足实时，默认空 EQ 的轨道此时一个 Biquad 都不参与运算。
+    const filters = bands.map(() => (
+      Array.from({ length: 4 }, () => ctx.createBiquadFilter())
+    ));
+    const eqInput = ctx.createGain();
+    trackGain.connect(eqInput);
+    analyser.connect(masterGain);
+    this.trackGains.set(track.id, trackGain);
+    this.trackEq.set(track.id, filters);
+    this.trackEqInputs.set(track.id, eqInput);
+    this.meters.set(track.id, analyser);
+    this.spectrumMeters.set(track.id, spectrumAnalyser);
+    this.spectrumSinks.set(track.id, spectrumSink);
+    this.updateTrackEq(track.id, bands, 0);
+  }
+
+  // 按当前启用的频段/级数接好 eqInput → [启用的 Biquad...] → analyser。
+  // 拓扑没变（只是拖频率/增益）就不重连，避免播放中产生接缝。
+  _wireTrackEq(trackId, filters, bands) {
+    const eqInput = this.trackEqInputs.get(trackId);
+    const analyser = this.meters.get(trackId);
+    if (!eqInput || !analyser) return;
+    const active = [];
+    bands.forEach((band, index) => {
+      const stages = eqBandStages(band);
+      stages.forEach((_stage, stageIndex) => {
+        const filter = filters[index] && filters[index][stageIndex];
+        if (filter) active.push(filter);
+      });
+    });
+    const signature = active.map((filter) => {
+      for (let bi = 0; bi < filters.length; bi += 1) {
+        const si = filters[bi].indexOf(filter);
+        if (si >= 0) return `${bi}.${si}`;
+      }
+      return "?";
+    }).join(",");
+    if (this.trackEqActive.get(trackId) === signature) return;
+    this.trackEqActive.set(trackId, signature);
+    try { eqInput.disconnect(); } catch (error) { /* 尚未连接 */ }
+    for (const stages of filters) {
+      for (const filter of stages) {
+        try { filter.disconnect(); } catch (error) { /* 尚未连接 */ }
+      }
+    }
+    let node = eqInput;
+    for (const filter of active) {
+      node.connect(filter);
+      node = filter;
+    }
+    node.connect(analyser);
+  }
+
+  // 把时间线时间 [tlStart, tlStart+dur) 的切片排到 AudioContext 的 when。
+  // 切片已按 ctx.sampleRate 取回（1 秒素材 = 1 秒缓冲），变速用 playbackRate 直接缩放；
+  // skip 是缓冲内要跳过的素材秒数（窗口已过去一截、从中间接上时用）。
+  // 包络 / 淡入淡出都按「片段内素材秒」计，所以要减 clip.start 换算。
+  _clipGainFor(job) {
+    let node = this.clipGains.get(job.clip.id);
+    if (!node) {
+      node = this.ctx.createGain();
+      node.gain.value = Math.max(0, job.clip.gain ?? 1);
+      this.clipGains.set(job.clip.id, node);
+      node.connect(this.trackGains.get(job.track.id));
+    }
+    return node;
+  }
+
+  _scheduleStreamSlice(job, slice, when, tlStart, dur, rate, skip = 0) {
+    if (dur <= 1e-4) return;
+    const ctx = this.ctx;
+    const source = ctx.createBufferSource();
+    source.buffer = slice;
+    source.playbackRate.value = rate;
+    const gainNode = ctx.createGain();
+    const { valueAt } = job;
+    const localStart = tlStart - job.clip.start;
+    const localEnd = localStart + dur;
+    const marks = new Set([localStart, localEnd]);
+    if (job.fadeIn > 1e-4 && job.fadeIn > localStart && job.fadeIn < localEnd) marks.add(job.fadeIn);
+    if (job.fadeOut > 1e-4) {
+      const startOut = job.length - job.fadeOut;
+      if (startOut > localStart && startOut < localEnd) marks.add(startOut);
+    }
+    for (const point of job.envelope) {
+      if (point.t > localStart && point.t < localEnd) marks.add(point.t);
+    }
+    const points = [...marks].sort((a, b) => a - b);
+    const gain = gainNode.gain;
+    gain.setValueAtTime(Math.max(1e-6, valueAt(points[0])), when);
+    for (const point of points.slice(1)) {
+      gain.linearRampToValueAtTime(
+        Math.max(1e-6, valueAt(point)),
+        when + Math.max(0.0001, (point - localStart) / rate),
+      );
+    }
+    source.connect(gainNode);
+    gainNode.connect(this._clipGainFor(job));
+    // start() 第三个参数是缓冲秒数（不受 playbackRate 缩放），输出时长 = dur / rate
+    source.start(when, Math.max(0, skip), Math.max(0.0001, dur));
+    source.onended = () => {
+      this.streamNodes.delete(source);
+      try { source.disconnect(); } catch (error) { /* 已断开 */ }
+      try { gainNode.disconnect(); } catch (error) { /* 已断开 */ }
+    };
+    this.streamNodes.add(source);
+  }
+
+  // 预取播放头前方的时间窗切片并排程。
+  // 每个片段按固定长度时间窗向前推进（job.cursor），窗口一经排程就一次性排完整窗，
+  // 所以相邻窗口首尾相接、不会重叠；并发只用来同时取几十条轨的同一窗。
+  _pumpStream() {
+    const stream = this.streamState;
+    if (!stream || !this.playing) return;
+    const ctx = this.ctx;
+    const rate = this.rate;
+    const now = ctx.currentTime;
+    const current = this.currentTime();
+    const horizon = current + this.streamLookahead;
+    const generation = this.bufferGeneration;
+
+    const schedule = (job, key, windowStart, windowEnd, firstFrame, frames) => {
+      const when = job.startsAt + (windowStart - job.clipStart) / rate;
+      const startSlice = (slice) => {
+        if (!slice || !this.streamState || this.streamState.token !== stream.token) return;
+        if (!this.playing) return;
+        const dur = Math.min(windowEnd - windowStart, slice.duration);
+        if (dur <= 1e-4) return;
+        const at = this.ctx.currentTime + 0.005;
+        // 网络慢导致窗口已经过去一截：从窗内已过去的位置接上；整窗都过期就跳过
+        const skip = Math.max(0, (at - when) * rate);
+        if (skip >= dur - 0.005) return;
+        this._scheduleStreamSlice(
+          job, slice, Math.max(at, when), windowStart + skip, dur - skip, rate, skip,
+        );
+      };
+      const cached = this.streamCache.get(key);
+      if (cached) {
+        this._touchStream(key);
+        startSlice(cached);
+        return;
+      }
+      this._streamBuffer(key, job.assetId, firstFrame, frames, job.sampleRate, generation)
+        .then(startSlice)
+        .catch(() => { /* 切片失败不打断整段；后续窗口继续尝试 */ });
+    };
+
+    for (const job of stream.jobs) {
+      const sampleRate = job.sampleRate;
+      // 一个片段一次最多排两窗，其余留给后续 tick，避免一次建太多源节点
+      let scheduled = 0;
+      while (job.cursor < job.endsAt - 1e-6 && job.cursor < horizon && scheduled < 2) {
+        const windowStart = job.cursor;
+        const windowEnd = Math.min(windowStart + this.streamWindow, job.endsAt);
+        if (windowEnd <= windowStart + 1e-4) { job.cursor = job.endsAt; break; }
+        const frames = Math.max(1, Math.round((windowEnd - windowStart) * sampleRate));
+        // 时间线时间 windowStart → 素材时间 src = src_in + (windowStart - clip.start)
+        const firstFrame = Math.round((job.clip.src_in + (windowStart - job.clip.start)) * sampleRate);
+        const key = `${job.assetId}:${sampleRate}:${firstFrame}:${frames}`;
+        job.cursor = windowEnd;
+        schedule(job, key, windowStart, windowEnd, firstFrame, frames);
+        scheduled += 1;
+      }
+    }
+  }
+
+  _streamTick() {
+    if (!this.streamState || !this.playing) return;
+    const stream = this.streamState;
+    const now = this.ctx.currentTime;
+    // 只保留当前窗和下一窗的切片，其余按 LRU 淘汰（每窗几十 MB，留多了会撑爆内存）
+    const keep = new Set();
+    for (const job of stream.jobs) {
+      const rate = job.sampleRate;
+      const played = job.clipStart + (now - job.startsAt) * this.rate;
+      const firstWindow = Math.max(0, Math.floor((played - job.clipStart) / this.streamWindow));
+      for (let n = firstWindow; n <= firstWindow + 1; n += 1) {
+        const start = job.clipStart + n * this.streamWindow;
+        if (start >= job.endsAt) break;
+        const end = Math.min(start + this.streamWindow, job.endsAt);
+        const frames = Math.max(1, Math.round((end - start) * rate));
+        const srcIn = job.clip.src_in + (start - job.clip.start);
+        keep.add(`${job.assetId}:${rate}:${Math.round(srcIn * rate)}:${frames}`);
+      }
+    }
+    this._trimStreamCache(keep);
+    this._pumpStream();
+  }
+
+  async _playStream(from, state, options = {}) {
+    const ctx = this.ensureContext();
+    if (ctx.state === "suspended") await ctx.resume();
+    const rate = clampRate(state.playRate);
+    this.rate = rate;
+    const soloMode = state.tracks.some((track) => track.solo);
+    const lead = Number.isFinite(options.lead) ? options.lead : this.streamLead;
+    const now = ctx.currentTime + Math.max(0.005, lead);
+
+    const masterGain = ctx.createGain();
+    const masterAnalyser = ctx.createAnalyser();
+    masterAnalyser.fftSize = 256;
+    masterGain.gain.value = clampMasterVolume(state.masterVolume);
+    masterGain.connect(masterAnalyser);
+    masterAnalyser.connect(ctx.destination);
+    this.masterGain = masterGain;
+    this.masterAnalyser = masterAnalyser;
+
+    const jobs = [];
+    let end = 0;
+    for (const track of state.tracks) {
+      const audible = !track.muted && (!soloMode || track.solo);
+      for (const clip of track.clips || []) {
+        const length = clip.src_out - clip.src_in;
+        const clipEnd = clip.start + length;
+        if (clipEnd <= from + 0.002) continue;
+        end = Math.max(end, clipEnd);
+        if (!audible) continue;
+        const clipStart = Math.max(clip.start, from);
+        const env = this._clipEnvelope(clip);
+        jobs.push({
+          clip,
+          track,
+          assetId: clip.asset_id,
+          clipStart,
+          endsAt: clipEnd,
+          cursor: clipStart,
+          startsAt: now + (clipStart - from) / rate,
+          length: env.length,
+          envelope: Array.isArray(clip.envelope) ? clip.envelope : [],
+          fadeIn: env.fadeIn,
+          fadeOut: env.fadeOut,
+          valueAt: env.valueAt,
+        });
+      }
+    }
+    if (!jobs.length) return { skippedClips: [] };
+
+    for (const job of jobs) job.sampleRate = this._streamRateFor(job.assetId, state);
+    for (const track of state.tracks) this._ensureTrackChain(track, soloMode, masterGain);
+    for (const track of state.tracks) {
+      if (this.trackGains.has(track.id)) this.updateTrackEq(track.id, trackEqBands(track), 0);
+    }
+
+    this.streamState = {
+      token: (this.streamState && this.streamState.token ? this.streamState.token : 0) + 1,
+      jobs,
+      end,
+    };
+    this.playing = true;
+    this.streaming = true;
+    this.startPos = from;
+    this.startTime = now;
+    this.streamAbort = typeof AbortController !== "undefined" ? new AbortController() : null;
+    this.applyMix(state);
+    if (state.metronome) this.startMetronome(state);
+    this._streamTick();
+    if (this.streamTimer) clearInterval(this.streamTimer);
+    this.streamTimer = setInterval(() => this._streamTick(), 200);
+    return { skippedClips: [] };
+  }
+
   _touchBuffer(id) {
     if (!this.buffers.has(id)) return;
     const index = this.bufferOrder.indexOf(id);
@@ -133,6 +612,7 @@ export class Player {
     this.bufferOrder = [];
     this.bufferBytes = 0;
     this.pendingDecodes.clear();
+    this.clearStreamCache();
   }
 
   // 变速不变调：按素材 + 倍率缓存 WSOLA 拉伸结果，避免每次点播放重新计算
@@ -144,18 +624,26 @@ export class Player {
     return result;
   }
 
-  // 启动阶段把时间线用到的素材预先取回并解码，避免第一次点播放时整段卡住
+  // 启动阶段把时间线用到的素材预先取回并解码，避免第一次点播放时整段卡住。
+  // 大工程整轨解码会超出内存预算：加载启动页（boot）只预读当前视口附近没意义，
+  // 所以超过预算时干脆不预热，播放时走流式时间窗。
   async preload(state, onProgress) {
     const ids = [];
     const seen = new Set();
+    let plannedBytes = 0;
+    let overBudget = false;
     for (const track of state.tracks) {
       for (const clip of track.clips) {
-        if (!seen.has(clip.asset_id)) {
-          seen.add(clip.asset_id);
-          ids.push(clip.asset_id);
-        }
+        if (seen.has(clip.asset_id)) continue;
+        const bytes = Player.decodedBytes(state.assetMap.get(clip.asset_id));
+        if (plannedBytes + bytes > this.streamBudgetBytes) { overBudget = true; break; }
+        seen.add(clip.asset_id);
+        ids.push(clip.asset_id);
+        plannedBytes += bytes;
       }
+      if (overBudget) break;
     }
+    if (overBudget) return { total: 0, failed: 0, streaming: true };
     const total = ids.length;
     if (!total) return { total: 0, failed: 0 };
 
@@ -205,6 +693,14 @@ export class Player {
       }
     }
     if (!jobs.length) return;
+
+    // 大工程：整轨解码会占几百 MB 到几 GB，改为按时间窗向后端取 PCM 切片流式排程。
+    // 逐轨音频图（推子 / EQ / 静音 / 独奏 / 电平 / 频谱）保持不变，实时有效。
+    // 试听（fast）也走流式：大工程没有整轨缓冲可排，流式反而能按需出声。
+    if (this.shouldStream(state)) {
+      return await this._playStream(from, state, options);
+    }
+    this.streaming = false;
 
     const isAudible = (track) => !track.muted && (!soloMode || track.solo);
     const audibleJobs = jobs.filter(({ track }) => isAudible(track));
@@ -273,49 +769,7 @@ export class Player {
       const end = clip.start + length;
       if (end <= from + 0.002) continue;
 
-      if (!this.trackGains.has(track.id)) {
-        const trackGain = ctx.createGain();
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        const audible = !track.muted && (!soloMode || track.solo);
-        trackGain.gain.value = audible ? Math.max(0, track.volume) : 0;
-
-        // 前级频谱分析器（EQ 之前、四段 Biquad 之前）：
-        // 4096 点 FFT 在 48 kHz 下频率分辨率约 11.7 Hz，20 Hz 起都有数据；
-        // 之前和电平表共用 256 点 FFT，最低只能看到 187.5 Hz，20–187 Hz 整段空白。
-        const spectrumAnalyser = ctx.createAnalyser();
-        spectrumAnalyser.fftSize = SPECTRUM_FFT_SIZE;
-        spectrumAnalyser.smoothingTimeConstant = SPECTRUM_SMOOTHING;
-        spectrumAnalyser.minDecibels = SPECTRUM_MIN_DB;
-        spectrumAnalyser.maxDecibels = SPECTRUM_MAX_DB;
-        // 零增益汇点把分析器接入音频图但不改变输出（AnalyserNode 需被拉取才会计算）
-        const spectrumSink = ctx.createGain();
-        spectrumSink.gain.value = 0;
-        trackGain.connect(spectrumAnalyser);
-        spectrumAnalyser.connect(spectrumSink);
-        spectrumSink.connect(masterGain);
-
-        // 每个频段预留四个二阶滤波器，供 12–48 dB/oct 高 / 低通斜率即时切换。
-        const bands = trackEqBands(track, { padToMax: true });
-        const filters = bands.map(() => (
-          Array.from({ length: 4 }, () => ctx.createBiquadFilter())
-        ));
-        let node = trackGain;
-        filters.forEach((stages) => {
-          stages.forEach((filter) => {
-            node.connect(filter);
-            node = filter;
-          });
-        });
-        node.connect(analyser);
-        analyser.connect(masterGain);
-        this.trackGains.set(track.id, trackGain);
-        this.trackEq.set(track.id, filters);
-        this.meters.set(track.id, analyser);
-        this.spectrumMeters.set(track.id, spectrumAnalyser);
-        this.spectrumSinks.set(track.id, spectrumSink);
-        this.updateTrackEq(track.id, bands, 0);
-      }
+      this.ensureTrackChain(track, soloMode, masterGain);
 
       this._touchBuffer(clip.asset_id);
       const stretched = this.stretched.get(`${clip.asset_id}@${rate}`);
@@ -527,6 +981,7 @@ export class Player {
         setParam(filter.gain, gain);
       });
     });
+    this._wireTrackEq(trackId, filters, bands);
   }
 
   // 总电平推子：只改播放输出与导出，不改任何轨道或片段
@@ -588,6 +1043,20 @@ export class Player {
   stop() {
     this.playGeneration += 1;
     this.stopMetronome();
+    if (this.streamTimer) {
+      clearInterval(this.streamTimer);
+      this.streamTimer = null;
+    }
+    this.streamState = null;
+    if (this.streamAbort) {
+      try { this.streamAbort.abort(); } catch (error) { /* 已取消 */ }
+      this.streamAbort = null;
+    }
+    for (const node of this.streamNodes) {
+      try { node.stop(); } catch (error) { /* 已停止 */ }
+      try { node.disconnect(); } catch (error) { /* 已断开 */ }
+    }
+    this.streamNodes.clear();
     for (const node of this.nodes) {
       try {
         node.stop();
@@ -601,6 +1070,7 @@ export class Player {
       }
     }
     this.nodes = [];
+    this.streaming = false;
     // 轨道链（Gain -> EQ Biquad stages -> Analyser -> destination）也必须断开。
     // 只清 Map 的话这些节点还挂在 destination 上，每次 play 都会新建一条，
     // 长时间反复播放会把 AudioContext 里堆满不再发声的分析器。
@@ -612,6 +1082,13 @@ export class Player {
       }
     }
     for (const gain of this.clipGains.values()) {
+      try {
+        gain.disconnect();
+      } catch (error) {
+        // 忽略
+      }
+    }
+    for (const gain of this.trackEqInputs.values()) {
       try {
         gain.disconnect();
       } catch (error) {
@@ -663,11 +1140,15 @@ export class Player {
     this.trackGains.clear();
     this.clipGains.clear();
     this.trackEq.clear();
+    this.trackEqInputs.clear();
+    this.trackEqActive.clear();
     this.meters.clear();
     this.spectrumMeters.clear();
     this.spectrumSinks.clear();
     this.playing = false;
+    this.streamState = null;
     this._trimBufferCache();
+    this._trimStreamCache();
   }
 
   currentTime() {

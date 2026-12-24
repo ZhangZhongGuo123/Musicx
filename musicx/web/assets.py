@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import uuid
@@ -10,6 +11,7 @@ from pathlib import Path
 
 from flask import Blueprint, Response, abort, current_app, jsonify, request, send_file
 
+from musicx.audio import pcm_slice
 from musicx.features import spectra
 from musicx.web.runtime import runtime
 
@@ -296,6 +298,104 @@ def api_asset_wave_level(asset_id: str, level: int):
     response.headers["X-Count"] = str(len(data) // 4)
     response.headers["ETag"] = f'W"{meta["mtime"]}-{info["bucket"]}-{start}-{count}"'
     response.headers["Cache-Control"] = "public, max-age=600"
+    return response
+
+
+@bp.get("/api/assets/<asset_id>/pcm")
+def api_asset_pcm(asset_id: str):
+    """流式播放用的 PCM 切片：按帧号直接返回小端 float32 交错采样。
+
+    大工程（53 轨 × 3 分钟）整轨解码要 3.7 GB 内存，浏览器放不下。播放引擎
+    按长度约 4 秒的窗口取「素材秒」对应的绝对帧区间，每块只有几十 KB，
+    用 WAV 直接 seek 读取；非 WAV 或特殊编码回退到 FFmpeg 窗口解码。
+
+    参数：
+      rate   目标采样率（默认素材采样率，限制 8000–192000）
+      start  起点（帧，按 rate 计，接受小数，向下取整）
+      count  帧数（上限 30 秒）
+    响应：audio/f32le 原始小端 float32；X-Start/X-Count/X-Rate/X-Channels。
+    没有查询参数时只返回可用元信息（JSON），方便调用方先探测。
+    """
+    row = runtime.query_one("SELECT * FROM assets WHERE id = ?", (asset_id,))
+    if row is None:
+        abort(404)
+
+    arg_rate = request.args.get("rate", type=int)
+    arg_start = request.args.get("start", type=float)
+    arg_count = request.args.get("count", type=int)
+    if arg_rate is None and arg_start is None and arg_count is None:
+        return jsonify({
+            "asset_id": asset_id,
+            "duration": float(row["duration"] or 0),
+            "sample_rate": int(row["sample_rate"] or 48000),
+            "channels": int(row["channels"] or 2),
+            "max_seconds": pcm_slice.MAX_SLICE_SECONDS,
+        })
+
+    layout = pcm_slice.detect_wav_layout(Path(row["path"]))
+    native_rate = int((layout.rate if layout else row["sample_rate"]) or 48000) or 48000
+    native_channels = int((layout.channels if layout else row["channels"]) or 1) or 1
+    rate = int(arg_rate or native_rate)
+    if rate not in {8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000, 192000}:
+        # 只接受常见采样率，避免任意值把 WAV 快速路径废掉
+        rate = native_rate
+    if arg_start is None:
+        start = 0.0
+    else:
+        start = max(0.0, float(arg_start))
+    if arg_start is not None and not math.isfinite(start):
+        return runtime.json_error("起点不合法", 400)
+    duration = float(row["duration"] or 0) or (
+        (layout.total_frames / layout.rate) if layout else 0.0
+    )
+    total_frames = int(math.floor(duration * rate + 1e-6))
+    first = min(total_frames, int(math.floor(start)))
+    count = int(arg_count or 0)
+    if count <= 0:
+        count = int(round(4.0 * rate))
+    count = pcm_slice.clamp_slice_frames(rate, count)
+    count = min(count, max(0, total_frames - first))
+    if count <= 0:
+        response = Response(b"", mimetype="audio/f32le")
+        response.headers["X-Start"] = str(first)
+        response.headers["X-Count"] = "0"
+        response.headers["X-Rate"] = str(rate)
+        response.headers["X-Channels"] = str(native_channels)
+        response.headers["Cache-Control"] = "public, max-age=600"
+        return response
+
+    payload = b""
+    channels = native_channels
+    # 快速路径：目标采样率与声道和素材一致时，直接读磁盘 WAV 的 data 区
+    if layout is not None and rate == layout.rate and layout.channels == native_channels:
+        payload, frames = pcm_slice.read_wav_frames(Path(row["path"]), layout, first, count)
+    else:
+        source = row["play_path"] or row["path"]
+        args = [
+            runtime.FFMPEG, "-v", "error",
+            "-ss", f"{first / rate:.6f}",
+            "-t", f"{(count + 2) / rate:.6f}",
+            "-i", source,
+            "-map", "0:a",
+            "-ac", str(native_channels),
+            "-ar", str(rate),
+            "-f", "f32le",
+            "-",
+        ]
+        result = runtime.subprocess.run(args, capture_output=True)
+        if result.returncode != 0:
+            return runtime.json_error("PCM 切片解码失败", 500)
+        payload = result.stdout[: (len(result.stdout) // (4 * native_channels)) * 4 * native_channels]
+        frames = len(payload) // (4 * native_channels)
+    payload = payload[: count * 4 * native_channels]
+    frames = min(frames, count)
+    response = Response(payload, mimetype="audio/f32le")
+    response.headers["X-Start"] = str(first)
+    response.headers["X-Count"] = str(frames)
+    response.headers["X-Rate"] = str(rate)
+    response.headers["X-Channels"] = str(native_channels)
+    # 同一素材的窗口内容不会变，素材变更后靠 id/文件指纹失效；直接用长缓存减少重复读盘
+    response.headers["Cache-Control"] = "public, max-age=3600"
     return response
 
 

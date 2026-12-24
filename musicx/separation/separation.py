@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import uuid
+from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
@@ -1102,7 +1103,69 @@ PYMSS_MODELS = [
 
 MODEL_CATALOG_TTL = 3600.0
 
-# 输出文件名 → 分轨角色。pymss / audio-separator 的输出名都按这个规则归类。
+# 多轨模型（如 mvsep_mega_model_bs_roformer_53_stems_v1.ckpt）输出的精确 stem 名
+# → (角色, 中文标签)。精确匹配优先于下面的宽泛关键词，否则 53 个乐器里会有
+# 45 个被 "vocal" / "guitar" / "bass" / "drum" 等子串吞掉或一起落到「其他」。
+# 角色名与前端 STEM_ROLE_LABELS / STEM_DOT_COLORS / isVocalStemClip 对齐。
+EXACT_STEM_LABELS: dict[str, tuple[str, str]] = {
+    "accordion": ("accordion", "手风琴"),
+    "acoustic_guitar": ("acoustic_guitar", "原声吉他"),
+    "back_vocal": ("backing", "和声"),
+    "banjo": ("banjo", "班卓琴"),
+    "bass": ("bass", "贝斯"),
+    "bassoon": ("bassoon", "巴松管"),
+    "bells": ("bells", "钟铃"),
+    "bowed_strings": ("bowed_strings", "弓弦乐"),
+    "brass": ("brass", "铜管"),
+    "cello": ("cello", "大提琴"),
+    "clarinet": ("clarinet", "单簧管"),
+    "congas": ("congas", "康加鼓"),
+    "digital_piano": ("digital_piano", "电钢琴"),
+    "dobro": ("dobro", "多布罗琴"),
+    "double_bass": ("double_bass", "低音提琴"),
+    "drums": ("drums", "鼓组"),
+    "electric_guitar": ("electric_guitar", "电吉他"),
+    "flute": ("flute", "长笛"),
+    "french_horn": ("french_horn", "圆号"),
+    "glockenspiel": ("glockenspiel", "钢片琴"),
+    "guitar": ("guitar", "吉他"),
+    "harmonica": ("harmonica", "口琴"),
+    "harp": ("harp", "竖琴"),
+    "harpsichord": ("harpsichord", "羽管键琴"),
+    "hh": ("hihat", "踩镲"),
+    "hihat": ("hihat", "踩镲"),
+    "keys": ("keys", "键盘"),
+    "kick": ("kick", "底鼓"),
+    "lead_vocal": ("lead", "主唱"),
+    "mandolin": ("mandolin", "曼陀林"),
+    "marimba": ("marimba", "马林巴"),
+    "oboe": ("oboe", "双簧管"),
+    "organ": ("organ", "管风琴"),
+    "percussion": ("percussion", "打击乐"),
+    "piano": ("piano", "钢琴"),
+    "saxophone": ("saxophone", "萨克斯"),
+    "sitar": ("sitar", "西塔琴"),
+    "snare": ("snare", "军鼓"),
+    "strings": ("strings", "弦乐"),
+    "synth": ("synth", "合成器"),
+    "tambourine": ("tambourine", "铃鼓"),
+    "timpani": ("timpani", "定音鼓"),
+    "toms": ("toms", "嗵鼓"),
+    "triangle": ("triangle", "三角铁"),
+    "trombone": ("trombone", "长号"),
+    "trumpet": ("trumpet", "小号"),
+    "tuba": ("tuba", "大号"),
+    "ukulele": ("ukulele", "尤克里里"),
+    "viola": ("viola", "中提琴"),
+    "violin": ("violin", "小提琴"),
+    "vocal": ("vocals", "人声"),
+    "vocals": ("vocals", "人声"),
+    "wind_chimes": ("wind_chimes", "风铃"),
+    "wind": ("wind", "管乐"),
+    "woodwind": ("woodwind", "木管"),
+}
+
+# 输出文件名 → 分轨角色。精确表未命中时按宽泛关键词兜底（兼容旧模型）。
 UVR_STEM_RULES = (
     ("vocals", "人声", ("vocal", "voice", "speech")),
     ("instrumental", "伴奏", ("instrumental", "instrument", "accompaniment", "karaoke")),
@@ -1117,6 +1180,12 @@ UVR_STEM_RULES = (
     ("guitar", "吉他", ("guitar",)),
     ("other", "其他", ("other",)),
 )
+
+
+def _normalize_stem_token(text: str) -> str:
+    text = re.sub(r"[()\[\]{}]+", " ", text.lower())
+    text = re.sub(r"[^a-z0-9]+", "_", text)
+    return text.strip("_")
 
 
 
@@ -1295,10 +1364,118 @@ def _probe_uvr() -> dict:
 
 def uvr_stem_for(path: Path) -> tuple[str, str]:
     name = path.stem.lower()
+    # UVR6 / audio-separator 的旧式输出：<序号>_<歌名>_(Vocals)_<模型>.wav。
+    # 括号标签优先，否则 scnet 的 "(Vocals)_bass"（人声低音声部）会被
+    # 精确表里的 bass 误判成乐器贝斯。
+    if "(instrumental)" in name or "(accompaniment)" in name:
+        return "instrumental", "伴奏"
+    if "(vocals)" in name or "(vocal)" in name or "(lead" in name:
+        return "vocals", "人声"
+    if "(backing" in name or "(bve" in name:
+        return "vocals", "人声"
+    # 多轨模型输出通常是 <asset_id>_<stem>.wav，先精确匹配最后一段；
+    # 再试整段文件名，最长后缀优先（bowed_strings 不能被截成 strings）。
+    tokens = [token for token in name.split("_") if token]
+    candidates = [name]
+    for start in range(len(tokens)):
+        candidates.append("_".join(tokens[start:]))
+    for candidate in candidates:
+        key = _normalize_stem_token(candidate)
+        if key in EXACT_STEM_LABELS:
+            return EXACT_STEM_LABELS[key]
     for stem, label, keywords in UVR_STEM_RULES:
         if any(keyword in name for keyword in keywords):
             return stem, label
     return "other", "其他"
+
+
+def _stem_base(stem: str) -> str:
+    return re.sub(r"_\d+$", "", str(stem or ""))
+
+
+def _repair_separation_stems(conn: sqlite3.Connection) -> int:
+    """修正历史多轨分离记录里重复/被吞掉的分轨名。
+
+    旧版 ``uvr_stem_for`` 只按宽泛关键词归类，53 轨模型输出会被压成
+    「其他 / 其他_4 / 贝斯_6 / 人声_28 …」。真正的 stem 名一直留在素材
+    磁盘文件名里（``<asset_id>_<stem>.wav``），所以按真实路径重算即可。
+    只处理能全部映射成互不重复角色的分离记录，且重复执行无副作用。
+    """
+    fixed = 0
+    rows = conn.execute(
+        "SELECT * FROM separations ORDER BY project_id, created_at"
+    ).fetchall()
+    for sep in rows:
+        try:
+            items = json.loads(sep["stems"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(items, list) or not items:
+            continue
+        bases = [_stem_base(item.get("stem")) for item in items]
+        numbered = any(str(item.get("stem") or "") != _stem_base(item.get("stem") or "") for item in items)
+        misparsed = numbered or len(set(bases)) != len(bases)
+        if not misparsed:
+            continue
+        mapped: list[tuple[str, str, sqlite3.Row]] = []
+        seen_assets: set[str] = set()
+        valid = True
+        for item in items:
+            asset_id = str(item.get("asset_id") or "")
+            asset = conn.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
+            if asset is None or asset_id in seen_assets:
+                valid = False
+                break
+            seen_assets.add(asset_id)
+            role, label = uvr_stem_for(Path(str(asset["path"] or "")))
+            mapped.append((role, label, asset))
+        if not valid:
+            continue
+        roles = [role for role, _label, _asset in mapped]
+        # 仅当新规则能给出互不重复的角色时才重写；像 scnet 的四个声部
+        # 本来就同属 vocals，保留原记录，避免把显示名改乱。
+        if len(set(roles)) != len(roles):
+            continue
+        source = conn.execute(
+            "SELECT filename FROM assets WHERE id = ?", (sep["source_asset_id"],)
+        ).fetchone()
+        source_stem = safe_file_stem(source["filename"]) if source is not None else ""
+        updated_items = []
+        for (role, label, asset), item in zip(mapped, items):
+            suffix = Path(str(asset["filename"] or "")).suffix or ".wav"
+            new_name = f"{source_stem}_{label}{suffix}" if source_stem else str(asset["filename"])
+            conn.execute(
+                "UPDATE assets SET stem_role = ?, filename = ? WHERE id = ?",
+                (role, new_name, asset["id"]),
+            )
+            conn.execute(
+                "UPDATE clips SET name = ? WHERE asset_id = ? AND track_id IN "
+                "(SELECT id FROM tracks WHERE project_id = ?)",
+                (Path(new_name).stem, asset["id"], sep["project_id"]),
+            )
+            conn.execute(
+                "UPDATE tracks SET name = ? WHERE project_id = ? AND id IN "
+                "(SELECT track_id FROM clips WHERE asset_id = ?)",
+                (label, sep["project_id"], asset["id"]),
+            )
+            updated_items.append({
+                "stem": role,
+                "label": label,
+                "asset_id": asset["id"],
+                "name": new_name,
+            })
+        conn.execute(
+            "UPDATE separations SET stems = ? WHERE id = ?",
+            (json.dumps(updated_items, ensure_ascii=False), sep["id"]),
+        )
+        fixed += 1
+    return fixed
+
+
+def repair_stem_metadata() -> int:
+    """遍历并修复历史分离记录的分轨命名；返回修正的分离记录条数。"""
+    with closing(db.connect(_db_path())) as conn, conn:
+        return _repair_separation_stems(conn)
 
 
 # ---------------------------------------------------------------------------

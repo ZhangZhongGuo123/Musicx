@@ -486,6 +486,7 @@ def init_db() -> None:
             )
 
     backfill_asset_roles()
+    separation.repair_stem_metadata()
 
 
 def backfill_asset_roles() -> None:

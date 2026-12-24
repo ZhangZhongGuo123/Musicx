@@ -1218,7 +1218,7 @@ function renderTrackHeaders() {
 function isVocalStemClip(clip) {
   if (!clip) return false;
   const asset = state.assetMap.get(clip.asset_id);
-  if (asset && asset.stem_role === "vocals") return true;
+  if (asset && ["vocals", "lead", "backing"].includes(asset.stem_role)) return true;
   const text = `${(asset && asset.name) || ""} ${clip.name || ""}`.toLowerCase();
   return text.includes("人声") || text.includes("vocal");
 }
@@ -10362,7 +10362,9 @@ async function boot() {
           `正在预解码 ${name}（${done}/${total}）`,
         );
       });
-      if (result.failed) {
+      if (result.streaming) {
+        reportBootProgress(0.86, "大工程已启用流式播放 · 播放时按需加载");
+      } else if (result.failed) {
         reportBootProgress(0.86, `已准备 ${result.total - result.failed} 段音频，${result.failed} 段读取失败`);
       } else {
         reportBootProgress(0.86, `音频已就绪 · 共 ${result.total} 段`);
