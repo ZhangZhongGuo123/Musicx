@@ -123,19 +123,20 @@ test("bugfix 2：歌词轨点击不 seek，波形/时间尺仍可 seek", () => {
   assert.equal(canSeek(10), true, "时间尺区域仍允许 seek");
   assert.equal(canSeek(120), true, "音频轨区域仍允许 seek");
 
-  const appSource = source("static/js/app.js");
+  const transportSource = source("static/js/app/transport.js");
+  const canvasSource = source("static/js/app/canvas-interaction.js");
   assert.match(
-    appSource,
+    transportSource,
     /function seekFromTimeline\(time, y\) \{[\s\S]*?timeline\.canSeekAtY\(y\)/,
     "时间线 seek 统一走歌词轨守卫",
   );
   assert.match(
-    appSource,
+    canvasSource,
     /seekFromTimeline\(hit\.time, point\.y\)/,
     "时间尺点击仍进入 seek 入口",
   );
   assert.doesNotMatch(
-    appSource,
+    transportSource + canvasSource,
     /seek\(Math\.max\(0, currentMarquee\.time \|\| 0\)\)/,
     "歌词轨 marquee 结束时的无条件 seek 已移除",
   );
@@ -170,7 +171,7 @@ test("bugfix 4：监听变速用 WSOLA 真正实现不变调，文案与实现�
   const player = source("static/js/player.js");
   const stretch = source("static/js/time-stretch.js");
   const index = source("static/index.html");
-  const app = source("static/js/app.js");
+  const topbar = source("static/js/app/topbar.js");
   const readme = source("README.md");
 
   assert.match(
@@ -204,7 +205,7 @@ test("bugfix 4：监听变速用 WSOLA 真正实现不变调，文案与实现�
     "速度下拉框不再提示会变调",
   );
   assert.match(
-    app,
+    topbar,
     /监听速度 \$\{rate\}×（不改变工程与导出；变速不变调）/,
     "状态栏提示变速不变调",
   );

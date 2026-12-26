@@ -2483,7 +2483,12 @@ async function main() {
           0,
         );
         t.check("内嵌 ASS 的逐字时间保留", wordCount >= 3, `words=${wordCount}`);
-        const status = await evaluate(`document.getElementById("statusText").textContent || ""`);
+        let status = "";
+        for (let index = 0; index < 30; index += 1) {
+          status = await evaluate(`document.getElementById("statusText").textContent || ""`);
+          if (status.includes("内嵌歌词") || status.includes("失败")) break;
+          await sleep(150);
+        }
         t.check("状态栏提示内嵌歌词已自动载入", status.includes("内嵌歌词"), `status=${status}`);
         t.eq("内嵌歌词上传后无页面异常", await evaluate(`window.__e2eErrors || []`), []);
       },
