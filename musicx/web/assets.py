@@ -134,7 +134,7 @@ def api_cancel_upload(upload_id: str):
     return jsonify({"ok": True})
 
 
-def _lane_signature(kind: str, lines: list[dict]) -> str:
+def _lane_signature(lines: list[dict]) -> str:
     sample = json.dumps(
         [
             [
@@ -147,16 +147,16 @@ def _lane_signature(kind: str, lines: list[dict]) -> str:
         ensure_ascii=False,
     )
     digest = hashlib.md5(sample.encode("utf-8")).hexdigest()
-    return f"{kind}:{len(lines)}:{digest}"
+    return f"{len(lines)}:{digest}"
 
 
 def _collect_embedded_lyrics(path: Path) -> tuple[dict, list[dict]] | None:
-    """抽取容器内的文本字幕流并解析成多语言歌词轨；失败或无字幕返回 None。"""
+    """抽取内嵌字幕流与容器歌词标签并解析成多语言歌词轨；失败或无内嵌歌词返回 None。"""
     try:
-        streams = embedded_subtitles.extract_embedded_subtitles(
+        streams = embedded_subtitles.extract_embedded_lyric_sources(
             path, ffmpeg=runtime.FFMPEG, ffprobe=runtime.FFPROBE
         )
-    except Exception:  # noqa: BLE001 - 内嵌字幕只是增强，不能影响音频上传
+    except Exception:  # noqa: BLE001 - 内嵌歌词只是增强，不能影响音频上传
         return None
     if not streams:
         return None
@@ -186,15 +186,9 @@ def _collect_embedded_lyrics(path: Path) -> tuple[dict, list[dict]] | None:
                 continue
             kind = str(lane.get("kind") or "custom")
             base_name = str(lane.get("name") or "")
-            # 单条字幕流常见 Default/无样式：按歌词内容改判原文 / 音译 / 翻译
-            if kind in ("custom", "original"):
-                inferred = runtime.classify_lyric_lane_kind(lines)
-                if inferred != "custom" and inferred != kind:
-                    kind = inferred
-                    base_name = LYRIC_LANE_NAMES[kind]
             if kind not in LYRIC_LANE_NAMES:
                 kind = "custom"
-            signature = _lane_signature(kind, lines)
+            signature = _lane_signature(lines)
             if signature in signatures:
                 continue
             signatures.add(signature)
@@ -217,6 +211,22 @@ def _collect_embedded_lyrics(path: Path) -> tuple[dict, list[dict]] | None:
             )
     if not lanes:
         return None
+    # 单条轨（如中文 MP3 歌词标签）保留默认「原文」；多条并列时才按内容判语言分工
+    if len(lanes) > 1:
+        for lane in lanes:
+            if lane["kind"] not in ("custom", "original"):
+                continue
+            inferred = runtime.classify_lyric_lane_kind(lane["lines"])
+            if inferred != "custom" and inferred != lane["kind"]:
+                lane["kind"] = inferred
+                lane["name"] = LYRIC_LANE_NAMES[inferred]
+        name_counts: dict[str, int] = {}
+        for lane in lanes:
+            base = lane["name"]
+            seen = name_counts.get(base, 0)
+            name_counts[base] = seen + 1
+            if seen:
+                lane["name"] = f"{base} {seen + 1}"[:40]
     lanes.sort(key=lambda lane: LYRIC_LANE_ORDER.get(lane["kind"], 3))
     return meta, lanes
 
@@ -258,10 +268,8 @@ def _store_embedded_lyrics(
 def _register_asset(path: Path, filename: str, asset_id: str):
     """视频抽音轨 + 登记素材 + 预热频谱，直传与分片上传共用。"""
     project_id = runtime.active_project()["id"]
-    # 内嵌字幕必须在抽音轨删除原视频之前抽取
-    collected_lyrics = None
-    if runtime.media.has_embedded_subtitle_container(filename):
-        collected_lyrics = _collect_embedded_lyrics(path)
+    # 内嵌歌词（字幕流 / MP3·FLAC·M4A 歌词标签）必须在抽音轨删除原视频之前抽取
+    collected_lyrics = _collect_embedded_lyrics(path)
     # 视频容器先抽音轨：data/ 只留音频，播放和解码都不用等整段画面。
     display_name = filename
     if runtime.media.is_video_name(filename):

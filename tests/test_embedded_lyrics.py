@@ -53,6 +53,14 @@ class EmbeddedSubtitleUnitTest(unittest.TestCase):
         missing = tmp / "nope.mkv"
         self.assertEqual(embedded_module.list_subtitle_streams(missing), [])
         self.assertEqual(
+            embedded_module.probe_embedded_lyrics(missing),
+            {"streams": [], "tags": []},
+        )
+        self.assertEqual(
+            embedded_module.list_subtitle_streams(missing),
+            embedded_module.probe_embedded_lyrics(missing)["streams"],
+        )
+        self.assertEqual(
             embedded_module.extract_subtitle_text(
                 missing, {"order": 0, "codec": "ass"}
             ),
@@ -65,6 +73,24 @@ class EmbeddedSubtitleUnitTest(unittest.TestCase):
             "",
             "位图字幕不尝试转文本",
         )
+
+    def test_looks_like_timed_lyrics(self):
+        self.assertTrue(embedded_module.looks_like_timed_lyrics("[00:12.50]歌词"))
+        self.assertTrue(
+            embedded_module.looks_like_timed_lyrics(
+                "1\n00:00:01,000 --> 00:00:02,000\n歌词"
+            )
+        )
+        self.assertTrue(
+            embedded_module.looks_like_timed_lyrics(
+                "[Script Info]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,歌词"
+            )
+        )
+        self.assertTrue(
+            embedded_module.looks_like_timed_lyrics('{"t": 1200, "c": [{"tx": "歌词"}]}')
+        )
+        self.assertFalse(embedded_module.looks_like_timed_lyrics("只是一段普通评论"))
+        self.assertFalse(embedded_module.looks_like_timed_lyrics(""))
 
 
 @unittest.skipUnless(FFMPEG_READY, "需要 ffmpeg 与 ffprobe")
@@ -162,6 +188,126 @@ class EmbeddedSubtitleUploadTest(unittest.TestCase):
             data={"file": (io.BytesIO(path.read_bytes()), path.name)},
             content_type="multipart/form-data",
         )
+
+    def _build_audio(self, name: str, codec: str, metadata: dict[str, str]) -> Path:
+        out = self.tmp / name
+        command = [
+            musicx.FFMPEG,
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5",
+            "-c:a",
+            codec,
+        ]
+        for key, value in metadata.items():
+            command += ["-metadata", f"{key}={value}"]
+        command.append(str(out))
+        completed = subprocess.run(command, capture_output=True)
+        if completed.returncode != 0:
+            self.skipTest(
+                f"当前 ffmpeg 不支持生成 {codec}："
+                f"{completed.stderr.decode('utf-8', 'replace')[-120:]}"
+            )
+        return out
+
+    def test_mp3_lyrics_tag_fills_project_without_subtitle_stream(self):
+        lrc = (
+            "[ti:筷子兄弟]\n[ar:老男孩]\n[offset:0]\n"
+            "[00:01.20]那是我日夜思念深深爱着的人啊\n"
+            "[00:05.40]到底我该如何表达\n"
+        )
+        mp3 = self._build_audio("tag-lyrics.mp3", "libmp3lame", {"lyrics": lrc})
+        self.assertEqual(embedded_module.probe_embedded_lyrics(mp3)["streams"], [])
+
+        response = self._upload(mp3)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        summary = response.get_json().get("embedded_lyrics") or {}
+        self.assertTrue(summary.get("saved"), summary)
+        self.assertEqual(summary.get("lines"), 2)
+        self.assertEqual(summary["lanes"][0]["kind"], "original")
+
+        lyrics = self.client.get("/api/lyrics").get_json()
+        self.assertEqual(lyrics["title"], "筷子兄弟")
+        self.assertEqual(lyrics["artist"], "老男孩")
+        self.assertEqual(
+            [line["text"] for line in lyrics["lines"]],
+            ["那是我日夜思念深深爱着的人啊", "到底我该如何表达"],
+        )
+        self.assertAlmostEqual(lyrics["lines"][0]["time"], 1.2, places=3)
+
+    def test_mp3_duplicate_lyrics_and_comment_tags_deduped(self):
+        lrc = "[00:01.00]第一句\n[00:03.00]第二句\n"
+        mp3 = self._build_audio(
+            "tag-dup.mp3",
+            "libmp3lame",
+            {"lyrics": lrc, "comment": lrc},
+        )
+        probe = embedded_module.probe_embedded_lyrics(mp3)
+        self.assertEqual(len(probe["tags"]), 1, probe["tags"])
+        sources = embedded_module.extract_embedded_lyric_sources(mp3)
+        self.assertEqual(len(sources), 1, sources)
+        self.assertEqual(sources[0]["source"], "tag")
+
+        response = self._upload(mp3)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        summary = response.get_json().get("embedded_lyrics") or {}
+        self.assertTrue(summary.get("saved"), summary)
+        self.assertEqual(summary.get("lines"), 2)
+        lyrics = self.client.get("/api/lyrics").get_json()
+        self.assertEqual(len(lyrics["lanes"]), 1)
+
+    def test_flac_plain_unsynced_lyrics_is_ignored(self):
+        flac = self._build_audio(
+            "plain.flac", "flac", {"lyrics": "只有纯文本歌词\n没有时间轴"}
+        )
+        self.assertEqual(embedded_module.probe_embedded_lyrics(flac)["tags"], [])
+        response = self._upload(flac)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertNotIn("embedded_lyrics", response.get_json())
+        lyrics = self.client.get("/api/lyrics").get_json()
+        self.assertEqual(lyrics["lanes"], [])
+
+    def test_flac_synced_lyrics_tag_fills_project(self):
+        lrc = "[00:00.50]第一句\n[00:02.00]第二句\n"
+        flac = self._build_audio("synced.flac", "flac", {"LYRICS": lrc})
+        response = self._upload(flac)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        summary = response.get_json().get("embedded_lyrics") or {}
+        self.assertTrue(summary.get("saved"), summary)
+        self.assertEqual(summary.get("lines"), 2)
+        lyrics = self.client.get("/api/lyrics").get_json()
+        self.assertEqual(len(lyrics["lanes"]), 1)
+        self.assertEqual(lyrics["lines"][0]["text"], "第一句")
+
+    def test_m4a_lyrics_tag_fills_project(self):
+        lrc = "[00:00.80]M4A 第一句\n[00:03.20]M4A 第二句\n"
+        m4a = self._build_audio("tag.m4a", "aac", {"lyrics": lrc})
+        response = self._upload(m4a)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        summary = response.get_json().get("embedded_lyrics") or {}
+        self.assertTrue(summary.get("saved"), summary)
+        self.assertEqual(summary.get("lines"), 2)
+        lyrics = self.client.get("/api/lyrics").get_json()
+        self.assertEqual(lyrics["lines"][1]["text"], "M4A 第二句")
+
+    def test_ogg_stream_tag_lyrics_fills_project(self):
+        lrc = "[00:01.00]OGG 第一句\n[00:03.00]OGG 第二句\n"
+        ogg = self._build_audio(
+            "tag.ogg", "libvorbis", {"LYRICS": lrc, "UNSYNCEDLYRICS": lrc}
+        )
+        probe = embedded_module.probe_embedded_lyrics(ogg)
+        self.assertEqual(len(probe["tags"]), 1, probe["tags"])
+        response = self._upload(ogg)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        summary = response.get_json().get("embedded_lyrics") or {}
+        self.assertTrue(summary.get("saved"), summary)
+        self.assertEqual(summary.get("lines"), 2)
+        lyrics = self.client.get("/api/lyrics").get_json()
+        self.assertEqual(lyrics["lines"][0]["text"], "OGG 第一句")
 
     def test_embedded_ass_mkv_fills_lyrics_lanes_and_words(self):
         ass = self.tmp / "subs.ass"

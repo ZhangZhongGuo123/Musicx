@@ -5561,12 +5561,12 @@ async function uploadFiles(files) {
   const suffix = videoCount ? tr("（其中 {n} 个视频已提取音轨）", { n: videoCount }) : "";
   let lyricNote = "";
   if (embeddedLyrics && embeddedLyrics.saved) {
-    lyricNote = tr("；已自动载入内嵌字幕 {lines} 句（{lanes} 条歌词轨）", {
+    lyricNote = tr("；已自动载入内嵌歌词 {lines} 句（{lanes} 条歌词轨）", {
       lines: embeddedLyrics.lines,
       lanes: embeddedLyrics.lanes ? embeddedLyrics.lanes.length : 0,
     });
   } else if (embeddedLyrics && !embeddedLyrics.saved) {
-    lyricNote = tr("（检测到内嵌字幕，已有歌词未覆盖）");
+    lyricNote = tr("（检测到内嵌歌词，已有歌词未覆盖）");
   }
   setStatus(tr("已导入 {n} 个文件并放入轨道{extra}", { n: mediaFiles.length, extra: suffix + lyricNote }));
 }

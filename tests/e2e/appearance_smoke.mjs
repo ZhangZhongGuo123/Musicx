@@ -2484,8 +2484,8 @@ async function main() {
         );
         t.check("内嵌 ASS 的逐字时间保留", wordCount >= 3, `words=${wordCount}`);
         const status = await evaluate(`document.getElementById("statusText").textContent || ""`);
-        t.check("状态栏提示内嵌字幕已自动载入", status.includes("内嵌字幕"), `status=${status}`);
-        t.eq("内嵌字幕上传后无页面异常", await evaluate(`window.__e2eErrors || []`), []);
+        t.check("状态栏提示内嵌歌词已自动载入", status.includes("内嵌歌词"), `status=${status}`);
+        t.eq("内嵌歌词上传后无页面异常", await evaluate(`window.__e2eErrors || []`), []);
       },
       { needs: ["timelineCanvas", "fileInput"], app: true },
     );

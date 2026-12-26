@@ -93,15 +93,6 @@ def is_video_name(filename: str) -> bool:
     return Path(str(filename or "")).suffix.lower() in VIDEO_EXTS
 
 
-# 可能内嵌字幕轨的容器：所有带画面的容器，外加 Matroska 音频（.mka）
-SUBTITLE_CONTAINER_EXTS = VIDEO_EXTS | {".mka"}
-
-
-def has_embedded_subtitle_container(filename: str) -> bool:
-    """扩展名是否属于可能内嵌字幕轨的容器（探测前先做廉价过滤）。"""
-    return Path(str(filename or "")).suffix.lower() in SUBTITLE_CONTAINER_EXTS
-
-
 def extract_audio_track(source: Path, asset_id: str) -> Path:
     """把视频容器里的第一条音轨抽成独立音频文件，返回新路径。
 
