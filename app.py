@@ -136,6 +136,7 @@ from musicx.core.tasks import (
 from musicx.features import analysis, bilibili, denoise, downloader, mastering, transcribe
 from musicx.lyrics.lyrics import (
     LYRIC_FORMATS,
+    classify_lyric_lane_kind,
     decode_lyric_bytes,
     default_lyric_lane,
     detect_lyric_format,

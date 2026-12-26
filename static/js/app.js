@@ -5520,6 +5520,7 @@ async function uploadFiles(files) {
   const usedTracks = new Set();
   let overflow = Math.max(projectEnd(), state.playhead);
   let createdAny = false;
+  let embeddedLyrics = null;
 
   for (const file of mediaFiles) {
     setStatus(tr("上传中：{name}", { name: file.name }));
@@ -5527,6 +5528,7 @@ async function uploadFiles(files) {
       const asset = await api.uploadAsset(file, (done, total) => {
         setStatus(`上传中：${file.name}（${done}/${total} 块）`);
       });
+      if (asset && asset.embedded_lyrics) embeddedLyrics = asset.embedded_lyrics;
 
       let track = state.tracks.find((item, index) =>
         index >= state.activeTrackIndex && item.clips.length === 0 && !usedTracks.has(item.id)
@@ -5555,8 +5557,18 @@ async function uploadFiles(files) {
   }
 
   await refreshAfterEdit();
+  if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
   const suffix = videoCount ? tr("（其中 {n} 个视频已提取音轨）", { n: videoCount }) : "";
-  setStatus(tr("已导入 {n} 个文件并放入轨道{extra}", { n: mediaFiles.length, extra: suffix }));
+  let lyricNote = "";
+  if (embeddedLyrics && embeddedLyrics.saved) {
+    lyricNote = tr("；已自动载入内嵌字幕 {lines} 句（{lanes} 条歌词轨）", {
+      lines: embeddedLyrics.lines,
+      lanes: embeddedLyrics.lanes ? embeddedLyrics.lanes.length : 0,
+    });
+  } else if (embeddedLyrics && !embeddedLyrics.saved) {
+    lyricNote = tr("（检测到内嵌字幕，已有歌词未覆盖）");
+  }
+  setStatus(tr("已导入 {n} 个文件并放入轨道{extra}", { n: mediaFiles.length, extra: suffix + lyricNote }));
 }
 
 const EXPORT_FORMATS = {

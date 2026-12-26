@@ -106,6 +106,7 @@ const PRESENT_IDS = [
   "btnZoomIn",
   "btnZoomOut",
   "timelineCanvas",
+  "fileInput",
   "wordEditorDialog",
   "btnWordEditorApply",
   "projectDialog",
@@ -595,6 +596,41 @@ async function main() {
   mkdirSync(profileDir, { recursive: true });
   const importPath = join(workRoot, "import-appearance.json");
   const badImportPath = join(workRoot, "bad-appearance.json");
+  // 内嵌 ASS 字幕的 MKV（需要本机 ffmpeg；没有则对应分组跳过）
+  let embeddedMkv = "";
+  try {
+    const ffmpegBin = process.env.MUSICX_FFMPEG || "ffmpeg";
+    const version = spawnSync(ffmpegBin, ["-version"], { stdio: "ignore", windowsHide: true });
+    if (version.status === 0) {
+      const assPath = join(workRoot, "embedded-subs.ass");
+      const mkvPath = join(workRoot, "embedded-subs.mkv");
+      writeFileSync(assPath, [
+        "[Script Info]",
+        "Title: 内嵌字幕测试",
+        "ScriptType: v4.00+",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize",
+        "Style: orig,Default,20",
+        "Style: ts,Default,20",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        "Dialogue: 0,0:00:00.23,0:00:04.17,orig,,0,0,0,,{\\kf74}君{\\kf17}と{\\kf80}夏{\\kf200}の",
+        "Dialogue: 0,0:00:00.23,0:00:04.17,ts,,0,0,0,,与你在夏末结束之时",
+      ].join("\n"), "utf8");
+      const made = spawnSync(ffmpegBin, [
+        "-v", "error", "-y",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=5",
+        "-i", assPath,
+        "-map", "0:a", "-map", "1:s",
+        "-c:a", "aac", "-c:s", "ass",
+        "-metadata:s:s:0", "language=jpn",
+        mkvPath,
+      ], { encoding: "utf8", windowsHide: true });
+      if (made.status === 0 && existsSync(mkvPath)) embeddedMkv = mkvPath;
+    }
+  } catch (error) {
+    embeddedMkv = "";
+  }
 
   let server = null;
   let chrome = null;
@@ -2420,7 +2456,42 @@ async function main() {
     );
 
     // =========================================================================
-    // 14. 逐字歌词 + 缩放重绘回归
+    // 14. 内嵌字幕媒体自动填充歌词轨
+    // =========================================================================
+    await group(
+      "embedded-lyrics",
+      "内嵌 ASS 字幕的 MKV 自动填充歌词轨",
+      async () => {
+        if (!embeddedMkv) {
+          t.skip("内嵌字幕上传", "本机未安装 ffmpeg，跳过");
+          return;
+        }
+        const { root } = await send("DOM.getDocument", { depth: 1 });
+        const { nodeId } = await send("DOM.querySelector", { nodeId: root.nodeId, selector: "#fileInput" });
+        await send("DOM.setFileInputFiles", { files: [embeddedMkv], nodeId });
+        let lyrics = { lanes: [] };
+        for (let index = 0; index < 25; index += 1) {
+          await sleep(250);
+          lyrics = await evaluate(`(async () => (await (await fetch("/api/lyrics")).json()))()`);
+          if (lyrics.lanes && lyrics.lanes.length >= 2) break;
+        }
+        const kinds = (lyrics.lanes || []).map((lane) => lane.kind);
+        t.check("上传内嵌 ASS 字幕的 MKV 后自动生成歌词轨", kinds.length >= 2, fmt(kinds));
+        t.check("内嵌 ASS 的 Style 拆成原文与翻译轨", kinds.includes("original") && kinds.includes("translation"), fmt(kinds));
+        const wordCount = (lyrics.lanes || []).reduce(
+          (sum, lane) => sum + (lane.lines || []).reduce((acc, line) => acc + (line.words || []).length, 0),
+          0,
+        );
+        t.check("内嵌 ASS 的逐字时间保留", wordCount >= 3, `words=${wordCount}`);
+        const status = await evaluate(`document.getElementById("statusText").textContent || ""`);
+        t.check("状态栏提示内嵌字幕已自动载入", status.includes("内嵌字幕"), `status=${status}`);
+        t.eq("内嵌字幕上传后无页面异常", await evaluate(`window.__e2eErrors || []`), []);
+      },
+      { needs: ["timelineCanvas", "fileInput"], app: true },
+    );
+
+    // =========================================================================
+    // 15. 逐字歌词 + 缩放重绘回归
     // =========================================================================
     await group(
       "lyrics-zoom",

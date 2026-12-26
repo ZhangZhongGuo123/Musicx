@@ -458,6 +458,12 @@ def _classify_text_kind(texts: list[str]) -> str | None:
     return None
 
 
+def classify_lyric_lane_kind(lines: list[dict]) -> str:
+    """按句式采样推断歌词轨语言类型（原文 / 音译 / 翻译）；判断不了时返回 custom。"""
+    texts = [str(item.get("text") or "") for item in (lines or [])[:8]]
+    return _classify_text_kind(texts) or "custom"
+
+
 def order_and_classify_lanes(lanes: list[dict]) -> list[dict]:
     """多并列歌词轨：按内容修正 kind 并固定为 原文 → 音译 → 翻译 的顺序。"""
     if len(lanes) < 2:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -13,6 +14,8 @@ from flask import Blueprint, Response, abort, current_app, jsonify, request, sen
 
 from musicx.audio import pcm_slice
 from musicx.features import spectra
+from musicx.lyrics import embedded as embedded_subtitles
+from musicx.lyrics.lyrics import LYRIC_LANE_NAMES, LYRIC_LANE_ORDER
 from musicx.web.runtime import runtime
 
 
@@ -131,8 +134,134 @@ def api_cancel_upload(upload_id: str):
     return jsonify({"ok": True})
 
 
+def _lane_signature(kind: str, lines: list[dict]) -> str:
+    sample = json.dumps(
+        [
+            [
+                round(float(item.get("time") or 0), 2),
+                str(item.get("text") or "").strip(),
+                len(item.get("words") or []),
+            ]
+            for item in lines[:40]
+        ],
+        ensure_ascii=False,
+    )
+    digest = hashlib.md5(sample.encode("utf-8")).hexdigest()
+    return f"{kind}:{len(lines)}:{digest}"
+
+
+def _collect_embedded_lyrics(path: Path) -> tuple[dict, list[dict]] | None:
+    """抽取容器内的文本字幕流并解析成多语言歌词轨；失败或无字幕返回 None。"""
+    try:
+        streams = embedded_subtitles.extract_embedded_subtitles(
+            path, ffmpeg=runtime.FFMPEG, ffprobe=runtime.FFPROBE
+        )
+    except Exception:  # noqa: BLE001 - 内嵌字幕只是增强，不能影响音频上传
+        return None
+    if not streams:
+        return None
+    meta = {"title": "", "artist": "", "album": "", "offset_ms": 0}
+    lanes: list[dict] = []
+    signatures: set[str] = set()
+    used_kinds: dict[str, int] = {}
+    for stream in streams:
+        text = str(stream.get("text") or "")
+        if not text.strip():
+            continue
+        try:
+            parsed = runtime.parse_lyrics_import(text)
+        except Exception:  # noqa: BLE001 - 某条字幕流损坏时跳过，继续处理其它流
+            continue
+        parsed_meta = parsed.get("meta") or {}
+        for key in meta:
+            if not meta[key] and parsed_meta.get(key):
+                meta[key] = parsed_meta[key]
+        for lane in parsed.get("lanes") or []:
+            lines = [
+                line
+                for line in (lane.get("lines") or [])
+                if str(line.get("text") or "").strip()
+            ]
+            if not lines:
+                continue
+            kind = str(lane.get("kind") or "custom")
+            base_name = str(lane.get("name") or "")
+            # 单条字幕流常见 Default/无样式：按歌词内容改判原文 / 音译 / 翻译
+            if kind in ("custom", "original"):
+                inferred = runtime.classify_lyric_lane_kind(lines)
+                if inferred != "custom" and inferred != kind:
+                    kind = inferred
+                    base_name = LYRIC_LANE_NAMES[kind]
+            if kind not in LYRIC_LANE_NAMES:
+                kind = "custom"
+            signature = _lane_signature(kind, lines)
+            if signature in signatures:
+                continue
+            signatures.add(signature)
+            count = used_kinds.get(kind, 0)
+            used_kinds[kind] = count + 1
+            name = base_name or LYRIC_LANE_NAMES[kind]
+            if count:
+                tag = str(stream.get("title") or "").strip() or str(
+                    stream.get("language") or ""
+                ).strip()
+                name = f"{name} · {tag}" if tag else f"{name} {count + 1}"
+            lanes.append(
+                {
+                    "id": uuid.uuid4().hex[:8],
+                    "name": name[:40],
+                    "kind": kind,
+                    "offset_ms": int(lane.get("offset_ms") or 0),
+                    "lines": lines,
+                }
+            )
+    if not lanes:
+        return None
+    lanes.sort(key=lambda lane: LYRIC_LANE_ORDER.get(lane["kind"], 3))
+    return meta, lanes
+
+
+def _store_embedded_lyrics(
+    collected: tuple[dict, list[dict]], filename: str, project_id: int
+) -> dict:
+    """把提取到的内嵌歌词写入工程歌词；已有歌词时不覆盖。"""
+    meta, lanes = collected
+    existing = runtime.load_lyrics(project_id)
+    has_existing = bool(existing.get("lines")) or any(
+        lane.get("lines") for lane in (existing.get("lanes") or [])
+    )
+    saved = False
+    if not has_existing:
+        title = str(meta.get("title") or "").strip() or Path(filename).stem
+        runtime.save_lyrics(
+            project_id,
+            {
+                "title": title,
+                "artist": meta.get("artist") or "",
+                "album": meta.get("album") or "",
+                "offset_ms": int(meta.get("offset_ms") or 0),
+                "export_format": "lrc",
+                "lanes": lanes,
+            },
+        )
+        saved = True
+    return {
+        "saved": saved,
+        "lines": sum(len(lane["lines"]) for lane in lanes),
+        "lanes": [
+            {"kind": lane["kind"], "name": lane["name"], "lines": len(lane["lines"])}
+            for lane in lanes
+        ],
+    }
+
+
 def _register_asset(path: Path, filename: str, asset_id: str):
     """视频抽音轨 + 登记素材 + 预热频谱，直传与分片上传共用。"""
+    project_id = runtime.active_project()["id"]
+    # 内嵌字幕必须在抽音轨删除原视频之前抽取
+    collected_lyrics = None
+    if runtime.media.has_embedded_subtitle_container(filename):
+        collected_lyrics = _collect_embedded_lyrics(path)
     # 视频容器先抽音轨：data/ 只留音频，播放和解码都不用等整段画面。
     display_name = filename
     if runtime.media.is_video_name(filename):
@@ -145,12 +274,16 @@ def _register_asset(path: Path, filename: str, asset_id: str):
 
     try:
         asset = runtime.add_asset(
-            path, display_name, runtime.active_project()["id"], asset_id=asset_id
+            path, display_name, project_id, asset_id=asset_id
         )
     except Exception as exc:  # noqa: BLE001
         path.unlink(missing_ok=True)
         return runtime.json_error(f"无法读取音频：{exc}")
     _prewarm_spectrum(asset, path)
+    if collected_lyrics:
+        asset["embedded_lyrics"] = _store_embedded_lyrics(
+            collected_lyrics, filename, project_id
+        )
     return jsonify(asset), 201
 
 
