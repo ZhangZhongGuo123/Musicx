@@ -77,6 +77,7 @@ export function createAppState() {
     tool: "select",
     dropPreview: null,
     draggingAssetId: null,
+    hoverLyricWord: null,
     lyrics: {
       title: "",
       artist: "",

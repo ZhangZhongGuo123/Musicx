@@ -20,6 +20,8 @@ import {
   lyricLineEnd,
   lyricWordState,
   mergeLyricWords,
+  moveLyricWord,
+  moveLyricWordBoundary,
   newLyricLane,
   normalizeLyrics,
   normalizeLyricWords,
@@ -235,6 +237,7 @@ let edgeScrollFrame = 0;
 let sampleDrag = null;
 let lyricDrag = null;
 let lyricDurationDrag = null;
+let lyricWordDrag = null;
 let lyricMarquee = null;
 let lyricSaveTimer = null;
 let lyricsImportMode = "replace";
@@ -6038,6 +6041,37 @@ canvas.addEventListener("pointerdown", (event) => {
 
   if (hit.type === "lyric") {
     if (state.tool !== "select") return;
+    if (hit.wordTooSmall) {
+      setStatus("放大时间线后可在歌词块底部逐字拖动", "warn");
+    }
+    if (hit.word) {
+      const lane = state.lyrics.lanes[hit.lane];
+      const words = lane && Array.isArray(hit.line.words)
+        ? normalizeLyricWords(hit.line.words)
+        : [];
+      if (words.length > 1) {
+        clearSelection();
+        setLyricSelection(hit.lane, hit.index, false);
+        state.activeLyricLane = hit.lane;
+        renderTrackHeaders();
+        lyricWordDrag = {
+          lane: hit.lane,
+          index: hit.index,
+          wordIndex: hit.word.index,
+          mode: hit.word.mode,
+          startX: point.x,
+          originWords: words,
+          start: Number(hit.line.time) || 0,
+          duration: lyricLineDuration(lane, lane.lines, hit.index),
+          moved: false,
+        };
+        canvas.setPointerCapture(event.pointerId);
+        canvas.style.cursor = hit.word.mode === "boundary" ? "ew-resize" : "grabbing";
+        event.preventDefault();
+        draw();
+        return;
+      }
+    }
     if (hit.edge === "end") {
       // 拖右边缘改这句的时长：直接写入显式 duration，块长从此不再受下一句约束
       const lane = state.lyrics.lanes[hit.lane];
@@ -6351,6 +6385,36 @@ canvas.addEventListener("pointermove", (event) => {
     draw();
     return;
   }
+  if (lyricWordDrag) {
+    const point = pointOf(event);
+    const lane = state.lyrics.lanes[lyricWordDrag.lane];
+    const line = lane && lane.lines[lyricWordDrag.index];
+    if (!line) {
+      lyricWordDrag = null;
+      return;
+    }
+    const delta = (point.x - lyricWordDrag.startX) / state.pxPerSec;
+    if (Math.abs(point.x - lyricWordDrag.startX) >= 3) lyricWordDrag.moved = true;
+    if (lyricWordDrag.moved) {
+      line.words = lyricWordDrag.mode === "boundary"
+        ? moveLyricWordBoundary(lyricWordDrag.originWords, lyricWordDrag.wordIndex, delta)
+        : moveLyricWord(
+          lyricWordDrag.originWords,
+          lyricWordDrag.wordIndex,
+          delta,
+          lyricWordDrag.start,
+          lyricWordDrag.duration,
+        );
+      const word = line.words[lyricWordDrag.wordIndex] || line.words[lyricWordDrag.wordIndex - 1];
+      if (word) {
+        setStatus(
+          `逐字${lyricWordDrag.mode === "boundary" ? "分界" : "位置"}：${String(word.text || "").trim() || "·"} ${word.time.toFixed(2)}s → ${(word.time + word.duration).toFixed(2)}s`,
+        );
+      }
+      draw();
+    }
+    return;
+  }
   if (lyricDurationDrag) {
     const point = pointOf(event);
     const lane = state.lyrics.lanes[lyricDurationDrag.lane];
@@ -6517,13 +6581,23 @@ canvas.addEventListener("pointermove", (event) => {
       if (hit && hit.type === "marker") cursor = "pointer";
       if (hit && hit.type === "sample") cursor = "ns-resize";
       if (hit && hit.type === "lyric") {
-        cursor = hit.edge === "end" ? "ew-resize" : CURSOR_SELECT;
+        if (hit.word) cursor = hit.word.mode === "boundary" ? "ew-resize" : "grab";
+        else cursor = hit.edge === "end" ? "ew-resize" : CURSOR_SELECT;
       }
       if (hit && hit.type === "lyricLane") cursor = CURSOR_SELECT;
       if (hit && hit.type === "clip") {
         if (hit.envelope !== undefined) cursor = "ns-resize";
         else cursor = hit.edge || hit.fade ? "ew-resize" : CURSOR_SELECT;
       }
+      const hoverWord = hit && hit.type === "lyric" && hit.word
+        ? { lane: hit.lane, index: hit.index, word: hit.word.index }
+        : null;
+      const prevHover = state.hoverLyricWord;
+      const hoverChanged = Boolean(hoverWord) !== Boolean(prevHover)
+        || (hoverWord && prevHover && (hoverWord.lane !== prevHover.lane
+          || hoverWord.index !== prevHover.index || hoverWord.word !== prevHover.word));
+      state.hoverLyricWord = hoverWord;
+      if (hoverChanged) draw();
     }
     canvas.style.cursor = cursor;
     return;
@@ -6735,6 +6809,26 @@ async function finishDrag(event) {
     }
     renderTrackHeaders();
     draw();
+    return;
+  }
+  if (lyricWordDrag) {
+    const current = lyricWordDrag;
+    lyricWordDrag = null;
+    try {
+      canvas.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      // 指针可能已经释放
+    }
+    canvas.style.cursor = toolCursor();
+    const lane = state.lyrics.lanes[current.lane];
+    if (!current.moved || !lane || !lane.lines[current.index]) {
+      draw();
+      return;
+    }
+    if (!$("lyricsDialog").classList.contains("hidden")) renderLyricsLines();
+    draw();
+    persistLyrics();
+    setStatus("已保存逐字时间");
     return;
   }
   if (lyricDurationDrag) {
@@ -7266,6 +7360,13 @@ function trackContextItems(track, index) {
   ].filter(Boolean);
 }
 
+canvas.addEventListener("pointerleave", () => {
+  if (state.hoverLyricWord) {
+    state.hoverLyricWord = null;
+    draw();
+  }
+});
+
 canvas.addEventListener("contextmenu", (event) => {
   event.preventDefault();
   // 刚用右键拖动选过工具，这次右键菜单直接吞掉
@@ -7417,6 +7518,10 @@ canvas.addEventListener("dblclick", (event) => {
     return;
   }
   if (hit && hit.type === "lyric") {
+    if (hit.word && Array.isArray(hit.line.words) && hit.line.words.length > 1) {
+      openWordEditor(hit.lane, hit.index);
+      return;
+    }
     editLyricLine(hit.lane, hit.index);
     return;
   }

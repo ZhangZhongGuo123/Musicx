@@ -329,3 +329,44 @@ export function stampLyricWordAt(words, index, time) {
   target.time = stamped;
   return next;
 }
+
+// 时间线逐字直拖：改相邻两字的分界（整句总时长不变）
+export function moveLyricWordBoundary(words, boundaryIndex, delta) {
+  const next = cloneWords(words);
+  const prev = next[boundaryIndex - 1];
+  const curr = next[boundaryIndex];
+  if (!prev || !curr) return next;
+  const minTime = prev.time + WORD_MIN_GAP;
+  const maxTime = curr.time + Math.max(WORD_MIN_GAP, curr.duration) - WORD_MIN_GAP;
+  const boundary = round3(Math.min(
+    maxTime,
+    Math.max(minTime, prev.time + prev.duration + (Number(delta) || 0)),
+  ));
+  prev.duration = round3(Math.max(WORD_MIN_GAP, boundary - prev.time));
+  curr.duration = round3(Math.max(WORD_MIN_GAP, curr.time + curr.duration - boundary));
+  curr.time = boundary;
+  return next;
+}
+
+// 时间线逐字直拖：整字平移，前后邻字的时长自动让位（整句总时长不变）
+export function moveLyricWord(words, index, delta, lineStart = 0, lineDuration = Number.POSITIVE_INFINITY) {
+  const next = cloneWords(words);
+  const target = next[index];
+  if (!target) return next;
+  const prev = next[index - 1];
+  const following = next[index + 1];
+  const lineEnd = Number.isFinite(lineDuration) ? Number(lineStart) + lineDuration : Number.POSITIVE_INFINITY;
+  const minStart = prev ? prev.time + WORD_MIN_GAP : Number(lineStart) || 0;
+  const maxStart = following
+    ? Math.max(minStart, following.time - WORD_MIN_GAP)
+    : Math.max(minStart, lineEnd - target.duration);
+  const newStart = round3(Math.min(maxStart, Math.max(minStart, target.time + (Number(delta) || 0))));
+  if (prev) prev.duration = round3(Math.max(WORD_MIN_GAP, newStart - prev.time));
+  target.time = newStart;
+  if (following) {
+    const followingEnd = following.time + following.duration;
+    following.time = round3(newStart + target.duration);
+    following.duration = round3(Math.max(WORD_MIN_GAP, followingEnd - following.time));
+  }
+  return next;
+}

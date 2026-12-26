@@ -1130,6 +1130,25 @@ export class Timeline {
     };
   }
 
+  // 逐字分段几何：与 drawLyricsLane / hitTest 共用同一套时间映射
+  lyricWordSpans(lane, line, chip) {
+    const words = Array.isArray(line.words) ? line.words : [];
+    if (words.length < 2) return [];
+    const offset = chip.time - Number(line.time);
+    return words.map((word, index) => {
+      const start = Number(word.time) + offset;
+      const duration = Math.max(0, Number(word.duration) || 0);
+      return {
+        index,
+        word,
+        x0: this.timeToX(start),
+        x1: index + 1 < words.length
+          ? this.timeToX(Number(words[index + 1].time) + offset)
+          : this.timeToX(start + duration),
+      };
+    });
+  }
+
   lyricDuration(lane, lines, index) {
     const line = lines[index];
     if (!line) return 4;
@@ -1230,30 +1249,54 @@ export class Timeline {
         // 句子起点滚出左侧后，把文字贴到视口左边，缩放再大也认得出是哪一句
         ctx.fillText(line.text, Math.max(chip.x + 9, 9), top + LYRIC_LANE_H / 2);
         ctx.restore();
-        // 逐字歌词：句块内画字级刻度与播放进度，不把 words 拆成独立碎块
-        if (Array.isArray(line.words) && line.words.length > 1 && chip.width >= 32) {
-          const offset = chip.time - Number(line.time);
-          const barY = boxTop + boxHeight - 3;
+        // 逐字歌词：块内绘制可辨识的字级分段与边界手柄，支持直接在轨道上拖动
+        if (Array.isArray(line.words) && line.words.length > 1 && chip.width >= 24) {
+          const spans = this.lyricWordSpans(lane, line, chip);
+          const hover = state.hoverLyricWord;
+          const barTop = boxTop + boxHeight - 12;
+          const barH = 10;
           ctx.save();
           ctx.beginPath();
           ctx.rect(boxLeft + 2, boxTop + 2, Math.max(0, boxWidth - 4), boxHeight - 4);
           ctx.clip();
-          const barWidth = Math.max(0, boxRight - boxLeft - 4);
-          ctx.globalAlpha = 0.35;
-          ctx.fillStyle = colors.stroke;
-          ctx.fillRect(boxLeft + 2, barY, barWidth, 2);
-          const played = Math.max(0, Math.min(1, (state.playhead - chip.time) / Math.max(0.01, chip.duration)));
-          ctx.globalAlpha = 0.85;
-          ctx.fillStyle = colors.activeStroke;
-          ctx.fillRect(boxLeft + 2, barY, barWidth * played, 2);
-          ctx.globalAlpha = 0.55;
-          let lastTickX = -1e9;
-          for (const word of line.words) {
-            const wx = this.timeToX(Math.max(0, Number(word.time) + offset));
-            if (wx < boxLeft || wx > boxRight || wx - lastTickX < 3) continue;
-            lastTickX = wx;
-            ctx.fillRect(wx, barY - 3, 1, 5);
-          }
+          ctx.fillStyle = "rgba(0, 0, 0, 0.24)";
+          ctx.fillRect(boxLeft + 2, barTop, Math.max(0, boxRight - boxLeft - 4), barH);
+          ctx.font = `10px ${FONT_UI}`;
+          ctx.textBaseline = "middle";
+          ctx.textAlign = "center";
+          const wordOffset = chip.time - Number(line.time);
+          spans.forEach((span, wordIndex) => {
+            const left = Math.max(boxLeft, span.x0);
+            const right = Math.min(boxRight, span.x1);
+            const spanWidth = right - left;
+            if (spanWidth <= 0) return;
+            const isHover = hover && hover.lane === laneIndex
+              && hover.index === index && hover.word === span.index;
+            ctx.fillStyle = isHover
+              ? "rgba(255, 255, 255, 0.24)"
+              : wordIndex % 2 === 0 ? "rgba(255, 255, 255, 0.06)" : "rgba(255, 255, 255, 0.12)";
+            ctx.fillRect(left, barTop, spanWidth, barH);
+            const wordStart = Number(span.word.time) + wordOffset;
+            const wordDur = Math.max(0.01, Number(span.word.duration) || 0);
+            const progress = Math.max(0, Math.min(1, (state.playhead - wordStart) / wordDur));
+            if (progress > 0) {
+              ctx.globalAlpha = 0.3;
+              ctx.fillStyle = colors.activeStroke;
+              ctx.fillRect(left, barTop, spanWidth * progress, barH);
+              ctx.globalAlpha = 1;
+            }
+            const label = String(span.word.text || "").trim();
+            if (spanWidth >= 16 && label) {
+              ctx.fillStyle = isHover ? "#ffffff" : colors.activeText;
+              ctx.fillText(this.fitText(ctx, label, spanWidth - 4), left + spanWidth / 2, barTop + barH / 2);
+            }
+            if (wordIndex > 0 && span.x0 >= boxLeft && span.x0 <= boxRight) {
+              ctx.fillStyle = isHover ? "#ffffff" : colors.activeStroke;
+              ctx.globalAlpha = isHover ? 0.95 : 0.65;
+              ctx.fillRect(span.x0 - 0.75, barTop - 2, 1.5, barH + 4);
+              ctx.globalAlpha = 1;
+            }
+          });
           ctx.restore();
         }
         // 右边缘的时长抓手：块够宽且右边缘在可见范围内才画
@@ -1922,6 +1965,33 @@ export class Timeline {
         if (x >= chip.x - 1 && x <= chip.x + chip.width + 1) {
           // 右边缘 6px 拖动改时长；块太窄时不划边缘区，整块都能拖动
           const nearEnd = chip.width >= 18 && x >= chip.x + chip.width - 6;
+          // 块内底部 16px 为逐字编辑带：边界手柄改相邻两字分界，字身拖动整字时间
+          const top = this.lyricLaneTopY(laneIndex);
+          const inWordBar = !nearEnd && y >= top + LYRIC_LANE_H - 21 && y <= top + LYRIC_LANE_H - 5;
+          const hasWords = inWordBar && Array.isArray(line.words) && line.words.length > 1;
+          let word = null;
+          if (hasWords) {
+            const spans = this.lyricWordSpans(lane, line, chip);
+            let boundary = null;
+            let bestDist = 5;
+            for (let wordIndex = 1; wordIndex < spans.length; wordIndex += 1) {
+              const dist = Math.abs(x - spans[wordIndex].x0);
+              if (dist <= bestDist) {
+                bestDist = dist;
+                boundary = wordIndex;
+              }
+            }
+            if (boundary !== null) {
+              word = { index: boundary, mode: "boundary" };
+            } else {
+              for (const span of spans) {
+                if (x >= span.x0 - 1 && x <= span.x1 + 1 && span.x1 - span.x0 >= 6) {
+                  word = { index: span.index, mode: "move" };
+                  break;
+                }
+              }
+            }
+          }
           return {
             type: "lyric",
             lane: laneIndex,
@@ -1930,6 +2000,8 @@ export class Timeline {
             time,
             chip,
             edge: nearEnd ? "end" : "",
+            word,
+            wordTooSmall: hasWords && !word,
           };
         }
       }

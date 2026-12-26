@@ -2520,6 +2520,40 @@ async function main() {
         t.eq("逐字编辑后无页面异常", await evaluate(`window.__e2eErrors || []`), []);
         await click("#btnLyricsClose", 200);
         await sleep(200);
+
+        // 时间线歌词块底部逐字带：拖「君 / と」分界 +0.2s
+        // 适应窗口使视图原点归零，再在逐字带扫描「君 / と」分界手柄
+        await click("#btnFit", 250);
+        await sleep(200);
+        const dragAt = await evaluate(`(() => {
+          const c = document.getElementById("timelineCanvas");
+          const r = c.getBoundingClientRect();
+          const y = Math.round(r.top + 28 + 72 - 13);
+          let found = null;
+          for (let x = Math.round(r.left + 6); x < r.right - 20; x += 2) {
+            c.dispatchEvent(new PointerEvent("pointermove", {
+              bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse",
+              clientX: x, clientY: y, buttons: 0,
+            }));
+            if (c.style.cursor === "ew-resize") { found = { x, y }; break; }
+          }
+          return found;
+        })()`);
+        t.check("逐字带存在可拖动的分界手柄", Boolean(dragAt), fmt(dragAt));
+        if (dragAt) await dragPoint(dragAt.x, dragAt.y, 20, 0, 6);
+        await sleep(600);
+        const dragged = await evaluate(`(async () => {
+          const data = await (await fetch("/api/lyrics")).json();
+          return (data.lines || [])[0]?.words || [];
+        })()`);
+        t.check(
+          "歌词轨上拖动逐字分界生效并持久化",
+          dragged.length >= 3 && Number(dragged[0].duration) > 0.76
+            && Math.abs(Number(dragged[0].duration) + Number(dragged[1].duration) - 0.91) < 0.03,
+          fmt(dragged.slice(0, 2)),
+        );
+        t.eq("逐字直拖后无页面异常", await evaluate(`window.__e2eErrors || []`), []);
+        await sleep(200);
       },
       { needs: ["timelineCanvas", "btnLyrics"], app: true },
     );

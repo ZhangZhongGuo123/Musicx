@@ -14,6 +14,8 @@ import {
   lyricLineEnd,
   lyricWordState,
   mergeLyricWords,
+  moveLyricWord,
+  moveLyricWordBoundary,
   normalizeLyrics,
   normalizeLyricWords,
   setLyricLineDuration,
@@ -44,7 +46,7 @@ import {
   vocalModelsFromEngines,
 } from "../static/js/separation-model.js";
 import { TaskRunner } from "../static/js/task-runner.js";
-import { SPECTRUM_HEIGHT, locatorTimesOf, spectrumPreviewSize } from "../static/js/timeline.js";
+import { SPECTRUM_HEIGHT, Timeline, locatorTimesOf, spectrumPreviewSize } from "../static/js/timeline.js";
 import {
   beatsPerBarFor,
   formatBarsFor,
@@ -3160,4 +3162,100 @@ test("逐字编辑：按单字/按词重建、改字、拆分、合并、删除�
   assert.equal(stamped[1].time, 1.5);
   assert.equal(stamped[0].duration, 1.27);
   assert.equal(edited[1].time, 1.2, "原数组不被改动");
+});
+
+test("时间线逐字直拖：分界与整字平移都保持整句总时长不变", () => {
+  const words = [
+    { text: "君", time: 0.2, duration: 0.8 },
+    { text: "と", time: 1.0, duration: 0.4 },
+    { text: "夏", time: 1.4, duration: 1.0 },
+  ];
+  const boundary = moveLyricWordBoundary(words, 1, 0.3);
+  assert.equal(boundary[0].duration, 1.1);
+  assert.equal(boundary[1].time, 1.3);
+  assert.equal(boundary[1].duration, 0.1);
+  assert.equal(boundary[2].time, 1.4);
+  assert.ok(Math.abs(boundary[2].time + boundary[2].duration - 2.4) < 1e-6);
+  assert.equal(words[0].duration, 0.8, "原数组不被改动");
+
+  const clamped = moveLyricWordBoundary(words, 1, 99);
+  assert.ok(clamped[0].duration > 0 && clamped[1].duration >= 0.01);
+  assert.ok(Math.abs(clamped[2].time + clamped[2].duration - 2.4) < 1e-6);
+
+  const moved = moveLyricWord(words, 1, 0.2, 0.2, 2.2);
+  assert.equal(moved[0].duration, 1.0);
+  assert.equal(moved[1].time, 1.2);
+  assert.equal(moved[2].time, 1.6);
+  assert.equal(moved[2].duration, 0.8);
+  assert.ok(Math.abs(moved[2].time + moved[2].duration - 2.4) < 1e-6);
+
+  const left = moveLyricWord(words, 1, -0.5, 0.2, 2.2);
+  assert.equal(left[0].duration, 0.3);
+  assert.equal(left[1].time, 0.5);
+  assert.equal(left[2].time, 0.9);
+  assert.equal(left[2].duration, 1.5);
+  assert.ok(Math.abs(left[2].time + left[2].duration - 2.4) < 1e-6);
+});
+
+test("Timeline.hitTest：歌词块底部逐字带命中分界手柄与字身，上部仍为整句拖动", () => {
+  const ctx = {
+    setTransform() {}, clearRect() {}, save() {}, restore() {},
+    fillRect() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {},
+    arcTo() {}, arc() {}, stroke() {}, fill() {}, fillText() {},
+    setLineDash() {}, strokeRect() {}, drawImage() {}, clip() {}, rect() {},
+    measureText(text) { return { width: String(text).length * 6 }; },
+  };
+  const canvas = {
+    style: {}, width: 800, height: 400, clientWidth: 800, clientHeight: 400,
+    getContext() { return ctx; }, addEventListener() {},
+  };
+  const layers = {
+    wave: canvas, ruler: canvas, overlay: canvas, viewport: canvas,
+    hbar: null, hthumb: null, vbar: null, vthumb: null,
+  };
+  const line = {
+    time: 1,
+    duration: 3,
+    text: "君と夏",
+    words: [
+      { text: "君", time: 1, duration: 1 },
+      { text: "と", time: 2, duration: 1 },
+      { text: "夏", time: 3, duration: 1 },
+    ],
+  };
+  const state = {
+    pxPerSec: 100, viewOrigin: 0, tracks: [], markers: [],
+    lyrics: { lanes: [{ id: "l1", name: "原文", kind: "original", offset_ms: 0, lines: [line] }] },
+    viewDuration: 100, collapsedTracks: new Set(), selectedIds: new Set(), selectedLyrics: new Set(),
+    playhead: 0, activeLyricLane: 0,
+  };
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    ResizeObserver: globalThis.ResizeObserver,
+    requestAnimationFrame: globalThis.requestAnimationFrame,
+  };
+  let timeline;
+  try {
+    globalThis.window = { devicePixelRatio: 1 };
+    globalThis.document = { getElementById() { return null; } };
+    globalThis.ResizeObserver = class { observe() {} disconnect() {} };
+    globalThis.requestAnimationFrame = () => 1;
+    timeline = new Timeline(layers, state);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+  // pxPerSec=100：line 起于 x=100，字分界在 x=200 / x=300；歌词轨 y=28..100，底部逐字带 y≈79..95
+  const boundary = timeline.hitTest(200, 85);
+  assert.equal(boundary.type, "lyric");
+  assert.deepEqual(boundary.word, { index: 1, mode: "boundary" });
+  const body = timeline.hitTest(250, 85);
+  assert.deepEqual(body.word, { index: 1, mode: "move" });
+  const upper = timeline.hitTest(200, 50);
+  assert.equal(upper.word, null, "上半部分保持整句拖动");
+  const rightEdge = timeline.hitTest(400, 85);
+  assert.equal(rightEdge.edge, "end", "右边缘仍为整句时长手柄");
 });
