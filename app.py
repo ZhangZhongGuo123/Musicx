@@ -142,6 +142,7 @@ from musicx.lyrics.lyrics import (
     lyric_export_text,
     parse_lyric_lines,
     parse_lyric_lanes,
+    parse_lyrics_import,
     parse_lyrics_text,
     split_lyric_lanes,
     _lyrics_filename,

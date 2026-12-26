@@ -4081,6 +4081,51 @@ a.sep-link {
   word-break: break-word;
 }
 
+.lp-combo-line {
+  display: block;
+  line-height: 1.4;
+  white-space: pre-wrap;
+}
+
+.lp-combo-line[data-kind="original"] {
+  font-size: 1em;
+}
+
+.lp-combo-line[data-kind="transliteration"] {
+  font-size: 0.72em;
+  font-weight: 400;
+  opacity: 0.74;
+  margin-top: 2px;
+}
+
+.lp-combo-line[data-kind="translation"] {
+  font-size: 0.8em;
+  font-weight: 500;
+  opacity: 0.88;
+  margin-top: 2px;
+}
+
+.lp-word {
+  color: inherit;
+  opacity: 0.48;
+  transition: color 0.08s linear, opacity 0.08s linear;
+}
+
+.lp-word.sung {
+  opacity: 1;
+}
+
+.lp-word.active {
+  opacity: 1;
+  color: var(--accent, var(--lp-current-color, var(--text)));
+  font-weight: 700;
+  text-shadow: 0 0 10px rgba(56, 189, 248, 0.45);
+}
+
+html[data-motion="reduce"] .lp-word {
+  transition: none;
+}
+
 .lyrics-preview-next {
   display: var(--lp-next-display, block);
   min-height: 1.2em;
@@ -4104,6 +4149,7 @@ a.sep-link {
 .lyric-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   padding: 3px 2px;
   border-bottom: 1px solid var(--border-soft);
@@ -4111,6 +4157,121 @@ a.sep-link {
 
 .lyric-row.active {
   background: rgba(251, 191, 36, 0.08);
+}
+
+.lyric-words {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 2px 0 4px 58px;
+}
+
+.lyric-word-chip {
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--panel-3);
+  color: var(--muted);
+  font-size: 11px;
+  white-space: pre;
+  cursor: help;
+}
+
+.lyric-words-btn {
+  flex: none;
+  width: auto;
+  height: 22px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.modal-panel.word-editor-panel {
+  width: 680px;
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 28px);
+  display: flex;
+  flex-direction: column;
+}
+
+.word-editor-panel .modal-head {
+  flex: none;
+  cursor: move;
+}
+
+.word-editor-panel .modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+.word-editor-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.word-editor-toolbar .hint {
+  margin-left: auto;
+}
+
+.word-editor-columns,
+.word-editor-row {
+  display: grid;
+  grid-template-columns: 34px minmax(90px, 1.4fr) 92px 92px 148px;
+  align-items: center;
+  gap: 6px;
+}
+
+.word-editor-columns {
+  padding: 4px 4px 6px;
+  color: var(--muted);
+  font-size: 11px;
+  border-bottom: 1px solid var(--border);
+}
+
+.word-editor-row {
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.word-editor-row input[type="text"],
+.word-editor-row input[type="number"] {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 5px;
+  font-size: 12px;
+}
+
+.word-editor-ops {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.word-editor-ops button {
+  flex: 1 1 auto;
+  padding: 2px 4px;
+  font-size: 11px;
+}
+
+.word-editor-foot {
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.word-editor-foot .hint {
+  flex: 1 1 260px;
+}
+
+.word-editor-foot-btns {
+  display: flex;
+  gap: 6px;
+  flex: none;
 }
 
 .lyric-seek,

@@ -421,3 +421,62 @@ test("bug 3（新一轮）：低缩放跟随每帧推进时，同一内容列的
     }
   }
 });
+
+test("逐字歌词：全档缩放重绘不抛异常、不产生 NaN 坐标", () => {
+  const strict = (method) => (...args) => {
+    for (const value of args) {
+      if (typeof value === "number" && !Number.isFinite(value)) {
+        throw new Error(`${method} got non-finite argument: ${args.join(",")}`);
+      }
+    }
+  };
+  const ctx = {
+    setTransform() {}, clearRect() {}, save() {}, restore() {},
+    fillRect: strict("fillRect"), beginPath() {}, closePath() {},
+    moveTo() {}, lineTo() {}, arcTo() {}, arc() {}, stroke() {}, fill() {},
+    fillText: strict("fillText"), setLineDash() {}, strokeRect() {},
+    drawImage() {}, clip() {}, rect() {},
+    measureText(text) { return { width: String(text).length * 6 }; },
+  };
+  const canvas = {
+    style: {}, width: 1600, height: 600, clientWidth: 1600, clientHeight: 600,
+    getContext() { return ctx; }, addEventListener() {},
+  };
+  const lanes = [{
+    id: "l1", name: "原文", kind: "original", offset_ms: 0,
+    lines: [{
+      time: 0.23,
+      duration: 3.94,
+      text: "君と夏の終わり",
+      words: [
+        { text: "君", time: 0.23, duration: 0.74 },
+        { text: "と", time: 0.97, duration: 0.17 },
+        { text: "夏", time: 1.15, duration: 0.8 },
+      ],
+    }],
+  }];
+  const state = {
+    pxPerSec: 60, viewOrigin: 0, tracks: [], markers: [],
+    lyrics: { lanes, offset_ms: 0 }, viewDuration: 300,
+    collapsedTracks: new Set(), selectedIds: new Set(), selectedLyrics: new Set(),
+    playhead: 1.5, activeLyricLane: 0,
+  };
+  const layers = {
+    wave: canvas, ruler: canvas, overlay: canvas, viewport: canvas,
+    hbar: null, hthumb: null, vbar: null, vthumb: null,
+  };
+  let timeline;
+  withGlobals({
+    window: { devicePixelRatio: 2 },
+    document: { getElementById() { return null; } },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    requestAnimationFrame: () => 1,
+  }, () => {
+    timeline = new Timeline(layers, state);
+  });
+
+  for (const zoom of [1, 2, 10, 60, 240, 1000, 10000, 100000, 1000000, 2000000]) {
+    timeline.zoomTo(zoom, 1.5, 800);
+    timeline.drawLyricsLane(ctx);
+  }
+});

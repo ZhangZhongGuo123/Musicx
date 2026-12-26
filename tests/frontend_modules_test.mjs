@@ -7,13 +7,24 @@ import { createAppState } from "../static/js/app-state.js";
 import { renderAssetPanel } from "../static/js/asset-panel.js";
 import { eqBandStages, trackEqBands } from "../static/js/audio-spec.js";
 import {
+  buildWordsFromText,
+  deleteLyricWord,
   fillLyricDurations,
   lyricLineDuration,
   lyricLineEnd,
+  lyricWordState,
+  mergeLyricWords,
   normalizeLyrics,
+  normalizeLyricWords,
   setLyricLineDuration,
   setLyricLineEnd,
+  shiftLyricWords,
   sortLaneLines,
+  splitLyricWord,
+  stampLyricWordAt,
+  syncLineWords,
+  tokenizeLyricText,
+  updateLyricWord,
 } from "../static/js/lyrics-model.js";
 import { mixerStripHtml, mixerTracksFor } from "../static/js/mixer-panel.js";
 import { ProjectContext } from "../static/js/project-context.js";
@@ -3089,4 +3100,64 @@ test("spectrumPreviewSize：与后端 musicx/features/spectra.py 使用同一套
   for (const value of [null, undefined, "", "abc", -5]) {
     assert.deepEqual(spectrumPreviewSize(value), { width: 1024, height: 512 }, `value=${value}`);
   }
+});
+
+test("逐字歌词：normalizeLyricWords 与 lyricWordState 驱动卡拉 OK 高亮", () => {
+  const words = normalizeLyricWords([
+    { text: "君", time: 0.23, duration: 0.74 },
+    { text: "と", time: 0.97, duration: 0.17 },
+    { text: " ", time: 1.14, duration: 0.01 },
+    { text: "夏", time: 1.15, duration: 0.8 },
+    { text: "bad", time: "oops", duration: 0.1 },
+  ]);
+  assert.equal(words.length, 3);
+  assert.deepEqual(words.map((w) => w.text), ["君", "と", "夏"]);
+  const line = { time: 0.23, text: "君と夏", words };
+  assert.deepEqual(normalizeLyrics({ lanes: [{ kind: "original", lines: [line] }] }).lanes[0].lines[0].words, words);
+  assert.equal(lyricWordState(line, 0.1).active, -1);
+  assert.equal(lyricWordState(line, 0.23).active, 0);
+  assert.equal(lyricWordState(line, 1.0).active, 1);
+  assert.equal(lyricWordState(line, 2.0).active, 2);
+  assert.equal(lyricWordState({ time: 0.23, text: "普通句" }, 1.0), null);
+});
+
+test("逐字编辑：按单字/按词重建、改字、拆分、合并、删除、平移、播放头打点", () => {
+  assert.deepEqual(tokenizeLyricText("君と 夏"), ["君", "と ", "夏"]);
+  assert.deepEqual(tokenizeLyricText("ki mi to na tsu", "word"), ["ki ", "mi ", "to ", "na ", "tsu"]);
+  const built = buildWordsFromText("君と夏", 0.23, 3.94, "char");
+  assert.equal(built.length, 3);
+  assert.equal(built[0].time, 0.23);
+  assert.equal(built[0].duration, 1.313);
+  assert.ok(Math.abs(built.reduce((sum, w) => sum + w.duration, 0) - 3.94) < 0.002);
+
+  const line = { time: 0.23, text: "君と夏", duration: 3.94 };
+  syncLineWords(line, built);
+  assert.equal(line.words.length, 3);
+  assert.equal(line.text, "君と夏");
+
+  const edited = updateLyricWord(built, 1, { text: "と！", time: 1.2, duration: 0.6 });
+  assert.equal(edited[1].text, "と！");
+  assert.equal(edited[1].time, 1.2);
+  assert.equal(edited[0].duration, 0.97);
+  assert.equal(built[1].text, "と", "原数组不被改动");
+
+  const split = splitLyricWord(edited, 1, 0.5);
+  assert.equal(split.length, 4);
+  assert.equal(split[1].text, "と");
+  assert.equal(split[2].text, "！");
+  assert.equal(split[2].time, split[1].time + split[1].duration);
+  const merged = mergeLyricWords(split, 1);
+  assert.equal(merged.length, 3);
+  assert.equal(merged[1].text, "と！");
+  assert.equal(merged[1].duration, edited[1].duration);
+
+  const removed = deleteLyricWord(edited, 1);
+  assert.equal(removed.length, 2);
+  assert.ok(Math.abs(removed[0].duration - (edited[0].duration + edited[1].duration)) < 0.002);
+  const shifted = shiftLyricWords(edited, 0.05);
+  assert.equal(shifted[0].time, 0.28);
+  const stamped = stampLyricWordAt(edited, 1, 1.5);
+  assert.equal(stamped[1].time, 1.5);
+  assert.equal(stamped[0].duration, 1.27);
+  assert.equal(edited[1].time, 1.2, "原数组不被改动");
 });

@@ -124,7 +124,7 @@ def api_import_lyrics():
             "请导出成 LRC 或 SRT 后再导入。"
         )
     text = runtime.decode_lyric_bytes(raw)
-    parsed = runtime.parse_lyrics_text(text)
+    parsed = runtime.parse_lyrics_import(text)
     extension = Path(upload.filename).suffix.lower().lstrip(".")
     detected = runtime.detect_lyric_format(text)
     if detected in ("lrc", "srt"):
@@ -144,7 +144,7 @@ def api_import_lyrics():
                 title = parts[0]
             if not artist:
                 artist = parts[1]
-    lanes = runtime.split_lyric_lanes(parsed["lines"])
+    lanes = parsed["lanes"]
     saved = runtime.save_lyrics(project["id"], {
         "title": title or project["name"],
         "artist": artist,

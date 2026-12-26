@@ -1147,6 +1147,7 @@ export class Timeline {
   }
 
   drawLyricsLane(ctx) {
+    const state = this.state;
     const width = this.width;
     const height = this.height;
     const lanes = this.lyricLanes();
@@ -1229,6 +1230,32 @@ export class Timeline {
         // 句子起点滚出左侧后，把文字贴到视口左边，缩放再大也认得出是哪一句
         ctx.fillText(line.text, Math.max(chip.x + 9, 9), top + LYRIC_LANE_H / 2);
         ctx.restore();
+        // 逐字歌词：句块内画字级刻度与播放进度，不把 words 拆成独立碎块
+        if (Array.isArray(line.words) && line.words.length > 1 && chip.width >= 32) {
+          const offset = chip.time - Number(line.time);
+          const barY = boxTop + boxHeight - 3;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(boxLeft + 2, boxTop + 2, Math.max(0, boxWidth - 4), boxHeight - 4);
+          ctx.clip();
+          const barWidth = Math.max(0, boxRight - boxLeft - 4);
+          ctx.globalAlpha = 0.35;
+          ctx.fillStyle = colors.stroke;
+          ctx.fillRect(boxLeft + 2, barY, barWidth, 2);
+          const played = Math.max(0, Math.min(1, (state.playhead - chip.time) / Math.max(0.01, chip.duration)));
+          ctx.globalAlpha = 0.85;
+          ctx.fillStyle = colors.activeStroke;
+          ctx.fillRect(boxLeft + 2, barY, barWidth * played, 2);
+          ctx.globalAlpha = 0.55;
+          let lastTickX = -1e9;
+          for (const word of line.words) {
+            const wx = this.timeToX(Math.max(0, Number(word.time) + offset));
+            if (wx < boxLeft || wx > boxRight || wx - lastTickX < 3) continue;
+            lastTickX = wx;
+            ctx.fillRect(wx, barY - 3, 1, 5);
+          }
+          ctx.restore();
+        }
         // 右边缘的时长抓手：块够宽且右边缘在可见范围内才画
         if (chip.width >= 26 && chipRight >= 0 && chipRight <= width + 320) {
           ctx.fillStyle = selected ? colors.activeStroke : colors.stroke;

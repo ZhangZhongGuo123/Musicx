@@ -288,7 +288,7 @@
         <div class="lyrics-actions">
           <button id="btnLyricsImport" class="mini">导入歌词文件</button>
           <button id="btnLyricsImportLane" class="mini">导入为新歌词轨</button>
-          <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc,.yrc" hidden>
+          <input id="lyricsFileInput" type="file" accept=".lrc,.srt,.txt,.krc,.qrc,.yrc,.ass,.ssa,.vtt" hidden>
           <button id="btnLyricsAdd" class="mini"><i class="ui-icon icon-pencil"></i>在播放头添加一句</button>
           <button id="btnLyricsAddLane" class="mini">＋ 歌词轨</button>
           <button id="btnLyricsFillDurations" class="mini" title="把当前歌词轨每句的时长补成「到下一句开始为止」，最后一句补 4 秒；已有手写时长的句子不动">补齐时长</button>
@@ -309,9 +309,38 @@
         </div>
         <div id="lyricsLines" class="lyrics-lines"></div>
         <div class="lyrics-footer">
-          <span class="hint">支持导入 LRC / SRT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」两条歌词轨。时间线里的歌词块可直接拖动，拖右边缘改时长，方向键微调，Alt+↑/↓ 换轨。时长留空表示「持续到下一句」。AI 识别歌词在右侧「AI 处理 → 歌词识别」。</span>
+          <span class="hint">支持导入 LRC / SRT / ASS / SSA / VTT / KRC / QRC / TXT；双行歌词会自动拆成「原文 / 翻译」多条歌词轨，ASS 按 Style 保留原文 / 音译 / 翻译与逐字时间。时间线里的歌词块可直接拖动，拖右边缘改时长，方向键微调，Alt+↑/↓ 换轨。时长留空表示「持续到下一句」。AI 识别歌词在右侧「AI 处理 → 歌词识别」。</span>
           <button id="btnLyricsSave" class="primary">保存歌词</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="wordEditorDialog" class="modal hidden">
+    <div class="modal-panel word-editor-panel">
+      <div class="modal-head">
+        <span id="wordEditorTitle">逐字编辑</span>
+        <button id="btnWordEditorClose" class="icon-btn" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="word-editor-toolbar">
+          <button id="btnWordsByChar" class="mini" title="按单个字符重新生成逐字时间（日文/中文）">按单字重建</button>
+          <button id="btnWordsByWord" class="mini" title="按空格/拉丁词重新生成逐字时间（罗马音/英文）">按词重建</button>
+          <button id="btnWordsShiftBack" class="mini" title="所有字的时间整体前移 0.05 秒">◀ 0.05s</button>
+          <button id="btnWordsShiftForward" class="mini" title="所有字的时间整体后移 0.05 秒">0.05s ▶</button>
+          <span id="wordEditorSummary" class="hint"></span>
+        </div>
+        <div class="word-editor-columns">
+          <span>#</span><span>字/词</span><span>开始</span><span>时长</span><span>操作</span>
+        </div>
+        <div id="wordEditorList" class="word-editor-list"></div>
+      </div>
+      <div class="modal-foot word-editor-foot">
+        <span class="hint">⏱ 把该字的开始时间设为播放头；「拆」按播放头位置切成两段；「合」与下一字合并。改完点「应用并保存」同步回歌词轨与预览。</span>
+        <span class="word-editor-foot-btns">
+          <button id="btnWordEditorCancel" class="mini">取消</button>
+          <button id="btnWordEditorApply" class="primary">应用并保存</button>
+        </span>
       </div>
     </div>
   </div>
@@ -691,6 +720,7 @@
               <span class="lp-control-label">预览歌词轨</span>
               <select id="lpLaneKind" class="lp-select" aria-label="预览歌词轨">
                 <option value="active">跟随当前歌词轨</option>
+                <option value="combo">多轨组合（原文 + 音译 + 翻译）</option>
                 <option value="original">原文</option>
                 <option value="translation">翻译</option>
                 <option value="transliteration">音译</option>

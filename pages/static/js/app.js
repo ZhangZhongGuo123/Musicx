@@ -11,16 +11,26 @@ import {
 import { renderAssetPanel } from "./asset-panel.js";
 import { AUDIO_SPEC, applyAudioSpec } from "./audio-spec.js";
 import {
+  buildWordsFromText,
+  deleteLyricWord,
   fillLyricDurations,
   LYRIC_LANE_KIND_NAMES,
   LYRIC_MIN_DURATION,
   lyricLineDuration,
   lyricLineEnd,
+  lyricWordState,
+  mergeLyricWords,
   newLyricLane,
   normalizeLyrics,
+  normalizeLyricWords,
   setLyricLineDuration,
   setLyricLineEnd,
+  shiftLyricWords,
   sortLaneLines,
+  splitLyricWord,
+  stampLyricWordAt,
+  syncLineWords,
+  updateLyricWord,
 } from "./lyrics-model.js";
 import { createMixerController, loadMasterVolume } from "./mixer-panel.js";
 import { Player, clampRate } from "./player.js";
@@ -7522,7 +7532,7 @@ window.addEventListener("drop", (event) => {
   }
 });
 
-const LYRIC_EXTENSIONS = new Set(["lrc", "srt", "txt", "krc", "qrc", "yrc"]);
+const LYRIC_EXTENSIONS = new Set(["lrc", "srt", "txt", "krc", "qrc", "yrc", "ass", "ssa", "vtt"]);
 
 function isLyricFile(file) {
   const extension = String(file.name || "").split(".").pop().toLowerCase();
@@ -8138,6 +8148,13 @@ $("btnLyricsWindow").addEventListener("click", () => {
   setLyricsPreviewVisible(box.classList.contains("hidden"));
 });
 $("btnLyricsDownload").addEventListener("click", downloadLyricsFile);
+$("btnWordEditorClose").addEventListener("click", closeWordEditor);
+$("btnWordEditorCancel").addEventListener("click", closeWordEditor);
+$("btnWordEditorApply").addEventListener("click", applyWordEditor);
+$("btnWordsByChar").addEventListener("click", () => rebuildWordEditorWords("char"));
+$("btnWordsByWord").addEventListener("click", () => rebuildWordEditorWords("word"));
+$("btnWordsShiftBack").addEventListener("click", () => wordEditor && mutateWordEditor(shiftLyricWords(wordEditor.words, -0.05)));
+$("btnWordsShiftForward").addEventListener("click", () => wordEditor && mutateWordEditor(shiftLyricWords(wordEditor.words, 0.05)));
 $("lyricsFormat").addEventListener("change", () => {
   state.lyrics.export_format = $("lyricsFormat").value;
   persistLyrics();
@@ -8661,6 +8678,13 @@ function renderLyricsLines() {
     const end = lyricLineEnd(lane, lines, index);
     const duration = lyricLineDuration(lane, lines, index);
     const manual = Number(line.duration) > 0 || Number(line.end) > 0;
+    const wordDetail = selected && Array.isArray(line.words) && line.words.length
+      ? `<div class="lyric-words">${line.words.map((word) => {
+        const wordStart = Number(word.time) || 0;
+        const wordEnd = wordStart + (Number(word.duration) || 0);
+        return `<span class="lyric-word-chip" title="${wordStart.toFixed(2)}s → ${wordEnd.toFixed(2)}s（点击逐字编辑）">${escapeHtml(String(word.text || "").trim() || "·")}</span>`;
+      }).join("")}</div>`
+      : "";
     return `
     <div class="lyric-row ${selected ? "active" : ""}">
       <button class="lyric-seek" data-lyric-seek="${index}" title="跳到这句">▶</button>
@@ -8670,6 +8694,8 @@ function renderLyricsLines() {
       <input class="lyric-end" type="number" min="0" step="0.01" value="${end === null ? "" : end.toFixed(2)}" data-lyric-end="${index}" title="结束时间（秒）">
       <input class="lyric-text" type="text" maxlength="500" value="${escapeHtml(line.text)}" data-lyric-text="${index}">
       <button class="lyric-del" data-lyric-del="${index}" title="删除这句">×</button>
+      <button class="lyric-words-btn" data-lyric-words="${index}" title="逐字编辑：修改每个字的文本与开始时间">逐字</button>
+      ${wordDetail}
     </div>
   `;
   }).join("");
@@ -8680,6 +8706,16 @@ function renderLyricsLines() {
       if (target) target.text = input.value;
       draw();
       scheduleLyricSave();
+    });
+  });
+  box.querySelectorAll("[data-lyric-words]").forEach((button) => {
+    button.addEventListener("click", () => openWordEditor(state.activeLyricLane, Number(button.dataset.lyricWords)));
+  });
+  box.querySelectorAll(".lyric-words").forEach((row) => {
+    row.addEventListener("click", () => {
+      const selectedRow = row.closest(".lyric-row");
+      const button = selectedRow && selectedRow.querySelector("[data-lyric-words]");
+      if (button) openWordEditor(state.activeLyricLane, Number(button.dataset.lyricWords));
     });
   });
   box.querySelectorAll("[data-lyric-time]").forEach((input) => {
@@ -8887,6 +8923,155 @@ async function downloadLyricsFile() {
   } catch (error) {
     setStatus(`导出歌词失败：${error.message}`, "error");
   }
+}
+
+// ---------------------------------------------------------------------------
+// 逐字编辑器：句子内每个字/词的文本、开始时间与时长都可单独修改
+// ---------------------------------------------------------------------------
+
+let wordEditor = null;
+
+function wordEditorLane() {
+  return wordEditor ? (state.lyrics.lanes || [])[wordEditor.laneIndex] : null;
+}
+
+function wordEditorLine() {
+  const lane = wordEditorLane();
+  return lane && lane.lines[wordEditor.lineIndex];
+}
+
+function openWordEditor(laneIndex, lineIndex) {
+  const lane = (state.lyrics.lanes || [])[laneIndex];
+  const line = lane && lane.lines[lineIndex];
+  if (!line) return;
+  const lineStart = Number(line.time) || 0;
+  const lineDuration = lyricLineDuration(lane, lane.lines, lineIndex);
+  const words = Array.isArray(line.words) && line.words.length
+    ? normalizeLyricWords(line.words)
+    : buildWordsFromText(line.text, lineStart, lineDuration, "char");
+  wordEditor = {
+    laneIndex,
+    lineIndex,
+    words,
+    lineStart,
+    lineDuration,
+    sourceText: String(line.text || ""),
+  };
+  $("wordEditorTitle").textContent = `逐字编辑 · ${lane.name || "歌词轨"} · 第 ${lineIndex + 1} 句`;
+  $("wordEditorDialog").classList.remove("hidden");
+  renderWordEditor();
+}
+
+function closeWordEditor() {
+  $("wordEditorDialog").classList.add("hidden");
+  wordEditor = null;
+}
+
+function mutateWordEditor(nextWords) {
+  if (!wordEditor) return;
+  wordEditor.words = nextWords;
+  renderWordEditor();
+}
+
+function rebuildWordEditorWords(mode) {
+  if (!wordEditor) return;
+  const line = wordEditorLine();
+  const text = line ? String(line.text || "") : wordEditor.sourceText;
+  if (!text.trim()) {
+    setStatus("这句歌词还没有文本，请先填写歌词", "warn");
+    return;
+  }
+  wordEditor.sourceText = text;
+  mutateWordEditor(buildWordsFromText(text, wordEditor.lineStart, wordEditor.lineDuration, mode));
+}
+
+function renderWordEditor() {
+  if (!wordEditor) return;
+  const { words } = wordEditor;
+  const lane = wordEditorLane();
+  const playheadRaw = state.playhead - lyricLineOffset(lane);
+  $("wordEditorSummary").textContent = `${words.length} 个字 · 播放头 ${playheadRaw.toFixed(2)}s`;
+  const list = $("wordEditorList");
+  if (!words.length) {
+    list.innerHTML = '<div class="empty">这句还没有逐字数据，先填写歌词文本再点「按单字重建」。</div>';
+    return;
+  }
+  list.innerHTML = words.map((word, index) => `
+    <div class="word-editor-row" data-word-index="${index}">
+      <span>${index + 1}</span>
+      <input type="text" maxlength="40" value="${escapeHtml(String(word.text || ""))}" data-word-text="${index}" title="字/词文本">
+      <input type="number" min="0" step="0.01" value="${(Number(word.time) || 0).toFixed(2)}" data-word-time="${index}" title="开始时间（秒）">
+      <input type="number" min="0.01" step="0.01" value="${Math.max(0.01, Number(word.duration) || 0).toFixed(2)}" data-word-duration="${index}" title="持续时长（秒）">
+      <span class="word-editor-ops">
+        <button class="mini" data-word-stamp="${index}" title="把开始时间设为播放头">⏱</button>
+        <button class="mini" data-word-split="${index}" title="按播放头位置拆成两段">拆</button>
+        <button class="mini" data-word-merge="${index}" title="与下一字合并" ${index + 1 >= words.length ? "disabled" : ""}>合</button>
+        <button class="mini" data-word-delete="${index}" title="删除这个字">×</button>
+      </span>
+    </div>
+  `).join("");
+
+  list.querySelectorAll("[data-word-text]").forEach((input) => {
+    input.addEventListener("input", () => {
+      if (!wordEditor) return;
+      const index = Number(input.dataset.wordText);
+      if (!wordEditor.words[index]) return;
+      wordEditor.words[index].text = input.value;
+    });
+  });
+  list.querySelectorAll("[data-word-time]").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (!wordEditor) return;
+      mutateWordEditor(updateLyricWord(wordEditor.words, Number(input.dataset.wordTime), { time: Number(input.value) }));
+    });
+  });
+  list.querySelectorAll("[data-word-duration]").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (!wordEditor) return;
+      mutateWordEditor(updateLyricWord(wordEditor.words, Number(input.dataset.wordDuration), { duration: Number(input.value) }));
+    });
+  });
+  list.querySelectorAll("[data-word-stamp]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (!wordEditor) return;
+      mutateWordEditor(stampLyricWordAt(wordEditor.words, Number(button.dataset.wordStamp), state.playhead - lyricLineOffset(wordEditorLane())));
+    });
+  });
+  list.querySelectorAll("[data-word-split]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (!wordEditor) return;
+      const index = Number(button.dataset.wordSplit);
+      const word = wordEditor.words[index];
+      if (!word) return;
+      const ratio = ((state.playhead - lyricLineOffset(wordEditorLane())) - Number(word.time))
+        / Math.max(0.01, Number(word.duration) || 0);
+      mutateWordEditor(splitLyricWord(wordEditor.words, index, ratio));
+    });
+  });
+  list.querySelectorAll("[data-word-merge]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (wordEditor) mutateWordEditor(mergeLyricWords(wordEditor.words, Number(button.dataset.wordMerge)));
+    });
+  });
+  list.querySelectorAll("[data-word-delete]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (wordEditor) mutateWordEditor(deleteLyricWord(wordEditor.words, Number(button.dataset.wordDelete)));
+    });
+  });
+}
+
+async function applyWordEditor() {
+  if (!wordEditor) return;
+  const line = wordEditorLine();
+  const index = wordEditor.lineIndex;
+  if (line) syncLineWords(line, wordEditor.words);
+  const textInput = document.querySelector(`[data-lyric-text="${index}"]`);
+  if (textInput && line) textInput.value = line.text;
+  closeWordEditor();
+  await persistLyrics();
+  renderLyricsLines();
+  draw();
+  setStatus(`已保存逐字数据：${line && Array.isArray(line.words) ? line.words.length : 0} 个字`, "ok");
 }
 
 // 歌词文本直接进入歌词面板里的输入框编辑，不再弹出浏览器 prompt
@@ -9101,9 +9286,13 @@ async function renameLyricLane(index) {
 // ---------------------------------------------------------------------------
 
 const LYRICS_PREVIEW_KEY = "musicx.lyricsPreview";
-const LYRICS_PREVIEW_LANE_KINDS = ["active", "original", "translation", "transliteration", "custom"];
+const LYRICS_PREVIEW_LANE_KINDS = [
+  "active", "combo", "original", "translation", "transliteration", "custom",
+];
+const LYRICS_COMBO_KINDS = ["original", "transliteration", "translation"];
 let lyricsPreviewDrag = null;
-let lyricsPreviewRendered = { title: null, current: null, next: null };
+let lyricsPreviewRendered = { title: null, currentKey: null, next: null };
+let lyricsPreviewWordNodes = [];
 let lyricsPreviewLaneKind = "active";
 
 function lyricLineTime(lane, line) {
@@ -9116,11 +9305,23 @@ function lyricsPreviewLane() {
   const lanes = (state.lyrics && state.lyrics.lanes) || [];
   if (!lanes.length) return null;
   // “预览歌词轨”：active 跟随当前激活轨；否则找第一条对应类型，没有就回退当前轨
-  if (lyricsPreviewLaneKind && lyricsPreviewLaneKind !== "active") {
+  if (lyricsPreviewLaneKind && lyricsPreviewLaneKind !== "active" && lyricsPreviewLaneKind !== "combo") {
     const matched = lanes.find((lane) => lane && lane.kind === lyricsPreviewLaneKind);
     if (matched) return matched;
   }
   return lanes[clamp(state.activeLyricLane, 0, lanes.length - 1)] || lanes[0];
+}
+
+function lyricLineAtTime(lane, now) {
+  const lines = lane && Array.isArray(lane.lines)
+    ? lane.lines.filter((line) => Number.isFinite(Number(line.time)))
+    : [];
+  let index = -1;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lyricLineTime(lane, lines[i]) <= now + 0.03) index = i;
+    else break;
+  }
+  return { lines, index, current: index >= 0 ? lines[index] : null, next: lines[index + 1] || null };
 }
 
 function setLyricsPreviewText(element, text) {
@@ -9132,6 +9333,43 @@ function setLyricsPreviewText(element, text) {
   element.classList.add("lp-swap");
 }
 
+function buildPreviewLineElement(line, kind, now) {
+  const row = document.createElement("div");
+  row.className = "lp-combo-line";
+  row.dataset.kind = kind || "custom";
+  const state = lyricWordState(line, now);
+  if (state && state.words.length) {
+    const joined = state.words.map((word) => word.text).join("").replace(/\s+/g, "");
+    const plain = String(line.text || "").replace(/\s+/g, "");
+    if (joined === plain) {
+      const spans = state.words.map((word) => {
+        const span = document.createElement("span");
+        span.className = "lp-word";
+        span.textContent = word.text;
+        row.appendChild(span);
+        return span;
+      });
+      return { row, spans, state };
+    }
+  }
+  row.textContent = String(line.text || "").trim() || "♪";
+  return { row, spans: null, state: null };
+}
+
+function applyPreviewWordHighlight(spans, state, now) {
+  if (!spans || !state) return;
+  let active = -1;
+  for (let i = 0; i < state.words.length; i += 1) {
+    const word = state.words[i];
+    if (Number(word.time) <= now + 0.02) active = i;
+    else break;
+  }
+  for (let i = 0; i < spans.length; i += 1) {
+    const className = i === active ? "lp-word active" : i < active ? "lp-word sung" : "lp-word";
+    if (spans[i].className !== className) spans[i].className = className;
+  }
+}
+
 function updateLyricsPreview() {
   const box = $("lyricsPreview");
   if (!box || box.classList.contains("hidden")) return;
@@ -9139,34 +9377,65 @@ function updateLyricsPreview() {
   const currentEl = $("lyricsPreviewCurrent");
   const nextEl = $("lyricsPreviewNext");
   if (!currentEl || !nextEl) return;
-  const lane = lyricsPreviewLane();
+  const lanes = (state.lyrics && state.lyrics.lanes) || [];
   const projectName = state.project && state.project.name ? String(state.project.name).trim() : "";
-  const title = `歌词预览${projectName ? ` · ${projectName}` : ""}${lane && lane.name ? ` · ${lane.name}` : ""}`;
+  const now = Math.max(0, state.playhead);
+  const combo = lyricsPreviewLaneKind === "combo";
+  const activeLane = lanes[clamp(state.activeLyricLane || 0, 0, Math.max(0, lanes.length - 1))] || lanes[0];
+  const titleLane = combo ? null : lyricsPreviewLane();
+  const title = combo
+    ? `歌词预览${projectName ? ` · ${projectName}` : ""} · 多轨组合`
+    : `歌词预览${projectName ? ` · ${projectName}` : ""}${titleLane && titleLane.name ? ` · ${titleLane.name}` : ""}`;
   if (title !== lyricsPreviewRendered.title) {
     if (titleEl) titleEl.textContent = title;
     lyricsPreviewRendered.title = title;
   }
-  const lines = lane && Array.isArray(lane.lines)
-    ? lane.lines.filter((line) => Number.isFinite(Number(line.time)))
-    : [];
-  let current = null;
-  let next = null;
-  if (lines.length) {
-    const now = Math.max(0, state.playhead);
-    let index = -1;
-    for (let i = 0; i < lines.length; i += 1) {
-      if (lyricLineTime(lane, lines[i]) <= now + 0.03) index = i;
-      else break;
+
+  let rows = [];
+  let nextText = "";
+  if (combo) {
+    const preferred = LYRICS_COMBO_KINDS
+      .map((kind) => lanes.find((lane) => lane && lane.kind === kind && (lane.lines || []).length))
+      .filter(Boolean);
+    const chosen = preferred.length ? preferred : (activeLane ? [activeLane] : []);
+    rows = chosen.map((lane) => ({ lane, found: lyricLineAtTime(lane, now) }))
+      .filter((item) => item.found.current);
+    const nextParts = rows
+      .map((item) => item.found.next && String(item.found.next.text || "").trim())
+      .filter(Boolean);
+    nextText = nextParts[0] || "";
+  } else {
+    const lane = lyricsPreviewLane();
+    const found = lyricLineAtTime(lane, now);
+    if (found.current) rows = [{ lane, found }];
+    nextText = found.next ? String(found.next.text || "").trim() : "";
+  }
+
+  const key = rows.length
+    ? rows.map((item) => `${item.lane.id || item.lane.kind}:${item.found.index}:${item.found.current.text}`).join("|")
+    : "empty";
+  if (key !== lyricsPreviewRendered.currentKey) {
+    const frag = document.createDocumentFragment();
+    lyricsPreviewWordNodes = [];
+    if (!rows.length) {
+      const placeholder = document.createElement("div");
+      placeholder.textContent = "♪";
+      frag.appendChild(placeholder);
+    } else {
+      rows.forEach(({ lane, found }) => {
+        const built = buildPreviewLineElement(found.current, lane.kind, now);
+        frag.appendChild(built.row);
+        if (built.spans) lyricsPreviewWordNodes.push({ spans: built.spans, state: built.state });
+      });
     }
-    current = index >= 0 ? lines[index] : null;
-    next = lines[index + 1] || null;
+    currentEl.replaceChildren(frag);
+    currentEl.classList.remove("lp-swap");
+    void currentEl.offsetWidth;
+    currentEl.classList.add("lp-swap");
+    lyricsPreviewRendered.currentKey = key;
   }
-  const currentText = current ? (String(current.text || "").trim() || "♪") : "♪";
-  const nextText = next ? String(next.text || "").trim() : "";
-  if (currentText !== lyricsPreviewRendered.current) {
-    setLyricsPreviewText(currentEl, currentText);
-    lyricsPreviewRendered.current = currentText;
-  }
+  // 同句逐字推进只改 class，不重建 DOM、不重播换句动画
+  lyricsPreviewWordNodes.forEach(({ spans, state }) => applyPreviewWordHighlight(spans, state, now));
   if (nextText !== lyricsPreviewRendered.next) {
     setLyricsPreviewText(nextEl, nextText);
     lyricsPreviewRendered.next = nextText;
@@ -10139,7 +10408,8 @@ window.addEventListener("keydown", (event) => {
   const top = modals[modals.length - 1];
   if (!top) return;
   event.preventDefault();
-  top.classList.add("hidden");
+  if (top.id === "wordEditorDialog") closeWordEditor();
+  else top.classList.add("hidden");
 });
 
 window.addEventListener("keydown", (event) => {

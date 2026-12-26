@@ -161,5 +161,93 @@ class BinaryLyricGuardTest(unittest.TestCase):
         self.assertFalse(musicx._looks_binary_lyric(b""))
 
 
+class MultiLaneFormatTest(unittest.TestCase):
+    """LDDC 逐字 LRC / ASS / 双行 SRT 等多语言并行格式。"""
+
+    def test_lddc_inline_word_lrc(self):
+        text = (
+            "[ti:secret base]\n"
+            "[00:00.230]ki mi to na tsu [00:00.973]no o wa ri [00:04.170]\n"
+            "[00:00.230]君と夏の終わり[00:04.170]\n"
+            "[00:00.230]与你在夏末结束之时[00:04.170]\n"
+            "[00:04.170]o o ki na [00:04.837]ki bo u [00:07.170]\n"
+            "[00:04.170]大きな希望[00:07.170]\n"
+            "[00:04.170]远大的希望[00:07.170]\n"
+        )
+        self.assertEqual(lyrics.detect_lyric_format(text), "lrc")
+        result = lyrics.parse_lyrics_import(text)
+        self.assertEqual([lane["kind"] for lane in result["lanes"]],
+                         ["original", "transliteration", "translation"])
+        translit = result["lanes"][1]["lines"][0]
+        self.assertEqual(translit["text"], "ki mi to na tsu no o wa ri")
+        self.assertAlmostEqual(translit["duration"], 3.94)
+        self.assertEqual(translit["words"][0]["text"], "ki mi to na tsu ")
+        self.assertAlmostEqual(translit["words"][0]["time"], 0.23)
+        self.assertAlmostEqual(translit["words"][0]["duration"], 0.743)
+        self.assertEqual(result["lanes"][0]["lines"][0]["text"], "君と夏の終わり")
+
+    def test_ass_style_and_karaoke(self):
+        text = (
+            "[Script Info]\nTitle: secret base\n"
+            "[V4+ Styles]\nFormat: Name, Fontname\n"
+            "Style: orig,Arial\nStyle: roma,Arial\nStyle: ts,Arial\n"
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,00:00:00.23,00:00:04.17,orig,,0,0,0,,{\\kf35}君{\\kf15}と{\\kf50}夏\n"
+            "Dialogue: 0,00:00:00.23,00:00:04.17,ts,,0,0,0,,与你在夏末\n"
+        )
+        self.assertEqual(lyrics.detect_lyric_format(text), "ass")
+        result = lyrics.parse_lyrics_import(text)
+        self.assertEqual([lane["kind"] for lane in result["lanes"]], ["original", "translation"])
+        orig = result["lanes"][0]["lines"][0]
+        self.assertEqual(orig["text"], "君と夏")
+        self.assertAlmostEqual(orig["duration"], 3.94)
+        self.assertEqual([word["text"] for word in orig["words"]], ["君", "と", "夏"])
+        self.assertAlmostEqual(orig["words"][1]["time"], 0.58)
+        self.assertAlmostEqual(orig["words"][1]["duration"], 0.15)
+        self.assertAlmostEqual(orig["words"][2]["time"], 0.73)
+
+    def test_srt_two_lines_split_to_lanes(self):
+        text = (
+            "1\n00:00:00,230 --> 00:00:04,170\n君と夏の終わり\n与你在夏末结束之时\n\n"
+            "2\n00:00:04,170 --> 00:00:07,170\n大きな希望\n远大的希望\n"
+        )
+        result = lyrics.parse_lyrics_import(text)
+        self.assertEqual([lane["kind"] for lane in result["lanes"]], ["original", "translation"])
+        self.assertEqual(len(result["lanes"][0]["lines"]), 2)
+        self.assertEqual(result["lanes"][1]["lines"][0]["text"], "与你在夏末结束之时")
+
+    def test_words_survive_lane_roundtrip(self):
+        lanes = lyrics.parse_lyric_lanes(
+            '[{"id":"l1","name":"原文","kind":"original","offset_ms":0,"lines":'
+            '[{"time":1.0,"text":"ab","duration":2.0,"words":'
+            '[{"text":"a","time":1.0,"duration":0.8},{"text":"b","time":1.8,"duration":1.2}]}]}]'
+        )
+        self.assertEqual(len(lanes[0]["lines"][0]["words"]), 2)
+        self.assertAlmostEqual(lanes[0]["lines"][0]["words"][1]["time"], 1.8)
+
+    def test_export_keeps_lane_order(self):
+        data = lyric_data([], "srt", lanes=[
+            {"id": "a", "name": "原文", "kind": "original", "offset_ms": 0,
+             "lines": [{"time": 0.23, "text": "君と夏の終わり"}]},
+            {"id": "b", "name": "音译", "kind": "transliteration", "offset_ms": 0,
+             "lines": [{"time": 0.23, "text": "ki mi to na tsu"}]},
+            {"id": "c", "name": "翻译", "kind": "translation", "offset_ms": 0,
+             "lines": [{"time": 0.23, "text": "与你在夏末"}]},
+        ])
+        text = lyrics.lyric_export_text(data, "srt")
+        self.assertIn("君と夏の終わり\nki mi to na tsu\n与你在夏末", text)
+
+    def test_metadata_fragment_is_filtered(self):
+        text = (
+            "[00:00.000]secret [00:00.006]base [00:00.012]~ [00:00.018]ZONE [00:00.024]song "
+            "[00:00.030]name [00:00.036]ver [00:00.042]x [00:00.048]y [00:00.054]z [00:00.060]\n"
+            "[00:00.551]君 [00:00.973]と [00:04.170]\n"
+            "[00:00.551]这个有你的夏天[00:02.645]\n"
+        )
+        result = lyrics.parse_lyrics_import(text)
+        self.assertTrue(all("secretbase" not in lane["lines"][0]["text"] if lane["lines"] else True
+                            for lane in result["lanes"]))
+
+
 if __name__ == "__main__":
     unittest.main()

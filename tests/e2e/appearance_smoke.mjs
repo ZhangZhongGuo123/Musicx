@@ -103,6 +103,11 @@ const PRESENT_IDS = [
   "btnLyricsWindow",
   "btnLyricsPreview",
   "btnProjectMenu",
+  "btnZoomIn",
+  "btnZoomOut",
+  "timelineCanvas",
+  "wordEditorDialog",
+  "btnWordEditorApply",
   "projectDialog",
   "contextMenu",
   "exportDialog",
@@ -110,7 +115,7 @@ const PRESENT_IDS = [
 ];
 
 const SCHEME_IDS = ["midnight", "warm-paper", "studio", "mono", "high-contrast", "mint"];
-const LANE_KINDS = ["active", "original", "translation", "transliteration", "custom"];
+const LANE_KINDS = ["active", "combo", "original", "translation", "transliteration", "custom"];
 const POSITION_IDS = ["bottom-center", "bottom-left", "bottom-right", "top-center", "center"];
 
 // 允许忽略的错误（见文件头说明）。
@@ -1225,7 +1230,7 @@ async function main() {
         t.eq("初始显示标题栏", v2.showTitle, true);
         t.eq("初始未锁定位置", v2.lock, false);
         t.eq("初始预览歌词轨 active", v2.lane, "active");
-        t.eq("预览歌词轨 5 个选项", v2.laneOptions, LANE_KINDS);
+        t.eq("预览歌词轨 6 个选项", v2.laneOptions, LANE_KINDS);
         t.eq("浮窗位置 5 个快捷按钮", v2.positions, POSITION_IDS);
         t.check("浮窗位置按钮组存在", v2.positionGroup, "缺少 #lpPositionGroup");
         t.check("方案/导出/导入按钮存在", v2.exportBtn && v2.importBtn && v2.importFile, `export=${v2.exportBtn} import=${v2.importBtn} file=${v2.importFile}`);
@@ -1545,7 +1550,7 @@ async function main() {
 
         // 预览歌词轨
         const laneOptions = await evaluate(`Array.from(document.getElementById("lpLaneKind").options).map((item) => item.value)`);
-        t.eq("预览歌词轨 5 个选项", laneOptions, LANE_KINDS);
+        t.eq("预览歌词轨 6 个选项", laneOptions, LANE_KINDS);
         await setRange("#lpLaneKind", "translation");
         await sleep(350);
         pos = await previewPos();
@@ -2415,7 +2420,112 @@ async function main() {
     );
 
     // =========================================================================
-    // 14. 错误汇总
+    // 14. 逐字歌词 + 缩放重绘回归
+    // =========================================================================
+    await group(
+      "lyrics-zoom",
+      "逐字歌词导入后缩放重绘",
+      async () => {
+        const imported = await evaluate(`(async () => {
+          const lrc = [
+            "[ar:测试]",
+            "[ti:逐字缩放]",
+            "[00:00.23][00:00.97][00:01.15][00:01.98][00:04.17]君と夏の終わり[00:04.17]",
+            "[00:04.17][00:04.90][00:05.70][00:07.17]与你在夏末结束之时[00:07.17]",
+          ].join("\\n");
+          const form = new FormData();
+          form.append("file", new Blob([lrc], { type: "text/plain" }), "zoom-words.lrc");
+          const res = await fetch("/api/lyrics/import", { method: "POST", body: form });
+          return { status: res.status, data: res.ok ? await res.json() : null };
+        })()`);
+        t.check("逐字 LRC 导入成功", imported.status === 200 && imported.data && imported.data.imported_lines > 0, fmt(imported));
+        await send("Page.reload", { ignoreCache: false });
+        await sleep(600);
+        await waitForBoot();
+        await sleep(800);
+        for (let index = 0; index < 4; index += 1) {
+          await click("#btnZoomIn", 120);
+          await click("#btnZoomOut", 120);
+        }
+        await sleep(300);
+        t.eq("逐字歌词缩放下无页面异常", await evaluate(`window.__e2eErrors || []`), []);
+      },
+      { needs: ["btnZoomIn", "btnZoomOut"], app: true },
+    );
+
+    // =========================================================================
+    // 15. 拖入 ASS 字幕自动解析 + 逐字编辑回归
+    // =========================================================================
+    await group(
+      "lyrics-drop-word-editor",
+      "拖入 ASS 字幕自动解析与逐字编辑",
+      async () => {
+        const dropped = await evaluate(`(async () => {
+          const ass = [
+            "[Script Info]",
+            "Title: drag test",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize",
+            "Style: orig,Default,20",
+            "Style: ts,Default,20",
+            "[Events]",
+            "Dialogue: 0,0:00:00.23,0:00:04.17,orig,,0,0,0,,{\\\\kf74}君{\\\\kf17}と{\\\\kf80}夏",
+            "Dialogue: 0,0:00:00.23,0:00:04.17,ts,,0,0,0,,与你共度夏末",
+          ].join("\\n");
+          const dt = new DataTransfer();
+          dt.items.add(new File([ass], "drag-words.ass", { type: "text/plain" }));
+          const ev = new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true });
+          document.getElementById("timelineCanvas").dispatchEvent(ev);
+          return { prevented: ev.defaultPrevented };
+        })()`);
+        t.check("ASS 拖放事件被接管", dropped.prevented, fmt(dropped));
+        await sleep(900);
+        const parsed = await evaluate(`(async () => {
+          const res = await fetch("/api/lyrics");
+          const data = await res.json();
+          return {
+            kinds: (data.lanes || []).map((lane) => lane.kind),
+            words: (data.lanes || []).reduce((sum, lane) => sum + (lane.lines || []).reduce((s, line) => s + (line.words || []).length, 0), 0),
+            lines: data.lines || [],
+          };
+        })()`);
+        t.check("拖入 ASS 自动解析出原文/翻译轨", parsed.kinds.includes("original") && parsed.kinds.includes("translation"), fmt(parsed.kinds));
+        t.check("拖入 ASS 保留逐字数据", parsed.words >= 3, `words=${parsed.words}`);
+
+        await click("#btnLyrics", 420);
+        await sleep(300);
+        const wordBtn = await evaluate(`Boolean(document.querySelector('[data-lyric-words="0"]'))`);
+        t.check("歌词面板出现逐字编辑按钮", wordBtn, "缺少 [data-lyric-words]");
+        await click('[data-lyric-words="0"]', 300);
+        await sleep(250);
+        const editor = await evaluate(`(() => ({
+          visible: !document.getElementById("wordEditorDialog").classList.contains("hidden"),
+          rows: document.querySelectorAll("#wordEditorList .word-editor-row").length,
+          firstText: document.querySelector('[data-word-text="0"]')?.value || "",
+        }))()`);
+        t.check("逐字编辑器打开并列出每个字", editor.visible && editor.rows >= 3, fmt(editor));
+        t.eq("逐字编辑器首字为“君”", editor.firstText, "君");
+        await evaluate(`(() => {
+          const input = document.querySelector('[data-word-text="0"]');
+          input.value = "君×";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        })()`);
+        await click("#btnWordEditorApply", 350);
+        await sleep(600);
+        const saved = await evaluate(`(async () => {
+          const data = await (await fetch("/api/lyrics")).json();
+          return { text: (data.lines || [])[0]?.text || "", words: ((data.lines || [])[0]?.words || []).length };
+        })()`);
+        t.check("逐字编辑应用后写回歌词轨", saved.text.includes("君×") && saved.words >= 3, fmt(saved));
+        t.eq("逐字编辑后无页面异常", await evaluate(`window.__e2eErrors || []`), []);
+        await click("#btnLyricsClose", 200);
+        await sleep(200);
+      },
+      { needs: ["timelineCanvas", "btnLyrics"], app: true },
+    );
+
+    // =========================================================================
+    // 16. 错误汇总
     // =========================================================================
     await group("errors", "控制台/网络错误汇总", async () => {
       const pageErrors = (await evaluate(`window.__e2eErrors || []`)).map(String);

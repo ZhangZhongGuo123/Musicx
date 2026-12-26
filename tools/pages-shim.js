@@ -169,6 +169,129 @@
     };
   }
 
+  // 浏览器试用版歌词解析：兼容 LRC/LDDC 逐字、SRT/VTT 双行、ASS/SSA 样式与 \k 逐字
+  function parseSubtitleText(text) {
+    const clean = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+    const laneMap = new Map();
+    const addLine = (kind, entry) => {
+      const key = kind || 'custom';
+      if (!laneMap.has(key)) laneMap.set(key, []);
+      laneMap.get(key).push(entry);
+    };
+    const strip = (value) => String(value || '').replace(/<[^>]+>/g, '').replace(/\{\\[^}]*\}/g, '').trim();
+    const stripKeepSpace = (value) => String(value || '').replace(/<[^>]+>/g, '').replace(/\{\\[^}]*\}/g, '');
+    const lrcTime = (m) => Number(m[1]) * 60 + Number(m[2]) + Number(((m[3] || '0') + '000').slice(0, 3)) / 1000;
+    const hmsTime = (m) => Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(((m[4] || '0') + '000').slice(0, 3)) / 1000;
+    const round3 = (v) => Math.round((Number(v) || 0) * 1000) / 1000;
+    const tsPattern = '(\\d{1,2}):(\\d{2}):(\\d{2})[.:](\\d{1,3})';
+    const kindOf = (s) => {
+      if (/[぀-ヿ]/.test(s)) return 'original';
+      if (/[一-鿿]/.test(s)) return 'translation';
+      if (/[A-Za-z]/.test(s)) return 'transliteration';
+      return 'custom';
+    };
+    const styleKind = {
+      orig: 'original', original: 'original', roma: 'transliteration', romaji: 'transliteration',
+      translit: 'transliteration', ts: 'translation', trans: 'translation', cn: 'translation', zh: 'translation',
+    };
+
+    if (/^\s*\[Script Info\]/m.test(clean) || /^\s*Dialogue:/m.test(clean)) {
+      const styles = {};
+      let inStyles = false;
+      clean.split('\n').forEach((raw) => {
+        const line = raw.trim();
+        const low = line.toLowerCase();
+        if (low.startsWith('[v4+ styles]') || low.startsWith('[v4 styles]')) { inStyles = true; return; }
+        if (line.startsWith('[') && line.endsWith(']')) { inStyles = false; return; }
+        if (inStyles && low.startsWith('style:')) {
+          const name = line.slice(6).split(',')[0].trim();
+          if (name) styles[name.toLowerCase()] = name;
+          return;
+        }
+        if (!low.startsWith('dialogue:')) return;
+        const parts = raw.split(',');
+        if (parts.length < 10) return;
+        const text = parts.slice(9).join(',');
+        const sm = new RegExp(tsPattern).exec(parts[1]);
+        const em = new RegExp(tsPattern).exec(parts[2]);
+        if (!sm || !em) return;
+        const start = hmsTime(sm), end = hmsTime(em);
+        const style = styles[parts[3].trim().toLowerCase()] || parts[3].trim();
+        const kind = styleKind[style.toLowerCase()] || 'custom';
+        const karaoke = [...text.matchAll(/\{\\([kK])f?(\d+)\}/g)];
+        let words = [];
+        let plain = strip(text);
+        if (karaoke.length) {
+          let cursor = 0;
+          words = karaoke.map((m, idx) => {
+            const stop = karaoke[idx + 1] ? karaoke[idx + 1].index : text.length;
+            const seg = strip(text.slice(m.index + m[0].length, stop));
+            const dur = Number(m[2]) / 100;
+            const word = { text: seg, time: round3(start + cursor), duration: round3(dur) };
+            cursor += dur;
+            return word;
+          }).filter((w) => w.text.trim());
+          plain = words.map((w) => w.text).join('').trim();
+        }
+        if (!plain) return;
+        const entry = { time: round3(start), text: plain, duration: round3(Math.max(0, end - start)) };
+        if (words.length > 1) entry.words = words;
+        addLine(kind, entry);
+      });
+    } else if (/\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}\s*-->/.test(clean)) {
+      clean.split(/\n\s*\n/).forEach((block) => {
+        const rows = block.split('\n').map((s) => s.trim()).filter(Boolean);
+        const timing = rows.find((s) => s.includes('-->'));
+        if (!timing) return;
+        const sm = new RegExp(tsPattern.replace('[.:]', '[,.]') + '\\s*-->').exec(timing);
+        const em = new RegExp('-->\\s*' + tsPattern.replace('[.:]', '[,.]')).exec(timing);
+        if (!sm || !em) return;
+        const start = hmsTime(sm), end = hmsTime(em);
+        rows.filter((s) => s !== timing && !/^\d+$/.test(s)).map((s) => strip(s)).filter(Boolean).forEach((content) => {
+          addLine(kindOf(content), { time: round3(start), text: content, duration: round3(Math.max(0, end - start)) });
+        });
+      });
+    } else {
+      const tagRe = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+      clean.split('\n').forEach((raw) => {
+        const tags = [...raw.matchAll(tagRe)];
+        if (!tags.length) return;
+        const times = tags.map(lrcTime);
+        const segments = tags.map((m, i) => stripKeepSpace(raw.slice(m.index + m[0].length, i + 1 < tags.length ? tags[i + 1].index : raw.length)));
+        let entry;
+        if (segments.slice(1).every((s) => !s.trim())) {
+          entry = { time: round3(times[0]), text: segments[0].trim() };
+          if (times.length > 1 && times[times.length - 1] > times[0]) entry.duration = round3(times[times.length - 1] - times[0]);
+        } else {
+          const units = [];
+          segments.forEach((seg, i) => {
+            if (!seg.trim()) { if (units.length) units[units.length - 1] += ' '; return; }
+            units.push({ text: seg, time: times[i] });
+          });
+          if (!units.length) return;
+          const end = times[times.length - 1];
+          const words = units.map((u, i) => ({
+            text: u.text,
+            time: round3(u.time),
+            duration: round3(Math.max(0, (i + 1 < units.length ? units[i + 1].time : end) - u.time)),
+          }));
+          entry = { time: round3(times[0]), text: words.map((w) => w.text).join('').trim(), duration: round3(Math.max(0, end - times[0])) };
+          if (words.length > 1) entry.words = words;
+        }
+        if (entry.text) addLine(kindOf(entry.text), entry);
+      });
+    }
+
+    const names = { original: '原文', transliteration: '音译', translation: '翻译', custom: '歌词' };
+    const lanes = ['original', 'transliteration', 'translation', 'custom']
+      .filter((kind) => laneMap.has(kind))
+      .map((kind, index) => ({
+        id: 'lane' + (index + 1), name: names[kind], kind, offset_ms: 0,
+        lines: laneMap.get(kind).sort((a, b) => a.time - b.time),
+      }));
+    return { lines: lanes[0] ? lanes[0].lines : [], lanes };
+  }
+
   // ---------------------------------------------------------------- 响应 helper
 
   function jsonResponse(data, status = 200) {
@@ -844,17 +967,14 @@
         const file = form.get('file');
         if (!file || typeof file === 'string') return err('没有收到歌词文件');
         const text = await file.text();
-        const lines = [];
-        text.split(/\r?\n/).forEach((line) => {
-          const m = line.match(/^\[(\d{1,2}):(\d{2})(?:[.:](\d{1,3}))?\]\s*(.*)$/);
-          if (m) {
-            const ms = Number(((m[3] || '0') + '000').slice(0, 3));
-            lines.push({ time: Number(m[1]) * 60 + Number(m[2]) + ms / 1000, text: m[4] });
-          }
-        });
-        if (!lines.length) return err('未识别到带时间轴的歌词行');
+        const parsed = parseSubtitleText(text);
+        if (!parsed.lanes.length) return err('未识别到带时间轴的歌词行');
         pushUndo();
-        state.lyrics[String(activeProject().id)] = Object.assign(projectLyrics(), { lines });
+        state.lyrics[String(activeProject().id)] = Object.assign(projectLyrics(), {
+          lines: parsed.lines, lanes: parsed.lanes,
+          imported_lines: parsed.lines.length, imported_lanes: parsed.lanes.length,
+          export_format: /-->/.test(text) ? 'srt' : 'lrc',
+        });
         saveState(); return jsonResponse(projectLyrics());
       }
       if (parts[1] === 'export' && method === 'POST') {
